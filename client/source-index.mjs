@@ -6,9 +6,16 @@ export function studioSourceIndex(graph) {
     static:true, runId:graph.id, name:graph.name, source:{files:graph.files},
     modules:[], events:[], edges:graph.edges, warnings:[...graph.warnings]
   }
-  for (const node of graph.nodes) {
+  for (const raw of graph.nodes) {
+    const routes=raw.derivedPorts?.routing
+    const node=routes?{...raw,inputs:routes.inputs??raw.inputs,portEdges:routes.portEdges??raw.portEdges,
+      inRefs:routes.inRefs??raw.inRefs,conditionalInRefs:routes.conditionalInRefs??raw.conditionalInRefs}:raw
     const {id,parent,path,type,source,operator,layers,layerNumber,site,inputs=[],outputs=[]} = node
-    const {external,conditional,conditionalSite,inRefs=[],outRefs=[],conditionalInRefs=[],conditionalOutRefs=[]}=node
+    const {external,conditional,conditionalSite,inRefs=[],conditionalInRefs=[],conditionalOutRefs=[]}=node
+    const outRefs=[...(node.outRefs||[])]
+    for(const {index,from} of node.derivedPorts?.returns||[]){
+      if(!outRefs.some(([i,id])=>i===index&&id===from))outRefs.push([index,from])
+    }
     const item = {static:true,id,path,type,source,operator,layers,layerNumber,external,conditional}
     record.modules.push(item)
     const m = {...item,instances:[]}
@@ -16,7 +23,8 @@ export function studioSourceIndex(graph) {
     paths.set(path,m)
     const functionalSite=node.functionalSite
     const location = {static:true,id,parent,m,source:site||conditionalSite||functionalSite||null,conditional,conditionalSite,functionalSite,
-      inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges:node.portEdges,up:[],down:[]}
+      inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs,merges:routes?.merges,
+      portEdges:node.derivedPorts?.edges?.length?[...(node.portEdges||[]),...node.derivedPorts.edges]:node.portEdges,up:[],down:[]}
     calls.set(id,location)
     m.instances.push(location)
   }

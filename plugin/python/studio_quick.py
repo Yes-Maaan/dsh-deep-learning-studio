@@ -109,7 +109,7 @@ def prepare(project, token, api):
             check((item['kind'] == 'none' and value is None) or
                   (item['kind'] == 'bool' and type(value) is bool) or
                   (item['kind'] == 'scalar' and type(value) in (int, float)), '非张量输入类型错误')
-    api.check_tensors(tensors)
+    api.check_tensors(tensors, synthetic=True)
     sources = {}
 
     def source(name):
@@ -258,8 +258,14 @@ def construct(root, sources, entry, params, torch, check):
 def inputs(torch, model, items, check):
     values = {}
     for item in items:
-        values[item['name']] = (getattr(torch, item['fill'])(tuple(item['shape']), dtype=getattr(torch, item['dtype']),
-                                                           device='cpu') if item['kind'] == 'tensor' else item['value'])
+        if item['kind'] != 'tensor':
+            values[item['name']] = item['value']
+            continue
+        dims, dtype = tuple(item['shape']), getattr(torch, item['dtype'])
+        if item['fill'] == 'small':
+            values[item['name']] = torch.empty(dims, dtype=dtype, device='cpu').uniform_(0.01, 0.1)
+        else:
+            values[item['name']] = getattr(torch, item['fill'])(dims, dtype=dtype, device='cpu')
     # A required parameter may still accept None via `if parameter is None`.
     # The host checks the selected signature before issuing its single-use ticket.
     optional = {item['name'] for item in items if item['kind'] == 'none'}

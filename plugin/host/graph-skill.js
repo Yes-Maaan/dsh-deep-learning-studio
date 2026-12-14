@@ -1,8 +1,9 @@
 import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {randomBytes} from 'node:crypto'
-import {check,hash,digest,locateSource,Notice,publishDiagram,readLocal,relative} from './storage.js'
-import {studioShapeFlow} from '../core/shape-flow.js'
+import {check,hash,digest,locateSource,Notice,publishDiagram,readLocal,relative,runId} from './storage.js'
+import {studioDisplayFlow,studioShapeFlow,studioRoutedNode} from '../core/shape-flow.js'
+import {studioParameterRows} from '../core/records.js'
 
 const file = new URL('../skills/dlstudio-model-graph/SKILL.md',import.meta.url)
 const source = readFileSync(file,'utf8').replaceAll('\r\n','\n')
@@ -17,7 +18,10 @@ export const graphSkill = {
 // Keep the shared graph bound to a source revision, even when edits leave the
 // public constructor name and its source line (hence entry id) unchanged.
 export function studioRevision(binding,graph) {
-  return hash(JSON.stringify([binding.scope,graph.id,graph.files,graph.nodes,graph.edges]))
+  // Derived display hints, including their local edges, postdate saved receipts.
+  // Strip only this top-level node field. Keep original key order for old hashes.
+  const nodes=graph.nodes.map(({derivedPorts,...node})=>node)
+  return hash(JSON.stringify([binding.scope,graph.id,graph.files,nodes,graph.edges]))
 }
 
 function nodeEntry(node){
@@ -30,8 +34,14 @@ export function measuredCalls(record){
   const modules=new Map(record.modules.map(m=>[m.id,m.path]))
   const seen=new Map()
   for(const e of record.events){
-    if(e.kind==='enter')seen.set(e.callId,{modulePath:modules.get(e.moduleId),callId:e.callId,
-      inputs:(e.inputs||[]).map(t=>t.shape),outputs:[]})
+    if(e.kind==='enter'){
+      const call={modulePath:modules.get(e.moduleId),callId:e.callId,inputs:(e.inputs||[]).map(t=>t.shape),outputs:[]}
+      if(e.parameters?.length){
+        const parameters=studioParameterRows(e.parameters)
+        if(parameters.length)call.parameters=parameters
+      }
+      seen.set(e.callId,call)
+    }
     if(e.kind==='exit'&&seen.has(e.callId))seen.get(e.callId).outputs=(e.outputs||[]).map(t=>t.shape)
   }
   for(const {from,to} of record.edges||[]){
@@ -57,6 +67,7 @@ export function graphShapes(graph,shapes){
     dims.forEach((n,j)=>{
       const a=fixed?.[j]
       check(Number.isSafeInteger(n)&&n>0&&n<=2**30&&(!row.divisible?.[j] || n%row.divisible[j]===0),`输入 ${row.name} 的第 ${j+1} 轴无效。`)
+      check(n>=(row.minimum?.[j]??1),`输入 ${row.name} 的第 ${j+1} 轴小于模型要求。`)
       if(typeof a==='number')check(n===a,`输入 ${row.name} 的第 ${j+1} 轴应为 ${a}。`)
       if(typeof a==='string'&&a!=='?'){
         check(!bindings.has(a)||bindings.get(a)===n,`共享维度 ${a} 的数值不一致。`)
@@ -75,6 +86,72 @@ function prose(value,size){
   return value.trim()
 }
 const allowedKeys=(value,keys)=>value && typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).every(k=>keys.includes(k))
+
+// Model diagrams often contain Q/K/V, B=1, MLP (2×), and similar labels.
+// Accept these without admitting markup, filesystem paths or URLs into SVG.
+function drawingLabel(value,limit,kind){
+  const text=prose(value,limit)
+  check(/^[\p{L}\p{M}\p{N}_ .·＋+×→()（）、，：:【】\[\]—,=＝%％÷*\/／−–-]+$/u.test(text)&&
+    !/(?:^|[\s(（=])\/[\w.]+(?:\/|$)|\/\/|\.\.\/|:\//u.test(text),`${kind}含不支持的符号。请使用简短纯文本。`)
+  return text
+}
+
+const portKeys=['moduleId','field','index','name','shape']
+const portLimit=256
+const portAxis=/^(?:\?|[A-Za-z0-9_(][A-Za-z0-9_?×*()+\/-]{0,23})$/u
+function reusedIds(graph){
+  const reused=new Set()
+  for(const owner of graph.nodes)for(const e of [...(owner.portEdges||[]),...(owner.derivedPorts?.edges||[])]){
+    if(e.fromCall>0&&e.from!==owner.id)reused.add(e.from)
+    if(e.toCall>0&&e.to!==owner.id)reused.add(e.to)
+  }
+  return reused
+}
+
+function checkedPortShapes(graph,shapes,rows=[],recover=false){
+  check(Array.isArray(rows)&&rows.length<=portLimit,'详细图端口形状数量超限。')
+  if(!rows.length)return []
+  const base=studioShapeFlow(graph,shapes),{nodes}=base,root=graph.nodes[0],seen=new Set(),reused=reusedIds(graph)
+  const checked=rows.map((row,position)=>{
+    check(allowedKeys(row,portKeys),'请按 inspect 返回的端口填写形状。')
+    const {moduleId,field,shape}=row
+    let {index,name}=row
+    check(Number.isSafeInteger(moduleId)&&moduleId>0&&['inputs','outputs'].includes(field)&&Number.isSafeInteger(index)&&index>=0,'端口编号或方向无效。')
+    const ports=nodes[moduleId]?.[field],where=`portShapes[${position}] #${moduleId} ${field}[${index}]`
+    if(recover&&ports?.[index]?.name!==name){
+      const node=graph.nodes.find(n=>n.id===moduleId),map=field==='inputs'&&node?.derivedPorts?.routing?.oldInputs
+      if(map&&node.inputs?.[index]===name&&map.filter(i=>i===map[index]).length===1)index=map[index]
+      // Older sketches stored the generated label when an operator had no
+      // Python signature. Match its exact direction and ordinal, never a
+      // similarly named slot. The checksum still authenticates the old row.
+      const fallback=field==='inputs'?'输入':'输出'
+      if(!node?.[field]?.[index]&&name===`${fallback} ${index+1}`&&ports?.[index])name=ports[index].name
+    }
+    const port=ports?.[index]
+    check(port&&typeof name==='string'&&name.length<=256&&name.trim()&&name===port.name,`${where} 端口不存在或名称与 inspect 不一致。`)
+    check(!reused.has(moduleId)&&ports.filter(p=>p.name===name).length===1,`${where} 端口重名或模块有多次调用，请跳过该项。`)
+    const signature=moduleId===root.id&&field==='inputs'&&root.signature?.inputs?.[index]
+    check(!port.control&&!port.isNone&&!['scalar','bool'].includes(signature?.kind),'不能为控制参数或缺省端口补充张量形状。')
+    check(!seen.has(port),'同一端口不能重复提交形状。')
+    seen.add(port)
+    check(Array.isArray(shape)&&shape.length>0&&shape.length<=16&&shape.some(d=>d!=='?')&&shape.every(d=>
+      Number.isSafeInteger(d)&&d>=0&&d<=2**30||typeof d==='string'&&portAxis.test(d)&&!/^\d+$/u.test(d)),
+      '端口形状应包含 1 到 16 个有依据的数字或符号轴，数字请用整数。')
+    if(port.shape){
+      const partial=port.shape[0]==='…',tail=partial?port.shape.slice(1):port.shape
+      check((partial?shape.length>=tail.length:shape.length===tail.length)&&tail.every((d,i)=>d==='?'||d===shape[shape.length-tail.length+i]),
+        '端口形状与当前输入或已知维度冲突。')
+    }
+    return {moduleId,field,index,name,shape:shape.slice()}
+  })
+  // The renderer also checks consumers' declared dimensions after transforms.
+  // Do not acknowledge a port that the resulting detail view would discard.
+  const projected=studioDisplayFlow(graph,shapes,[],checked,base)
+  for(const {moduleId,field,index,shape} of checked){
+    check(JSON.stringify(projected.nodes[moduleId][field][index].shape)===JSON.stringify(shape),'端口形状与下游约束冲突。')
+  }
+  return checked
+}
 
 // Conversation-authored diagrams use local step numbers, separate from the
 // scanner's identifiers. None of these claims enter the runtime trace.
@@ -111,8 +188,7 @@ export async function graphAdditions(binding,graph,notes=[],topics=[],legacy=fal
     const nodes=[root],edges=[],used=new Set()
     for(const [i,step] of topic.steps.entries()){
       check(allowedKeys(step,['moduleId','title','input','output','inputName','outputName','from','conditional','source']) && known.has(step.moduleId),'专题图的每个步骤都须绑定已知模块。')
-      const name=prose(step.title,28)
-      check(/^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_ .·＋+×→()（）、，：:【】\[\]—-]*$/u.test(name),'专题步骤可使用中文、字母、空格、括号、数字或乘号。')
+      const name=drawingLabel(step.title,28,`专题 ${extra.length+1} 第 ${i+1} 步`)
       const shape=v=>{
         if(!v)return ['未知']
         check(Array.isArray(v)&&v.length<=16&&v.every(d=>Number.isSafeInteger(d)&&d>=0&&d<=2**30||typeof d==='string'&&/^[A-Za-z0-9_?×*()+\-\/]{1,24}$/.test(d)),'专题维度必须是数字或符号表达式。')
@@ -123,8 +199,7 @@ export async function graphAdditions(binding,graph,notes=[],topics=[],legacy=fal
       const current={id,parent:1,path:`步骤${i+1}.模块${step.moduleId}`,type:name,inputs,outputs,
         source:await citation(step.source||original.source),conditional:!!step.conditional}
       for(const [key,field] of [['inputName','inputLabel'],['outputName','outputLabel']])if(step[key]!==undefined){
-        const label=prose(step[key],32)
-        check(/^[\p{L}\p{M}\p{N}_ .·＋+×→()（）、，：:【】\[\]—-]+$/u.test(label),'数据块名称含不支持的符号。')
+        const label=drawingLabel(step[key],32,`专题 ${extra.length+1} 第 ${i+1} 步数据块`)
         current[field]=label
       }
       check(Array.isArray(step.from)&&step.from.length<=i&&new Set(step.from).size===step.from.length,'专题图上游应使用前面步骤的序号。')
@@ -160,30 +235,42 @@ export async function graphAdditions(binding,graph,notes=[],topics=[],legacy=fal
         if(legacy&&!current.inputHint&&!step.input&&step.output&&/(?:输入|特征|场|序列|数据|记忆|编码结果)$/u.test(name))current.inputHint=outputs[0]
         root.inRefs.push([root.inputs.length,id]);root.inputs.push(inputs[0])
       }
-      else if(!step.input)current.inputs=step.from.map(parent=>nodes[parent].outputs[0])
+      else if(!step.input){
+        current.inputs=step.from.map(parent=>nodes[parent].outputs[0])
+        // These labels explain the summary edges. A source-level operation
+        // between two modules may still change the actual receiving shape.
+        current.inheritedInput=true
+      }
       nodes.push(current)
     }
     for(const node of nodes.slice(1))if(!used.has(node.id)){
       root.outRefs.push([root.outputs.length,node.id]);root.outputs.push(node.outputs[0])
     }
-    const title=prose(topic.title,72)
-    check(/^[\p{L}\p{M}\p{N}_ .·＋+×→()（）、，：:【】\[\]—-]+$/u.test(title),'专题标题含不支持的符号。')
+    const title=drawingLabel(topic.title,72,`专题 ${extra.length+1} 标题`)
     extra.push({name:`对话专题${extra.length+1}`,title,...root.source,nodes,edges,warnings:[]})
   }
   return {revisions,extra,sources:Object.fromEntries(sources)}
 }
 
-export async function prepareDrawing(binding,graph,args,legacy=false){
+export async function prepareDrawing(binding,graph,args,legacy=false,recover=false){
   binding.guard()
   const revision=studioRevision(binding,graph)
   check(legacy||args.revision===revision,'模型版本已变化，请重新检查。')
+  check(args.requestId===undefined||runId(args.requestId),'本轮关联编号无效。')
+  if(args.requestId||args.portShapes!==undefined)check(args.shapes===undefined||Array.isArray(args.shapes),'输入形状与模型入口不匹配。')
   const shapes=graphShapes(graph,args.shapes?.length?args.shapes:undefined)
+  const portShapes=checkedPortShapes(graph,shapes,args.portShapes,recover)
   const {revisions:notes,extra:topics,sources}=await graphAdditions(binding,graph,args.notes,args.topics,legacy)
   binding.guard()
   const payload={model:graph.id,revision,notes,topics,shapes,legacy}
+  if(portShapes.length)payload.portShapes=portShapes
+  if(args.requestId)payload.requestId=args.requestId
   // Bind the verified user-supplied fields and source hashes, independent of
   // derived labels and layout so changing the renderer cannot stale a drawing.
-  const raw=JSON.stringify([binding.scope,revision,args.notes||[],args.topics||[],shapes,sources],(_,v)=>{
+  const proof=[binding.scope,revision,args.notes||[],args.topics||[],shapes,sources]
+  if(payload.requestId)proof.push(payload.requestId)
+  if(payload.portShapes)proof.push(recover?args.portShapes:payload.portShapes)
+  const raw=JSON.stringify(proof,(_,v)=>{
     if(v&&typeof v==='object'&&!Array.isArray(v))return Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]]))
     return v
   })
@@ -198,27 +285,73 @@ async function displayDrawing(binding,graph,args,order){
   for(const name of Object.keys(graph.files))await locateSource(binding,{source:{files:graph.files}},name)
   guard()
   check(state.paintOrder===order,'已有更新的重绘请求，请查看当前模型。')
-  const {model,revision,notes,topics}=drawing.payload
+  const {model,revision,notes,topics,requestId}=drawing.payload
   const id=randomBytes(16).toString('hex')
-  state.drawing={...drawing,id}
-  return {canvas:'dlstudio/v1',id,model,revision,checksum:drawing.checksum,annotations:notes.length,topics:topics.length,
+  state.drawing={...drawing,id,order,previousId:state.drawing?.id??state.recovery?.id??''}
+  if(requestId)state.completedRequests?.add(requestId)
+  return {canvas:'dlstudio/v1',id,model,revision,requestId,checksum:drawing.checksum,annotations:notes.length,topics:topics.length,
+    ...(drawing.payload.portShapes?{portShapes:drawing.payload.portShapes.length}:{}),
     displayed:true,exported:false,location:'本会话 · 平台模式 → 项目模型。可用“导出图解”另存。'}
 }
 
-export function graphSection(graph,revision,moduleId,offset=0,shapes=[]){
-  const root=moduleId==null?graph.nodes[0]:graph.nodes.find(n=>n.id===moduleId)
+export function graphSection(graph,revision,moduleId,offset=0,shapes=[],compact=false){
+  let root=moduleId==null?graph.nodes[0]:graph.nodes.find(n=>n.id===moduleId)
   check(root,'未找到模块，请核对当前版本和节点编号。')
+  root=studioRoutedNode(root)
   const children=graph.nodes.filter(n=>n.parent===root.id)
   check(Number.isSafeInteger(offset)&&offset>=0&&(offset===0||offset<children.length),'模块分页位置已失效。')
   const nodes=children.slice(offset,offset+16)
   const ids=new Set(nodes.map(n=>n.id))
   const edges=graph.edges.filter(e=>ids.has(e.from)||ids.has(e.to))
-  const routes=(root.portEdges||[]).filter(r=>ids.has(r.from)||ids.has(r.to)||!children.length)
-  const {inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs}=root
+  const routes=[...(root.portEdges||[]),...(root.derivedPorts?.edges||[])].filter(r=>ids.has(r.from)||ids.has(r.to)||!children.length)
+  const {inRefs,conditionalInRefs,conditionalOutRefs}=root
+  const flow=studioShapeFlow(graph,shapes)
+  const reused=reusedIds(graph),missingPorts=[]
+  let truncated=false
+  const selected=root.id===graph.nodes[0].id&&graph.nodes.length<=64?graph.nodes:[root,...nodes]
+  for(const node of selected){
+    if(reused.has(node.id))continue
+    for(const field of ['inputs','outputs']){
+      const ports=flow.nodes[node.id][field],names=new Set(),ambiguous=new Set()
+      for(const p of ports){if(names.has(p.name))ambiguous.add(p.name);names.add(p.name)}
+      for(const [index,p] of ports.entries()){
+        const kind=field==='inputs'&&node.signature?.inputs?.[index]?.kind
+        if(p.isNone||p.control||kind==='bool'||kind==='scalar'||ambiguous.has(p.name)||
+           (p.shape&&!p.shape.includes('…')&&!p.shape.includes('?')))continue
+        if(missingPorts.length>=48){truncated=true;break}
+        missingPorts.push({moduleId:node.id,field,index,name:p.name})
+      }
+    }
+  }
+  const boundary=flow.nodes[root.id]
+  const inputs=boundary.inputs.map(p=>p.name),outputs=boundary.outputs.map(p=>p.name)
+  const outRefs=[...(root.outRefs||[])]
+  for(const {index,from} of root.derivedPorts?.returns||[]){
+    if(!outRefs.some(([i,id])=>i===index&&id===from))outRefs.push([index,from])
+  }
   const clipped=[inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs].some(items=>items?.length>48)
   const short=items=>items?.slice(0,48)
-  const flow=studioShapeFlow(graph,shapes)
-  const describe=node=>({...nodeEntry(node),shapeFlow:flow.nodes[node.id]})
+  const describe=node=>{
+    const row=flow.nodes[node.id],indexed=ports=>ports.map((port,index)=>({...port,index}))
+    if(compact){
+      const io=items=>items.slice(0,32).map(p=>[p.name,p.isNone?'None':p.value??p.control??p.shape,p.evidence,...(p.whenEnabled?[{whenEnabled:p.whenEnabled,otherwise:null}]:[])])
+      const {id,path,type,layers,source,site,conditional,operator}=node
+      return {id,path,type,layers,source,site,conditional,operator,inputs:io(row.inputs),outputs:io(row.outputs)}
+    }
+    return {...nodeEntry(node),shapeFlow:{...row,inputs:indexed(row.inputs),outputs:indexed(row.outputs)}}
+  }
+  const hints={missingPorts,reusedModules:[...reused].slice(0,128),...(truncated||reused.size>128?{partialHints:true}:{})}
+  if(compact){
+    const sig=graph.nodes[0].signature
+    const signature=sig&&{entry:sig.entry,inputs:sig.inputs.map(({source,evidence,...p})=>p),warnings:sig.warnings}
+    return {model:graph.id,name:graph.name,revision,static:true,nodeCount:graph.nodes.length,edgeCount:graph.edges.length,
+      signature,module:describe(root),children:nodes.map(describe),childCount:children.length,
+      offset,nextOffset:offset+nodes.length<children.length?offset+nodes.length:null,
+      format:'端口按顺序为 [名称,形状或参数,来源]。连接为 [来源模块,输出序号,接收模块,输入序号,变换,条件]。序号从 0 开始，所属模块编号代表边界。',
+      portEdges:routes.slice(0,48).map(e=>[e.from,e.fromPort,e.to,e.toPort,e.transforms|| (e.modified?'中间变换':null),e.when||!!e.conditional]),
+      edges:edges.slice(0,48).map(e=>[e.from,e.to,!!e.conditional]),...hints,
+      limited:clipped||edges.length>48||routes.length>48||[root,...nodes].some(n=>['inputs','outputs'].some(k=>flow.nodes[n.id][k].length>32)),warnings:graph.warnings}
+  }
   return {
     model:graph.id,name:graph.name,revision,static:true,nodeCount:graph.nodes.length,edgeCount:graph.edges.length,
     signature:graph.nodes[0].signature,gaps:flow.gaps.slice(0,8),
@@ -226,7 +359,7 @@ export function graphSection(graph,revision,moduleId,offset=0,shapes=[]){
       conditionalInRefs:short(conditionalInRefs),conditionalOutRefs:short(conditionalOutRefs)},
     children:nodes.map(describe),childCount:children.length,offset,nextOffset:offset+nodes.length<children.length?offset+nodes.length:null,
     edges:edges.slice(0,48),portEdges:routes.slice(0,48),limited:clipped||edges.length>48||routes.length>48,
-    warnings:graph.warnings,
+    warnings:graph.warnings,...hints,
   }
 }
 
@@ -248,7 +381,9 @@ export async function exportGraph(binding,graph,revision,{notes,topics,shapes,me
     }
     const {revisions,extra}=drawing?{revisions:drawing.payload.notes,extra:drawing.payload.topics}:await graphAdditions(binding,graph,notes,topics)
     check(initialTopic==null || Number.isInteger(initialTopic)&&initialTopic>=0&&initialTopic<=extra.length,'请选择本图中的专题。')
-    const content=renderStudioAtlas([graph,...extra],{notes:revisions,shapes:graphShapes(graph,shapes),measured,partial,supplemental:extra.length>0,initialTopic})
+    const current=graphShapes(graph,shapes),drawingShapes=drawing?.payload.shapes
+    const portShapes=JSON.stringify(current)===JSON.stringify(drawingShapes)?drawing?.payload.portShapes:undefined
+    const content=renderStudioAtlas([graph,...extra],{notes:revisions,shapes:current,drawingShapes,portShapes,measured,partial,supplemental:extra.length>0,initialTopic})
     guard()
     if(drawing)check(drawing===state.drawing,'重绘版本已经变化，请重试。')
     const receipt=await publishDiagram(binding,randomBytes(16).toString('hex'),content)
@@ -266,9 +401,15 @@ export function registerGraphSkill(ctx,bind,scan){
       action:{type:'string',enum:['inspect','display']},
       model:{type:'string',description:'dlstudio_project 列出的模型入口 id。'},
       moduleId:{type:'integer',minimum:1,description:'仅 inspect 可选。要展开的模块编号，默认根模块。'},
+      compact:{type:'boolean',description:'仅 inspect。快速绘图用 true，返回简明输入输出、实际连接、可补形状的 missingPorts 和禁止补填的 reusedModules。'},
       offset:{type:'integer',minimum:0,description:'仅 inspect 可选。使用前页的 nextOffset。'},
       revision:{type:'string',description:'inspect 返回的版本。display 和继续检查时使用。'},
+      requestId:{type:'string',pattern:'^[a-f0-9]{32}$',description:'仅 display，原样传回本轮提示中的关联编号。'},
       shapes:{type:'array',description:'按入口顺序的具体形状，非张量为 null。仅作静态推导。',items:{anyOf:[{type:'array',items:{type:'integer',minimum:1}},{type:'null'}]}},
+      portShapes:{type:'array',maxItems:portLimit,description:'仅 display。按 inspect 的 shapeFlow 补充详细图缺失的张量形状，索引从 0 开始，名称须一致。',items:{type:'object',properties:{
+        moduleId:{type:'integer',minimum:1},field:{type:'string',enum:['inputs','outputs']},index:{type:'integer',minimum:0},name:{type:'string',minLength:1,maxLength:256},
+        shape:{type:'array',minItems:1,maxItems:16,items:{anyOf:[{type:'integer',minimum:0,maximum:2**30},{type:'string',pattern:portAxis.source}]}}
+      },required:portKeys,additionalProperties:false}},
       notes:{type:'array',description:'仅 display，附加可核查的对话说明。',items:{type:'object',properties:{moduleId:{type:'integer'},title:{type:'string'},text:{type:'string'},kind:{type:'string',enum:chapterKinds},source:{type:'object',properties:{file:{type:'string'},line:{type:'integer'}},required:['file','line'],additionalProperties:false}},required:['moduleId','title','text','kind'],additionalProperties:false}},
       topics:{type:'array',description:'仅 display。第一幅用作总览，后续为局部专题。每步绑定原模块编号，from 指向该专题内从 1 开始的前面步骤。',items:{type:'object',properties:{title:{type:'string'},steps:{type:'array',items:{type:'object',properties:{
         moduleId:{type:'integer'},title:{type:'string'},from:{type:'array',items:{type:'integer'}},conditional:{type:'boolean'},
@@ -282,18 +423,20 @@ export function registerGraphSkill(ctx,bind,scan){
       try{
         check(['inspect','display'].includes(args?.action)&&typeof args.model==='string'&&/^[a-f0-9]{16}$/.test(args.model),'请使用当前会话列出的模型编号和 inspect 或 display。')
         const display=args.action==='display'
-        const allowed=display?['action','model','revision','shapes','notes','topics']:['action','model','revision','moduleId','offset','shapes']
+        const allowed=display?['action','model','revision','shapes','notes','topics','requestId','portShapes']:['action','model','revision','moduleId','offset','shapes','compact']
         check(Object.keys(args).every(k=>allowed.includes(k))&&(!display||digest(args.revision))&&
+          (!('compact' in args)||typeof args.compact==='boolean')&&
+          (!('requestId' in args)||runId(args.requestId))&&
           (!('moduleId' in args)||(Number.isSafeInteger(args.moduleId)&&args.moduleId>0))&&
           (!('offset' in args)||(Number.isSafeInteger(args.offset)&&args.offset>=0)),'请先检查结构，再将同一版本展示在画布。')
         const binding=bind(exec.agent,exec.signal)
         const order=display?Symbol():null
         if(display)binding.state.paintOrder=order
-        const graph=await scan(binding,args.model,exec.signal)
+        const graph=await scan(binding,args.model,exec.signal,{revision:args.revision,display})
         binding.guard()
         const revision=studioRevision(binding,graph)
         if(args.revision!==undefined)check(args.revision===revision,'模型版本已变化，请重新检查。')
-        const result=display?await displayDrawing(binding,graph,args,order):graphSection(graph,revision,args.moduleId,args.offset,graphShapes(graph,args.shapes))
+        const result=display?await displayDrawing(binding,graph,args,order):graphSection(graph,revision,args.moduleId,args.offset,graphShapes(graph,args.shapes),args.compact)
         binding.guard()
         return JSON.stringify(result)
       }catch(err){return err instanceof Notice?err.message:'结构分析未完成，请检查入口、文件版本及当前会话权限。'}

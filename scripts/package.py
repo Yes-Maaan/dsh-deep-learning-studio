@@ -16,13 +16,13 @@ package = root / 'plugin'
 names = (
     'package.json', 'client.js', 'cordis.patch.yml', 'icon.svg',
     'core/records.js', 'core/extensions.js', 'host/index.js', 'host/storage.js',
-    'host/process.js', 'host/inspect-project.js', 'host/scaffold.js', 'host/experiments.js',
+    'host/process.js', 'host/debug-process.js', 'host/debug-session.js', 'host/inspect-project.js', 'host/scaffold.js', 'host/experiments.js',
     'host/graph-skill.js', 'host/atlas.js', 'host/atlas-sections.js', 'core/atlas-layout.js',
     'host/canvas.js', 'host/legacy.js', 'core/overview.js', 'python/studio_recommend.py',
     'core/shape-flow.js', 'core/input-spec.js', 'python/studio_signature.py', 'python/studio_quick.py',
     'skills/dlstudio-model-graph/SKILL.md', 'skills/dlstudio-model-graph/references/model-patterns.md',
-    'python/studio_runner.py', 'python/studio_probe.py', 'python/studio_static.py',
-    'python/studio_construct.py', 'python/studio_flow.py', 'python/studio_frameworks.py',
+    'python/studio_runner.py', 'python/studio_probe.py', 'python/studio_static.py', 'python/studio_debug.py',
+    'python/studio_construct.py', 'python/studio_flow.py', 'python/studio_frameworks.py', 'python/studio_ports.py',
     'locale/zh.json', 'locale/en.json',
 )
 files = {}
@@ -47,7 +47,7 @@ if args.release:
         files[entry] = files[entry].replace(local, public.encode())
     files['package/README.md'] = (root / 'scripts' / 'release-readme.md').read_bytes()
     assert f"/v{manifest['version']}/{public}-{manifest['version']}.tgz".encode() in files['package/README.md']
-assert manifest['engines']['dsh'] == '0.3.0-rc.1'
+assert manifest['engines']['dsh'] == '>=0.3.0-rc.2'
 for key in ('.', './client', './icon'):
     assert manifest['exports'][key].removeprefix('./') in names
 assert manifest['name'].encode() in files['package/' + manifest['dsh']['bundle']['patch'].removeprefix('./')]

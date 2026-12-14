@@ -242,8 +242,53 @@ def _statistics(tensor, limit):
     return stats
 
 
+# Mirrored in core/records.js. Only explicit scalar arguments of synthetic
+# calls are eligible. Never coerce tensors, user-defined numbers or containers.
+_DIMENSIONS = frozenset('''img_height image_height img_width image_width height width h w
+    img_size image_size patch_size window_size shift_size kernel_size stride size
+    num_heads head_dim embed_dim dim channels in_channels out_channels batch_size
+    seq_len sequence_length'''.split())
+_SWITCHES = frozenset('''training is_causal causal need_weights average_attn_weights
+    use_mask use_cache return_dict return_attention output_attentions output_hidden_states
+    batch_first align_corners keepdim'''.split())
+_MASKS = frozenset('mask attn_mask attention_mask key_padding_mask padding_mask'.split())
+
+
+def _parameters(module, args, kwargs):
+    if len(args) + len(kwargs) > 128:
+        return []
+    try:
+        forward = module.forward
+        function = forward.__func__ if inspect.ismethod(forward) else forward
+        if not inspect.isfunction(function) or '__signature__' in vars(function):
+            return []
+        signature = inspect.signature(forward, follow_wrapped=False)
+        if len(signature.parameters) > 128:
+            return []
+        bound = signature.bind(*args, **kwargs).arguments
+        rows = []
+        for index, (name, param) in enumerate(signature.parameters.items()):
+            if name not in bound or param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+                continue
+            value = bound[name]
+            key = name.lower()
+            if name.isascii() and (
+                    (key in _DIMENSIONS and type(value) is int and abs(value) < 2**53) or
+                    (key in _SWITCHES and (type(value) is bool or value is None)) or
+                    (key in _MASKS and value is None)):
+                rows.append(dict(name=name, index=index, value=value))
+                if len(rows) == 32:
+                    break
+        return rows
+    except Exception:
+        # A signature unavailable to inspect must not interrupt tensor capture.
+        return []
+
+
 class _Recorder:
-    def __init__(self, entries, options, root):
+    def __init__(self, entries, options, root, synthetic=False, debug=None):
+        self.debug = debug
+        self.synthetic = synthetic
         self.entries = entries
         self.root, self.paths = root, {}
         self.data = dict(status='completed', modules=[m for _, m in entries.values()],
@@ -358,8 +403,10 @@ class _Recorder:
         if self.remaining < 0:
             raise _Limit('maxBytes 事件与依赖预算超限，采集截断')
 
-    def _emit(self, kind, frame, fields=(), error=None):
+    def _emit(self, kind, frame, fields=(), error=None, parameters=None):
         event = dict(frame, kind=kind, seq=len(self.data['events']) + 1)
+        if parameters:
+            event['parameters'] = parameters
         module = self.data['modules'][frame['moduleId'] - 1]
         parents = set()
         if error:
@@ -373,12 +420,19 @@ class _Recorder:
         edges = [{'from': source, 'to': frame['callId']} for source in sorted(parents)]
         for edge in edges:
             self._charge(edge)
+        # Keep the final record aligned with published boundaries even if the
+        # next command fails or the metadata exceeds the live channel budget.
+        paused = self.debug and not error and self.debug.publish(event, module['path'], len(self.stack), event[io])
         self.data['events'].append(event)
         self.data['edges'].extend(edges)
+        if paused:
+            self.debug.wait(event, len(self.stack))
 
     def _stop(self, exc):
         self.stopped = True
         self.warn(str(exc) if isinstance(exc, _Limit) else f'采集中断（{type(exc).__name__}）')
+        if self.debug:
+            self.debug.abort('采集中断，无法继续调试')
 
     def enter(self, module, args, kwargs):
         if self.stopped:
@@ -392,7 +446,8 @@ class _Recorder:
                          parentCallId=self.stack[-1]['callId'] if self.stack else None)
             if self.stack:
                 frame['source'] = _call_site(self.root, self.paths)
-            self._emit('enter', frame, [('args', args), ('kwargs', kwargs)])
+            parameters = _parameters(module, args, kwargs) if self.synthetic else None
+            self._emit('enter', frame, [('args', args), ('kwargs', kwargs)], parameters=parameters)
             item['calls'] += 1
             self.stack.append(frame)
         except Exception as exc:
@@ -420,7 +475,7 @@ class _Recorder:
             self._stop(exc)
 
 
-def observe(model, args, kwargs, options, root):
+def observe(model, args, kwargs, options, root, *, synthetic=False, debug=None):
     """Run one eager forward and return its unchanged output and JSON evidence."""
     handles = []
     output = None
@@ -428,15 +483,20 @@ def observe(model, args, kwargs, options, root):
     try:
         directory = Path(root).resolve()
         entries = _hierarchy(model, directory)
-        recorder = _Recorder(entries, options, directory)
+        recorder = _Recorder(entries, options, directory, synthetic, debug)
         data = recorder.data
+        if debug:
+            debug.bind(torch, entries, _Limit)
         recorder.warn('仅记录模块钩子可见调用。直接调用 forward、函数式及融合操作可能缺失。依赖仅含可确认的张量对象传递。', False)
         with _evaluation(model, entries):
             for module, _ in entries.values():
                 handles.append(module.register_forward_pre_hook(recorder.enter, with_kwargs=True))
                 handles.append(module.register_forward_hook(recorder.success))
                 handles.append(module.register_forward_hook(recorder.leave, always_call=True))
-            output = model(*args, **kwargs)
+            if debug:
+                output = debug.execute(model, args, kwargs, recorder)
+            else:
+                output = model(*args, **kwargs)
         if not data['events'] or recorder.stack:
             recorder.warn('实际调用记录缺失或不完整')
         if recorder.requests:

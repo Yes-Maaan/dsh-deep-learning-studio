@@ -81,6 +81,13 @@ class Value:
     transforms: tuple = ()
     axis: tuple = ()  # (origin, rank, position) from an exact shape unpack
     refold: tuple = ()  # recoverable only by flattening the same pair again
+    # Precision added after the base graph was introduced. Keep these routes
+    # out of the original signature and bridge indices used by saved drawings.
+    details: tuple = ()
+    # A broadcast can be followed by a layout change before its *single*
+    # result enters a block. Preserve that order apart from the old ports.
+    joined: tuple = ()
+    sum_only: bool = False
 
 
 EMPTY = Value({})
@@ -228,6 +235,69 @@ class Forward:
     def transfer(self, value, dest, conditional):
         for origin, possible in value.ports.items():
             self.cross(origin, dest, conditional or possible, value.modified, value.label, value.transforms)
+        chain = value.joined or value.transforms
+        if (chain and chain[0]['kind'] == 'Broadcast' and not conditional and not self.when
+                and not any(value.ports.values()) and len(value.ports) == chain[0].get('count', 2)):
+            if value.sum_only:
+                chain = (dict(chain[0], operation='add'), *chain[1:])
+            self.joint_port(value, dest, chain)
+        for origin, possible, chain in value.details:
+            self.detail_route(origin, dest, conditional or possible, chain)
+
+    def joint_port(self, value, dest, chain):
+        child = self.graph.nodes[dest[0]-1]
+        if dest[2] or not child['parent'] or any(origin[2] for origin in value.ports):
+            return
+        owner = self.graph.nodes[child['parent']-1]
+        if owner is self.node:
+            # Plain modules need the additional transform but already use one slot.
+            if value.joined:
+                self.graph.joined.append((owner, child, dest[1], tuple(value.ports), None, chain))
+            return
+        if (owner['parent'] != self.node['id'] or owner['type'] != 'ModuleList'
+                or owner['id'] in self.graph.incomplete):
+            return
+        mapping = self.graph.bridges.get((owner['id'], 'inputs'), {})
+        slots = tuple(mapping.get((source, value.modified, str(value.transforms))) for source in value.ports)
+        if None not in slots and len(set(slots)) == len(slots):
+            self.graph.joined.append((self.node, owner, dest[1], tuple(value.ports), slots, chain))
+
+    def detail_route(self, origin, dest, conditional, chain):
+        """Retain the exact argument slot across an activation and a layer loop."""
+        if origin[2] or dest[2] or max(origin[1], dest[1]) >= 512:
+            return
+        origin_id, dest_id = origin[0], dest[0]
+        src, dst = self.graph.nodes[origin_id-1], self.graph.nodes[dest_id-1]
+        def boundary(n):
+            if n is self.node or n['parent'] == self.node['id']:
+                return n
+            if n['parent']:
+                owner = self.graph.nodes[n['parent']-1]
+                if (owner['parent'] == self.node['id'] and owner['type'] == 'ModuleList'
+                        and owner['id'] not in self.graph.incomplete):
+                    return owner
+        a, b = boundary(src), boundary(dst)
+        if not a or not b or (a is b and a is not self.node):
+            return
+        if a is not src and ([0, origin_id] not in a.get('outRefs', ()) or origin[1] != 0):
+            return
+        if b is not dst and [dest[1], dest_id] not in b.get('inRefs', ()):
+            return
+        def add(owner, source, port, target, slot, changed=False):
+            edges = owner.setdefault('derivedPorts', {}).setdefault('edges', [])
+            edge = dict(fromPort=port, fromCall=0, to=target['id'], toPort=slot, toCall=0,
+                        conditional=conditional, modified=changed, **{'from': source['id']})
+            if changed and chain:
+                edge['transforms'] = list(chain)
+            if changed and self.when and owner is self.node:
+                edge['when'] = dict(port=self.when[0], isNone=self.when[1])
+            if len(edges)<512 and edge not in edges and edge not in owner.get('portEdges', ()):
+                edges.append(edge)
+        if a is not src:
+            add(a, src, origin[1], a, 0)
+        if b is not dst:
+            add(b, b, dest[1], dst, dest[1])
+        add(self.node, a, origin[1], b, dest[1], True)
 
     def cross(self, origin, dest, possible, modified, label, transforms):
         left, right = self.lineage(origin[0]), self.lineage(dest[0])
@@ -246,7 +316,10 @@ class Forward:
         source = origin
         for key in left[1:]:
             parent = self.graph.nodes[key - 1]
-            output = self.graph.bridge(parent, 'outputs', source, 0, '')
+            # The consumer can read only the second tuple item, or read the
+            # two in reverse order. Its first use is not the tuple's slot 0.
+            slot = source[1] if self.graph.tuple_outputs.get(source[0], 0) > source[1] else 0
+            output = self.graph.bridge(parent, 'outputs', source, slot, '')
             if output is None:
                 return
             self.graph.transfer(parent, source, output, possible)
@@ -276,16 +349,12 @@ class Forward:
             formal = signature[0][1].args
             dynamic |= positional > len(formal.posonlyargs) + len(formal.args) - 1
         for i, arg in enumerate(args):
+            keyword = expr.keywords[i - positional].arg if i >= positional else None
+            slot = names.index(keyword) if not dynamic and keyword in names else i
             for source, possible in arg.refs.items():
-                self.route(source, key, possible or self.conditional, i, arg.label)
-            if dynamic:
+                self.route(source, key, possible or self.conditional, slot, arg.label)
+            if dynamic or (i >= positional and keyword not in names):
                 continue
-            slot = i
-            if i >= positional:
-                keyword = expr.keywords[i - positional].arg
-                if keyword not in names:
-                    continue
-                slot = names.index(keyword)
             self.transfer(arg, (key, slot, call), self.conditional)
         label = dest['path'][len(self.prefix):]
 
@@ -437,6 +506,17 @@ class Forward:
         if isinstance(func, ast.Attribute) and func.attr in ('new_zeros', 'new_ones', 'new_empty', 'new_full'):
             return combined(args, known=False)
         result = combined([receiver, *args], known=False)
+        if (isinstance(func, ast.Attribute) and func.attr in ('view', 'reshape', 'contiguous')
+                and receiver.details and not expr.keywords):
+            # Unresolved sizes keep the dependency, never the old dimensions.
+            dims = [self.integer(arg) for arg in expr.args]
+            reshape = func.attr != 'contiguous'
+            valid = reshape and 0 < len(dims) <= 12 and dims.count(-1) <= 1 and all(
+                v is not None and (v > 0 or v == -1) for v in dims)
+            extra = ({'kind':'Reshape', 'dims':dims},) if valid else ()
+            return replace(result, details=tuple((source, possible, steps + extra
+                if steps and len(steps) < 8 and (valid or not reshape) else ())
+                for source, possible, steps in receiver.details))
         if (self.graph.project.symbol(self.file, func) == 'torch.nn.functional.grid_sample'
                 and name.partition('.')[0] in self.graph.project.names[self.file]
                 and name.partition('.')[0] not in self.refs and len(expr.args) >= 2):
@@ -447,6 +527,13 @@ class Forward:
         if isinstance(func, ast.Attribute) and func.attr in TENSOR_METHODS and receiver.ports:
             # Reshape sizes, dtype templates and similar metadata aren't tensor inputs.
             data = [receiver, *args] if func.attr in ('masked_fill', 'matmul', 'bmm') else [receiver]
+            joint = receiver.joined or receiver.transforms
+            if (joint and joint[0]['kind'] == 'Broadcast' and len(joint) < 8
+                    and func.attr in ('permute', 'transpose', 'movedim', 'moveaxis', 'contiguous')):
+                one = replace(receiver, ports={next(iter(receiver.ports)): False}, modified=False, transforms=())
+                tail = self.transforms(one, func.attr, expr)
+                if tail:
+                    return replace(result, ports=receiver.ports, joined=(*joint, *tail), sum_only=receiver.sum_only)
             if func.attr in ('view', 'reshape') and not expr.keywords:
                 chain, refold = self.reshape_axes(receiver, expr.args)
                 if chain or refold:
@@ -454,6 +541,12 @@ class Forward:
             return replace(result, ports=combined(data).ports, transforms=self.transforms(receiver, func.attr, expr))
         namespace, _, op = self.graph.project.symbol(self.file, func).rpartition('.')
         root = name.partition('.')[0]
+        if (root in self.graph.project.names[self.file] and root not in self.refs
+                and namespace == 'torch.nn.functional' and op == 'silu' and len(expr.args) == 1
+                and all(kw.arg == 'inplace' for kw in expr.keywords) and 0 < len(args[0].ports) <= 8):
+            data = args[0]
+            chain = data.transforms if data.modified else ({'kind':'Identity'},)
+            return replace(result, details=tuple((port, possible, chain) for port, possible in data.ports.items()))
         if (root in self.graph.project.names[self.file] and root not in self.refs
                 and namespace in ('torch', 'torch.nn.functional') and op in TENSOR_FUNCTIONS):
             fields = ('input',)
@@ -519,7 +612,8 @@ class Forward:
             count = len(result.ports)
             if 2 <= count <= 8 and all((not side.modified and len(side.ports) == 1) or
                     (len(side.transforms) == 1 and side.transforms[0]['kind'] == 'Broadcast') for side in sides):
-                return replace(result, transforms=({'kind': 'Broadcast', **({'count': count} if count > 2 else {})},))
+                summing = isinstance(expr.op, ast.Add) and all(not v.modified or v.sum_only for v in sides)
+                return replace(result, transforms=({'kind': 'Broadcast', **({'count': count} if count > 2 else {})},), sum_only=summing)
             return result
         return combined((self.value(part) for part in ast.iter_child_nodes(expr) if not isinstance(part, ast.expr_context)),
                         known=isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.Compare)))

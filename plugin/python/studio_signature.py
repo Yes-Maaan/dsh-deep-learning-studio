@@ -163,6 +163,7 @@ class Axis:
     size: int = 0
     multiple: int = 1
     conflict: bool = False
+    minimum: int = 1
 
     def fix(self, n):
         if positive(n):
@@ -195,7 +196,7 @@ class Constraints:
     def __init__(self, graph, fields):
         self.graph, self.fields = graph, fields
         self.axes, self.conditions, self.notes = {}, {}, {}
-        self.pending, self.warnings = [], []
+        self.pending, self.minimums, self.warnings = [], [], []
         self.masks = []
         self.shared = []
         self.projections = []
@@ -303,6 +304,26 @@ class Constraints:
                 if key in ports and type(dim) is int:
                     self.pending.append((ports[key], dim, b))
 
+        def lower_bound(expr, bound, strict):
+            limit = value(bound)
+            if type(limit) is not int or not positive(limit + int(strict)):
+                return
+            limit += int(strict)
+            axis = value(expr)
+            if isinstance(axis, Axis):
+                axis.minimum = max(axis.minimum, limit)
+                return
+            # A direct x.size(i) check can precede a convolution or a shape
+            # unpacking that establishes the rank. Apply only after that is known.
+            if isinstance(expr, ast.Subscript):
+                key, dim = tensor_of(expr.value), value(expr.slice)
+            elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == 'size' and len(expr.args) == 1:
+                key, dim = dotted(expr.func.value), value(expr.args[0])
+            else:
+                return
+            if key in ports and type(dim) is int:
+                self.minimums.append((ports[key], dim, limit))
+
         def guard(test, success, condition):
             self.graph.step()
             if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And if success else ast.Or):
@@ -313,6 +334,11 @@ class Constraints:
                 if items(a) and tensor_of(b) or isinstance(a, ast.Constant):
                     a, b = b, a
                 equal(a, b, condition)
+            elif condition is None and isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.Gt, ast.GtE, ast.Lt, ast.LtE)):
+                op, a, b = test.ops[0], test.left, test.comparators[0]
+                if isinstance(op, (ast.Gt, ast.GtE)) != success:
+                    a, b = b, a
+                lower_bound(a, b, isinstance(op, (ast.Gt, ast.Lt)) == success)
             elif not success and isinstance(test, ast.BinOp) and isinstance(test.op, ast.Mod):
                 equal(test, ast.Constant(value=0), condition)
 
@@ -426,6 +452,17 @@ class Constraints:
         axes = self.declare(index, dims, kind + ' 输入推导')
         if axes:
             axes[position.index(axis % len(names))].fix(fixed)
+            if kind in ('Conv1d', 'Conv2d', 'Conv3d') and not any(s['kind'] == 'SpatialPad' for s in transforms):
+                def spatial(key):
+                    nums = op.get(key)
+                    if key == 'padding' and nums == 'valid':
+                        nums = 0
+                    return [nums] * n if type(nums) is int else nums if isinstance(nums, list) and len(nums) == n else [None] * n
+
+                for j, (kernel, pad, dilation) in enumerate(zip(spatial('kernelSize'), spatial('padding'), spatial('dilation'))):
+                    if positive(kernel) and positive(dilation) and type(pad) is int and pad >= 0:
+                        dest = axes[position.index(len(names) - n + j)]
+                        dest.minimum = max(dest.minimum, 1 + dilation * (kernel - 1) - 2 * pad)
         if transforms:
             self.note(index, ' → '.join(step['kind'] for step in transforms))
 
@@ -477,6 +514,10 @@ class Constraints:
             axes = self.axes.get(i, [])
             if -len(axes) <= index < len(axes):
                 axes[index].fix(n)
+        for i, index, n in self.minimums:
+            axes = self.axes.get(i, [])
+            if -len(axes) <= index < len(axes):
+                axes[index].minimum = max(axes[index].minimum, n)
         labels, allocated = {}, set()
 
         def render(axis):
@@ -499,8 +540,12 @@ class Constraints:
                 for key in ('recommendedShape', 'recommendedDtype', 'recommendation'):
                     field.pop(key, None)
                 field['shape'] = [render(a) for a in axes]
-                if any(a.conflict or a.size % a.multiple for a in axes):
+                if any(a.conflict or a.size % a.multiple or (a.size and a.size < a.minimum) for a in axes):
                     self.warnings.append(f"{field['name']} 的静态维度约束冲突，请核对模型。")
+                minimums = {str(j): a.minimum for j, a in enumerate(axes) if a.minimum > 1}
+                if minimums:
+                    field['minimum'] = minimums
+                    self.note(i, '尺寸下限 ' + '、'.join(f'{render(axes[int(k)])} ≥ {v}' for k, v in minimums.items()))
                 divisors = {str(j): a.multiple for j, a in enumerate(axes) if a.multiple > 1}
                 if divisors:
                     field['divisible'] = divisors

@@ -11,6 +11,10 @@ const supported = kind => preserves.test(kind) || spatial.test(kind) || ['Linear
 
 function studioFlowOperator(m) {
   const op=m?.operator || {}
+  if(/^torchvision\.models\.swin_transformer\.SwinTransformerBlock(?:V2)?$/.test(m?.external)){
+    if(op.kind==='StochasticDepth')return {kind:'Identity'}
+    if(/^ShiftedWindowAttention(?:V2)?$/.test(op.kind))return {...op,windowAttention:true}
+  }
   if(op.kind==='StochasticDepth' && /^(?:torchvision\.)?ops\.stochastic_depth\.StochasticDepth$/.test(m.external))return {kind:'Identity'}
   if(op.kind==='MLP' && /^(?:torchvision\.)?ops\.misc\.MLP$/.test(m.external) && positive(op.outFeatures))return {...op,kind:'Linear'}
   return op
@@ -81,6 +85,34 @@ function studioFlowBroadcast(a,b) {
     else return null
   }
   return out
+}
+
+// Multi-source expressions are evaluated in two stages. Each incoming edge
+// describes the SAME operation on all operands, followed by one layout change.
+// Transforming the operands separately would be wrong for different ranks.
+function studioMergedShape(group) {
+  const first=group[0], count=first.ops[0].count??2
+  if(!index(count)||count<2||count>64||group.length!==count||first.ops.length>8)return null
+  const spec=JSON.stringify(first.ops)
+  if(group.some(v=>JSON.stringify(v.ops)!==spec))return null
+  let dims=group.map(v=>v.shape).reduce(studioFlowBroadcast)
+  for(const op of first.ops.slice(1)){
+    if(!dims||!op)return null
+    if(op.kind==='Identity')continue
+    if(!['Permute','Transpose','Movedim'].includes(op.kind))return null
+    dims=studioFlowTransform(dims,op)
+  }
+  return dims
+}
+
+// Overlay only verified, non-executable routes. Original arrays still take
+// part in the session revision so old diagrams can be reopened unchanged.
+export function studioRoutedNode(node){
+  const routes=node.derivedPorts?.routing
+  if(!routes)return node
+  const result={...node}
+  for(const field of ['inputs','portEdges','inRefs','conditionalInRefs'])if(Array.isArray(routes[field]))result[field]=routes[field]
+  return result
 }
 
 function studioFlowTransform(x,op) {
@@ -218,12 +250,114 @@ function put(map,port,value) {
   }
 }
 
+// A bounded expression describes how a size depends on a particular entry
+// axis. Re-evaluate it after editing the inputs, without evaluating source text.
+function studioDerivedPorts(graph,seeds){
+  const resolved=new Map(), repeated=new Map()
+  let budget=100000
+  for(const owner of graph.nodes)for(const e of owner.portEdges||[]){
+    if(e.fromCall>0&&e.from!==owner.id)repeated.set(e.from,Math.max(repeated.get(e.from)||0,e.fromCall+1))
+    if(e.toCall>0&&e.to!==owner.id)repeated.set(e.to,Math.max(repeated.get(e.to)||0,e.toCall+1))
+  }
+  function size(expr,ctx,depth=0){
+    if(--budget<0||depth>24)return null
+    if(index(expr))return expr<=2**31?expr:null
+    if(!Array.isArray(expr))return null
+    const [op,a,b]=expr
+    if(op==='ifNone'&&expr.length===4&&index(a)){
+      const port=seeds[a]
+      if(!port)return null
+      if(!port.isNone&&port.evidence!=='given')ctx.weak=true
+      return size(port.isNone?b:expr[3],ctx,depth+1)
+    }
+    if(expr.length!==3)return null
+    if(op==='axis'){
+      const port=index(a)&&seeds[a]
+      if(!port||port.isNone||!Number.isInteger(b)||b< -16||b>=16)return null
+      if(port.evidence==='recommended')ctx.weak=true
+      const d=port.shape?.at(b)
+      return positive(d)||typeof d==='string'&&/^[\p{L}_][\p{L}\p{N}_]{0,63}$/u.test(d)?d:null
+    }
+    const x=size(a,ctx,depth+1),y=size(b,ctx,depth+1)
+    if(x==null||y==null||!['add','sub','mul','floor','ceil','mod'].includes(op))return null
+    if(['floor','ceil','mod'].includes(op)&&!positive(y))return null
+    if(typeof x==='number'&&typeof y==='number'){
+      const d=op==='mul'?x*y:op==='add'?x+y:op==='sub'?x-y:op==='ceil'?Math.ceil(x/y):op==='floor'?Math.floor(x/y):((x%y)+y)%y
+      return Number.isSafeInteger(d)&&Math.abs(d)<=2**31?d:null
+    }
+    if(op==='mul'&&x===1)return y
+    if((op==='mul'||op==='floor'||op==='ceil')&&y===1)return x
+    if(op==='mod')return null
+    const text=op==='floor'?`⌊${x}/${y}⌋`:op==='ceil'?`⌈${x}/${y}⌉`:op==='mul'?`${x}·${y}`:`(${x}${op==='add'?'+':'-'}${y})`
+    return text.length<=96?text:null
+  }
+  for(const n of graph.nodes){
+    const meta=n.derivedPorts
+    if(!meta||(repeated.has(n.id)&&meta.commonCalls!==repeated.get(n.id))||budget<0)continue
+    const row={inputs:new Map(),outputs:new Map()}
+    for(const field of ['inputs','outputs']){
+      if(!Array.isArray(meta[field]))continue
+      const seen=new Set()
+      for(const entry of meta[field].slice(0,512)){
+        const i=entry?.index,name=entry?.name||n[field]?.[i]||(!i?(field==='outputs'?'output':'input'):'')
+        if(!index(i)||i>=512||typeof name!=='string'||!/^[_\p{L}][_\p{L}\p{M}\p{N}]{0,127}$/u.test(name))continue
+        if(seen.has(i)){row[field].delete(i);continue}
+        seen.add(i)
+        const ctx={weak:entry.recommended===true},p={name}
+        if(Object.hasOwn(entry,'value')){
+          const v=entry.value
+          if(v===null)Object.assign(p,{isNone:true,evidence:'declared'})
+          else if(typeof v==='boolean')Object.assign(p,{control:'bool',value:v,evidence:'declared'})
+          else {
+            const d=size(v,ctx)
+            p.control='scalar'
+            if(positive(d)||typeof d==='string'||d===0)Object.assign(p,{value:d,evidence:ctx.weak?'recommended':Array.isArray(v)?'inferred':'declared'})
+          }
+        }else if(Array.isArray(entry.shape)&&entry.shape.length<=16){
+          const dims=entry.shape.map(d=>size(d,ctx))
+          if(dims.every(d=>positive(d)||typeof d==='string'))Object.assign(p,fact(dims,ctx.weak?'recommended':'inferred'))
+        }
+        if(field==='outputs'&&index(entry.residualInput))p.residualInput=entry.residualInput
+        if(field==='outputs'&&index(entry.whenEnabled)&&n.signature?.inputs?.[entry.whenEnabled]?.kind==='bool'){
+          p.whenEnabled=n.signature.inputs[entry.whenEnabled].name
+        }
+        // A container has no forward of its own. Optional parameters of a
+        // child are not additional incoming tensors on the collapsed card.
+        if(field==='inputs'&&n.type==='ModuleList'&&i>=(n.inputs?.length||0)&&!p.control&&!p.shape)continue
+        row[field].set(i,p)
+      }
+    }
+    if(row.inputs.size||row.outputs.size)resolved.set(n.id,row)
+  }
+  return resolved
+}
+
+function studioApplyDerived(map,details,inputs){
+  if(!details)return
+  for(const [i,p] of details){
+    const known=map.get(i)||fact(null)
+    if(known.isNone||known.control)continue
+    if(p.isNone||p.control){
+      if(!known.shape)map.set(i,{...known,...p})
+      continue
+    }
+    if(p.shape&&studioRefines(known,p.shape))map.set(i,{...known,...fact(p.shape,p.evidence),...(p.whenEnabled?{whenEnabled:p.whenEnabled}:{})})
+    // An unresolved residual operand could still broadcast. Such a return is
+    // a recommendation, never a proof or a link to a different output slot.
+    else if(!p.shape&&inputs&&index(p.residualInput)){
+      const candidate=inputs.get(p.residualInput)?.shape
+      if(candidate&&candidate.length&&!candidate.includes('?')&&studioRefines(known,candidate))map.set(i,{...known,...fact(candidate,'recommended')})
+    }
+  }
+}
+
 // All-port inference and single-port tracing share the same scheduling,
 // call-site separation, transform rules and missing-evidence semantics.
 export function studioShapeFlow(graph,shapes=[]) {
+  if(graph.nodes.some(n=>n.derivedPorts?.routing))graph={...graph,nodes:graph.nodes.map(studioRoutedNode)}
   const nodes={}, calls=new Map(), root=graph.nodes[0]
   if(!root)return {nodes,gaps:[]}
-  for(const m of graph.nodes)calls.set(m.id,{...m,m})
+  for(const m of graph.nodes)calls.set(m.id,{...m,m,portEdges:m.derivedPorts?.edges?.length?[...(m.portEdges||[]),...m.derivedPorts.edges]:m.portEdges})
   const signature=root.signature?.inputs || []
   const count=Math.max(signature.length,root.inputs?.length||0)
   const seeds=Array.from({length:count},(_,i)=>{
@@ -232,29 +366,36 @@ export function studioShapeFlow(graph,shapes=[]) {
     return {name:entry?.name || root.inputs?.[i] || `输入 ${i+1}`,...fact(shape,Array.isArray(given)?'given':entry?.shape?'declared':'recommended'),
       ...(given===null && (!entry?.kind || ['tensor','unknown'].includes(entry.kind)) ? {isNone:true} : {})}
   })
-  const flow={nodes,gaps:[]}
+  const flow={nodes,gaps:[]},derived=studioDerivedPorts(graph,seeds)
   const save=(call,values,outputs,conditional)=>{
     const prior=nodes[call.id], op=studioFlowOperator(call.m)
+    const details=derived.get(call.id)
+    studioApplyDerived(values,details?.inputs)
+    studioApplyDerived(outputs,details?.outputs,values)
     function ports(field,map) {
       const names=call[field] || [], previous=prior?.[field], output=field==='outputs'
       let size=Math.max(names.length,previous?.length || 0,output ? 1 : 0)
+      if(details)for(const i of details[field].keys())size=Math.max(size,i+1)
       for(const i of map.keys())size=Math.max(size,i+1)
       if(!output && op.kind==='MultiheadAttention')size=Math.max(size,3)
       else if(!output && supported(op.kind))size=Math.max(size,1)
       return Array.from({length:Math.min(size,4096)},(_,i)=>{
         const label=output ? '输出' : '输入'
         const role=!output && op.kind==='MultiheadAttention' && ['query','key','value'][i]
-        const name=(!output && call.id===root.id && seeds[i]?.name) || names[i] || role || `${label} ${i+1}`
+        const name=(!output && call.id===root.id && seeds[i]?.name) || (!output&&call.derivedPorts?.routing?.inputs?.[i]) ||
+          details?.[field].get(i)?.name || names[i] || role || `${label} ${i+1}`
         const value=map.get(i) || (output && (i || call.portEdges) ? fact(null) : declared(op,i,output))
         // A reused module has one card. Differing invocations must not make
         // that card silently show the last invocation's dimensions.
         if(prior && JSON.stringify(previous[i]?.shape)!==JSON.stringify(value.shape))return {name,...fact(null)}
-        return {name,shape:value.shape,evidence:value.evidence,...(value.isNone ? {isNone:true} : {})}
+        return {name,shape:value.shape,evidence:value.evidence,...(value.isNone ? {isNone:true} : {}),
+          ...(value.whenEnabled?{whenEnabled:value.whenEnabled}:{}),
+          ...(value.control?{control:value.control}:{}),...(value.value!=null?{value:value.value}:{})}
       })
     }
     nodes[call.id]={inputs:ports('inputs',values),outputs:ports('outputs',outputs),conditional:!!(conditional || prior?.conditional)}
   }
-  flow.gaps=studioFlowTrace({static:true},{calls},root.id,null,null,null,{seeds,save}).gaps
+  flow.gaps=studioFlowTrace({static:true},{calls},root.id,null,null,null,{seeds,save,derived}).gaps
   for(const call of calls.values())if(!nodes[call.id])save(call,new Map(),new Map(),call.conditional)
   const bindings=new Map()
   for(const [i,port] of signature.entries())if(Array.isArray(shapes?.[i])){
@@ -264,6 +405,201 @@ export function studioShapeFlow(graph,shapes=[]) {
     const port=nodes[root.id].outputs[i]
     if(port && !port.shape && Array.isArray(out.recommendedShape)){
       Object.assign(port,{name:out.name||port.name,...fact(out.recommendedShape.map(d=>bindings.get(d)??d),'recommended')})
+    }
+  }
+  return flow
+}
+
+// The topic graph stores labelled dimensions, not Python argument names. Decode
+// only the non-executable axis grammar accepted by the drawing tool.
+function studioTopicDims(value){
+  if(typeof value!=='string'||value.length>410)return null
+  const match=/^(?:推荐 )?\[([^\[\]]*)\]$/u.exec(value)
+  if(!match)return null
+  const axes=match[1]?match[1].split(',').map(v=>v.trim()):[]
+  if(axes.length>16||!axes.every(v=>/^[A-Za-z0-9_?×*()+\/-]{1,24}$/u.test(v)))return null
+  return axes.map(v=>/^\d+$/.test(v)&&Number(v)<=2**30?Number(v):v)
+}
+
+export function studioTopicFlow(graph){
+  const nodes={},root=graph.nodes[0],byId=new Map(graph.nodes.map(n=>[n.id,n]))
+  const bound=(refs,i)=>byId.get(refs?.find(([port])=>port===i)?.[1])
+  for(const n of graph.nodes){
+    const ports=field=>(n[field]||[]).map((value,i)=>{
+      const input=field==='inputs'
+      const step=n===root?bound(input?root.inRefs:root.outRefs,i):n
+      const label=input?step?.inputLabel:step?.outputLabel
+      const shape=studioTopicDims(value),hint=input&&(n===root||i===0)?step?.inputHint:null
+      return {name:label||`${input?'输入':'输出'} ${i+1}`,
+        ...fact(shape||studioTopicDims(hint),!shape&&hint?.startsWith('推荐 ')?'recommended':'topic')}
+    })
+    nodes[n.id]={inputs:ports('inputs'),outputs:ports('outputs'),conditional:!!n.conditional}
+  }
+  return {nodes,gaps:[]}
+}
+
+// Show a supplemental dimension only where it refines a missing/partial fact.
+// Never feed it back to the scanner, an execution request, or a measured call.
+function studioRefines(known,dims){
+  if(!dims||known?.isNone||!known||dims.includes('…'))return false
+  if(!known.shape)return true
+  const prior=known.shape,partial=prior[0]==='…'
+  if(!partial&&!prior.includes('?'))return false
+  const tail=partial?prior.slice(1):prior
+  if(partial?dims.length<tail.length:dims.length!==tail.length)return false
+  return tail.every((d,i)=>d==='?'||d===dims[dims.length-tail.length+i])
+}
+
+// Detail, trace, overview and offline pages share this read-only projection.
+// An explicit topics argument comes from the already checked export payload.
+export function studioDisplayFlow(graph,shapes=[],topics,portShapes,base){
+  const flow=base||studioShapeFlow(graph,shapes),drawing=graph.drawing
+  if(!topics && drawing && graph.id && graph.revision && drawing.model===graph.id && drawing.revision===graph.revision &&
+      JSON.stringify(drawing.shapes||[])===JSON.stringify(shapes||[])){
+    topics=drawing.topics
+    portShapes=drawing.portShapes
+  }
+  const byId=new Map(graph.nodes.map(n=>[n.id,n])),root=graph.nodes[0]
+  if(!root)return flow
+  for(const [i,field] of (root.signature?.inputs||[]).entries()){
+    const p=flow.nodes[root.id].inputs[i]
+    if(p&&!p.shape&&!p.isNone&&['bool','scalar'].includes(field.kind))p.control=field.kind
+  }
+  if(topics?.length||portShapes?.length){
+    const candidates=new Map(),reused=new Set(),next=new Map(),incoming=new Map(),queue=[]
+    const inputSlots=new Map()
+    function registerSlot(id,i){
+      if(!index(i))return
+      if(!inputSlots.has(id))inputSlots.set(id,new Set())
+      inputSlots.get(id).add(i)
+    }
+    const key=(id,field,i)=>`${id}/${field}/${i}`
+    const port=(id,field,i)=>flow.nodes[id]?.[field]?.[i]
+    const joins=new Map()
+    for(const owner of graph.nodes.map(studioRoutedNode))for(const e of [...(owner.portEdges||[]),...(owner.derivedPorts?.edges||[])]){
+      if(e.from===owner.id)registerSlot(owner.id,e.fromPort)
+      if(e.to!==owner.id)registerSlot(e.to,e.toPort)
+      if(e.transforms!=null&&!Array.isArray(e.transforms))continue
+      for(const op of e.transforms||[])if(index(op?.gridPort))registerSlot(owner.id,op.gridPort)
+      if(e.fromCall>0&&e.from!==owner.id)reused.add(e.from)
+      if(e.toCall>0&&e.to!==owner.id)reused.add(e.to)
+      const target=key(e.to,e.to===owner.id?'outputs':'inputs',e.toPort)
+      incoming.set(target,(incoming.get(target)||0)+1)
+      if(e.conditional||e.when||e.fromCall||e.toCall)continue
+      const ops=e.transforms||[]
+      if([e.from,e.to].some(id=>id!==owner.id&&byId.get(id)?.parent!==owner.id))continue
+      const source=key(e.from,e.from===owner.id?'inputs':'outputs',e.fromPort)
+      if(ops[0]?.kind==='Broadcast'){
+        if(!joins.has(target))joins.set(target,{dest:[e.to,e.to===owner.id?'outputs':'inputs',e.toPort],sources:[]})
+        joins.get(target).sources.push({ops,port:port(e.from,e.from===owner.id?'inputs':'outputs',e.fromPort)})
+        if(!next.has(source))next.set(source,[])
+        next.get(source).push({dest:joins.get(target).dest,join:joins.get(target),ops:[]})
+        continue
+      }
+      if((e.modified&&!ops.length)||ops.length>32||!ops.every(t=>supported(t?.kind)))continue
+      if(!next.has(source))next.set(source,[])
+      next.get(source).push({dest:[e.to,e.to===owner.id?'outputs':'inputs',e.toPort],ops})
+    }
+    function transfer(shape,ops){
+      for(const op of ops){
+        if(!shape||shape.includes('…'))return null
+        const result=infer(op,new Map([[0,{shape}]]),()=>{})
+        if(result.evidence!=='inferred')return null
+        shape=result.shape
+      }
+      return shape
+    }
+    // A summary may include an earlier reshape in its description of a block.
+    // Check the first direct consumers' declared suffix before using that input.
+    const compatible=(k,shape)=>{
+      for(const {dest,ops,join} of next.get(k)||[]){
+        if(join)continue
+        const other=port(...dest)
+        if(other?.isNone)return false
+        if(other?.shape?.[0]==='…'&&!studioRefines(other,transfer(shape,ops)))return false
+      }
+      return true
+    }
+    for(const diagram of topics||[]){
+      const steps=diagram.nodes.slice(1),local=studioTopicFlow(diagram).nodes
+      const ids=steps.map(n=>Number(/^步骤[1-9]\d*\.模块([1-9]\d*)$/u.exec(n.path)?.[1]))
+      const counts=new Map()
+      for(const id of ids)counts.set(id,(counts.get(id)||0)+1)
+      for(const [j,step] of steps.entries()){
+        const id=ids[j],node=byId.get(id),row=flow.nodes[id]
+        // Several operations can be anchored to a single enclosing class.
+        // Their dimensions remain step annotations, never arbitrary port facts.
+        if(!node||counts.get(id)!==1||reused.has(id)||step.conditional||node.conditional||node.functionalSite)continue
+        if(id===root.id&&steps.length!==1)continue
+        for(const field of ['inputs','outputs']){
+          const values=local[step.id][field]
+          // The order of a summary's upstream steps does not specify Python
+          // argument positions. Multi-source inputs arrive via exact links.
+          if(values.length!==1||field==='inputs'&&step.inheritedInput)continue
+          const slots=inputSlots.get(id)
+          const single=field==='inputs'&&slots?.size===1&&node.portEdges?.length
+          if(row[field].length!==1&&!single)continue
+          const p=values[0],i=single?[...slots][0]:0
+          if(!p.shape||p.evidence!=='topic'||(p.shape.length&&p.shape.every(d=>d==='?')))continue
+          const k=key(id,field,i),prior=candidates.get(k)
+          if(!compatible(k,p.shape))continue
+          if(prior&&JSON.stringify(prior.shape)!==JSON.stringify(p.shape))prior.conflict=true
+          if(!prior)candidates.set(k,{id,field,i,shape:p.shape})
+        }
+      }
+    }
+    // A named port is more precise than a summary step. Require both the
+    // position and its verified name. Never infer an edge from this metadata.
+    const explicit=new Set()
+    for(const entry of Array.isArray(portShapes)?portShapes.slice(0,256):[]){
+      const {moduleId:id,field,index:i,name,shape}=entry||{}
+      if(!byId.has(id)||!['inputs','outputs'].includes(field)||!index(i)||reused.has(id))continue
+      const p=port(id,field,i),k=key(id,field,i)
+      if(!p||p.name!==name||p.control||p.isNone||!Array.isArray(shape)||!shape.length||shape.length>16||
+          !shape.every(d=>index(d)&&d<=2**30||typeof d==='string'&&/^[A-Za-z0-9_?×*()+\/-]{1,24}$/u.test(d))||
+          !studioRefines(p,shape)||!compatible(k,shape))continue
+      const conflict=explicit.has(k)&&JSON.stringify(candidates.get(k).shape)!==JSON.stringify(shape)
+      if(!explicit.has(k))candidates.set(k,{id,field,i,shape,evidence:'ai'})
+      else if(conflict)candidates.get(k).conflict=true
+      explicit.add(k)
+    }
+    function offer(id,field,i,dims,evidence='topic'){
+      const p=port(id,field,i),k=key(id,field,i),candidate=candidates.get(k)
+      if(!studioRefines(p,dims)||['topic','ai'].includes(p.evidence)||p.control||reused.has(id)||candidate?.conflict||
+          (byId.get(id)?.conditional&&!explicit.has(k)))return
+      if(candidate&&JSON.stringify(candidate.shape)!==JSON.stringify(dims))return
+      Object.assign(p,{shape:dims.slice(),evidence})
+      queue.push({id,field,i,k,shape:p.shape,evidence})
+    }
+    for(const {id,field,i,shape,evidence} of candidates.values())offer(id,field,i,shape,evidence)
+    for(const {id,field,i,k,shape,evidence} of queue){
+      for(const {dest,ops,join} of next.get(k)||[]){
+        const count=incoming.get(key(...dest))
+        if(join){
+          if(join.sources.length!==count||count>64)continue
+          const dims=studioMergedShape(join.sources.map(v=>({ops:v.ops,shape:v.port?.shape})))
+          if(dims)offer(...dest,dims,join.sources.some(v=>v.port?.evidence==='ai')?'ai':evidence)
+        }else if(count===1)offer(...dest,transfer(shape,ops),evidence)
+      }
+      const node=byId.get(id),op=studioFlowOperator(node)
+      if(field==='inputs')for(const out of node.derivedPorts?.outputs||[]){
+        if(out.residualInput===i&&!out.shape)offer(id,'outputs',out.index,shape,'recommended')
+      }
+      if(field==='inputs'&&i===0&&!node.portEdges&&supported(op.kind)){
+        const result=infer(op,new Map([[0,{shape}]]),()=>{})
+        if(result.evidence==='inferred')offer(id,'outputs',0,result.shape,evidence)
+      }
+    }
+  }
+  // An intervening reshape may make the output different. Preserve the
+  // producer's hint as such instead of asserting it is the return shape.
+  for(const n of graph.nodes){
+    const row=flow.nodes[n.id]
+    for(const [i,p] of row.outputs.entries())if(!p.shape&&!p.isNone){
+      const refs=(n.outRefs||[]).filter(([slot])=>slot===i)
+      if(refs.length!==1)continue
+      const source=flow.nodes[refs[0][1]]?.outputs
+      if(source?.length===1&&source[0].shape)p.upstream=source[0].shape
     }
   }
   return flow
@@ -296,10 +632,11 @@ export function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
       if (gaps.length<64 && !gaps.includes(message)) gaps.push(message)
     }
     if (depth>64 || --budget<0) { warn('达到追踪上限'); return outputs }
+    if(all?.derived)studioApplyDerived(values,all.derived.get(id)?.inputs)
     const ports=[...values.keys()].sort((a,b)=>a-b), first=ports[0]
     for (const i of ports) {
       const v=values.get(i)
-      if (isStatic && !v.shape) Object.assign(v,declared(op,i))
+      if (isStatic && !v.shape && !v.control && !v.isNone) Object.assign(v,declared(op,i))
     }
     const input=values.get(first) || fact(null), conditional=!!call.conditional || [...values.values()].some(v=>v.conditional)
     const step={id,callIndex,layerNumber:m?.layerNumber,inputIndex:first,inputIndices:ports,
@@ -342,6 +679,13 @@ export function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
       }
     } else warn('缺少可确认的算子或端口依赖')
     step.outputIndices=[...outputs.keys()].sort((a,b)=>a-b)
+    if(!all)step.outputPorts=step.outputIndices.map(i=>{
+      const value=outputs.get(i),port=isStatic?flow?.nodes[id]?.outputs?.[i]:call.outputs?.[i]
+      const name=isStatic?(port?.name||call.outputs?.[i]):port?.path
+      const refine=isStatic&&!Array.isArray(shape)&&port?.shape&&
+        (studioRefines(value,port.shape)||JSON.stringify(value.shape)===JSON.stringify(port.shape))
+      return {index:i,name:name||`输出 ${i+1}`,shape:refine?port.shape:value.shape,evidence:refine?port.evidence:value.evidence}
+    })
     const output=outputs.get(step.outputIndices[0]) || fact(null)
     step.outputShape=output.shape
     step.outputEvidence=step.evidence=output.evidence
@@ -393,22 +737,22 @@ export function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
           }
           let v
           if (!isStatic) v=measured(b===entry ? owner.outputs?.[e.toPort] : ix.calls.get(b.id).inputs?.[e.toPort])
-          else if(e.transforms?.length===1 && e.transforms[0]?.kind==='Broadcast') {
+          else if(e.transforms?.[0]?.kind==='Broadcast') {
             // Only the joint pass sees both operands. A single-input trace
             // can use the result without adding the other operand's path.
             if(all) {
               const key=`${b.id}/${b.n}/${e.toPort}`
               if(!operands.has(key))operands.set(key,[])
               const group=operands.get(key), count=e.transforms[0].count ?? 2
-              group.push({shape:src.shape,conditional,count})
+              group.push({shape:src.shape,conditional,ops:e.transforms})
               if(!index(count) || count<2 || count>64 || group.length>count)v=fact(null)
               else if(group.length===count) {
                 conditional ||= group.some(p=>p.conditional)
-                const dims=group.every(p=>p.count===count) ? group.map(p=>p.shape).reduce(studioFlowBroadcast) : null
+                const dims=studioMergedShape(group)
                 v=fact(dims,'inferred')
               }
             } else {
-              const port=flow?.nodes[b.id]?.[b===entry ? 'outputs' : 'inputs'][e.toPort]
+              const port=!Array.isArray(shape)&&flow?.nodes[b.id]?.[b===entry ? 'outputs' : 'inputs'][e.toPort]
               v=port || fact(null)
             }
             if(v && !v.shape)warn('缺少可确认的广播维度')
@@ -423,7 +767,12 @@ export function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
                 else {v=fact(null);break}
               }
             }
-            if(!v.shape)warn('中间表达式改变了值，无法沿用形状')
+            if(!v.shape){
+              const field=b===entry?'outputs':'inputs'
+              const p=all?.derived?.get(b.id)?.[field].get(e.toPort) || (!Array.isArray(shape)&&flow?.nodes[b.id]?.[field]?.[e.toPort])
+              if(p?.shape&&['inferred','recommended'].includes(p.evidence))v={...fact(p.shape,p.evidence),...(p.whenEnabled?{whenEnabled:p.whenEnabled}:{})}
+              else warn('中间表达式改变了值，无法沿用形状')
+            }
           } else v=src
           if(v)put(b===entry ? outputs : b.values,e.toPort,{...v,conditional})
           if (!targets.has(e.fromPort)) targets.set(e.fromPort,new Set())
@@ -442,6 +791,7 @@ export function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
     for (const j of jobs.values()) if (!j.incoming) ready.push(j)
     for (const j of ready) {
       const c=ix.calls.get(j.id)
+      if(all?.derived&&!j.incoming&&!j.n)studioApplyDerived(j.values,all.derived.get(j.id)?.inputs)
       const pos=steps.length
       j.outs=j.values.size ? visit(c,j.values,isStatic ? j.n : (c.occurrence || 1)-1,depth+1,j.incoming>1) : new Map()
       j.step=steps[pos]
@@ -451,6 +801,20 @@ export function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
     if (!outputs.size) warn(isStatic ? '没有可确认的输出端口路径' : '张量身份缺失或变化，未追踪到模块输出')
   }
   visit(scope,new Map(all ? inputs.map((v,i)=>[i,{...v}]) : [[inputIndex,{...seed}]]),(scope.occurrence || 1)-1,0)
+  // Reconcile only the ports actually visited. A topic must never supply an
+  // extra dependency, change the selected path, or replace a measured tensor.
+  if(isStatic&&!all&&flow&&!Array.isArray(shape))for(const step of steps){
+    for(const side of ['input','output']){
+      const slot=side==='input'?step.inputIndex:step.outputIndices?.[0]
+      const p=flow.nodes[step.id]?.[`${side}s`]?.[slot]
+      const known=step[`${side}Shape`]
+      if(!p?.shape||!['topic','ai','recommended','inferred'].includes(p.evidence))continue
+      if(!known||studioRefines({shape:known},p.shape)||JSON.stringify(known)===JSON.stringify(p.shape)){
+        step[`${side}Shape`]=p.shape;step[`${side}Evidence`]=p.evidence
+        if(side==='output')step.evidence=p.evidence
+      }
+    }
+  }
   if (!isStatic) steps.sort((a,b)=>ix.calls.get(a.id).first-ix.calls.get(b.id).first)
   return result
 }

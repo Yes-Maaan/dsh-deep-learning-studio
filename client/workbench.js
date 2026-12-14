@@ -39,6 +39,7 @@ function createWorkbench(React, api) {
       const c = calls.get(id)
       if (event.kind !== 'enter') c.end = i
       if (event.inputs) c.inputs = event.inputs
+      if (event.kind === 'enter' && Array.isArray(event.parameters)) c.parameters = studioParameterRows(event.parameters)
       if (event.outputs) c.outputs = event.outputs
       if (event.source) c.source = event.source
       if (event.error) c.error = event.error
@@ -314,14 +315,14 @@ function createWorkbench(React, api) {
         d.available?kv(d.axes.map((a,i)=>[`${i+1} ${a.name}`,a.labels?.join(' · ')||a.size])):hint(t('形状不符或没有对应证据，未应用标签。')))))
   }
 
-  function Review({ record: r, trusted, busy, execute, base, pin, shared, setShared, setReference, visible }) {
+  function Review({ record: r, trusted, busy, execute, base, pin, shared, setShared, setReference, visible, embedded=false }) {
     const ix = memo(() => indexRecord(r), [r])
     const overview=memo(()=>studioReplayOverview(r,ix),[r,ix])
     const [group,showGroup]=state(null),[entry,drill]=state(null)
     const [cursor, seek] = state(()=>r.status==='failed'&&ix.markers.length?ix.markers[0]:r.events.length?0:-1), [module, pick] = state(r.modules[0]?.id)
     const [fx, symbol] = state(null), [page, navigate] = state(overview?'简图':'详细数据流'), [graph, mode] = state('实际传递')
     const [inspector, inspect] = state('属性'), [pinned, fix] = state(null), [marks, mark] = state([])
-    const [left, sizeLeft] = state(206), [right, sizeRight] = state(286), [tree, toggleTree] = state(true), [detail, toggleDetail] = state(false)
+    const [left, sizeLeft] = state(206), [right, sizeRight] = state(286), [tree, toggleTree] = state(!embedded), [detail, toggleDetail] = state(false)
     const events = r.events, event = events[cursor], call = ix.calls.get(event?.callId), m = call?.m || ix.modules.get(module)
     const symbolic = graph === 'FX 符号', active = page === '依赖图' && symbolic ? fx : null
     const summary = memo(() => inspector === '会话引用' && !active && call ? api.summary(r, call.id) : null, [inspector, active, call, r])
@@ -368,11 +369,12 @@ function createWorkbench(React, api) {
         m.instances.length > 1 && h('select', { value: call?.id ?? '', 'aria-label': t('选择具体调用'), onChange: e => go(ix.calls.get(Number(e.target.value))?.first) },
           h('option', { value: '', disabled: true }, t('多次调用，请选择')), m.instances.map(c => h('option', { key: c.id, value: c.id }, `#${c.id} · ${t('次序')} ${c.occurrence}`))),
         btn('查看源码', () => switchPage('源码'))),
-      !call ? hint(t(m?.instances.length ? '请指定调用以查看张量。' : '没有可核实的调用事件。')) : div('group',
+      !call ? hint(t(m?.instances.length ? '请指定调用以查看张量。' : '本次记录未覆盖该模块。')) : div('group',
         div('tools', h('strong', null, `${t('调用')} #${call.id}`), btn(pinned === call ? '取消固定' : '固定调用', () => fix(pinned === call ? null : call)), pinned && btn('对照', () => navigate('对照'))),
         call.error && div('warn', call.error), call.end == null && hint(t('未记录退出事件')),
         ix.markers.includes(cursor) && div('warn',`${t('异常事件')} #${event.seq} · ${label(event.kind)} · ${t('仅表示已观测范围')}`),
         links('父调用', call.parent ? [call.parent] : []), links('已知上游', call.up), links('已知下游', call.down),
+        call.parameters?.length>0 && div('group',h('strong',null,t('实测参数')),archParameters(call).map((label,i)=>h('code',{key:i},label))),
         tensors('输入', call.inputs), tensors('输出', call.outputs), hint(t('显示整次调用的已有证据。推理未采集梯度。'))))
     }
     function panel() {
@@ -458,6 +460,7 @@ function createWorkbench(React, api) {
     const [opened, update] = state(null), [base, pin] = state(null), [history, list] = state(null)
     const [project,showProject]=state(connected && !['diagnostic','history'].includes(api.binding.mode))
     const [forwardBusy,onPending]=state(false)
+    const [modelPane,onModelPane]=state(false)
     const [sourceRecord,useRecord]=state(null)
     const [skill,draft]=state('正在准备技能草稿…')
     const [created,showCreated]=state(api.binding.created)
@@ -550,8 +553,10 @@ function createWorkbench(React, api) {
       notice && h('div', { role: 'status', className: notice.error ? 'dls-warn' : 'dls-ok' }, notice.text, btn('关闭', () => notify(null))),
       history && div('history', div('bar', h('strong', null, t('会话历史')), btn('关闭', () => list(null))), !history.length && hint(t('此会话还没有诊断记录。')),
         history.map(x => btn(`${x.createdAt} · ${x.synthetic?t('合成前向')+' · ':''}${label(x.status)} · ${x.runId}`, () => execute('正在读取记录', async () => open(await api.open(x.runId), false,x.synthetic)), { key: x.runId, disabled: !!busy||forwardBusy }))),
-      connected && h(api.panelBoundary,null,h(ProjectModels,{visible:project && !!platform?.active,setReference:changeReference,onRecord:useRecord,
-        forwardBusy,onPending,onForward:(record,graph)=>{notify(null);open(record,false,true,graph)},diagnose:()=>projectMode(false)})),
+      connected && h(api.panelBoundary,null,h(ProjectModels,{visible:project && !!platform?.active,modelPane,setReference:changeReference,onRecord:useRecord,
+        forwardBusy,onPending,diagnose:()=>projectMode(false),
+        renderMeasured:record=>h(Review,{key:record.runId,record,trusted:true,embedded:true,busy,execute,base,pin,shared,setShared,
+          setReference:changeReference,visible:project&&!!platform?.active})})),
       !project && setup && div('welcome', div('intro', h('small', null, t('本地推理诊断')), h('h2', null, t('从一次前向推理开始')), hint(t('检查模型层级、追踪张量传递，逐步回放已记录的调用。')),
         !connected && div('warn', connectionError || t('请在上方选择项目会话。未绑定时可导入记录并在本地回放。')),
         h('details',null,h('summary',null,t('快速开始与最小适配示例')),
@@ -584,6 +589,6 @@ function createWorkbench(React, api) {
     const doc=project?sourceRecord:r
     const hasPreview=!!(reference && doc && reference.runId===doc.runId && (project||!setup))
     const previewCard=h(ReferenceCard,{record:doc,reference,clear:()=>changeReference(null),trusted:project||!opened?.local,busy:!!busy,execute,current})
-    return h(StudioColumns,{platform,main,preview:previewCard,hasPreview,forwardBusy})
+    return h(StudioColumns,{platform,main,preview:previewCard,hasPreview,forwardBusy,onModelPane})
   }
 }

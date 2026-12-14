@@ -8,9 +8,16 @@ function studioSourceIndex(graph) {
     static:true, runId:graph.id, name:graph.name, source:{files:graph.files},
     modules:[], events:[], edges:graph.edges, warnings:[...graph.warnings]
   }
-  for (const node of graph.nodes) {
+  for (const raw of graph.nodes) {
+    const routes=raw.derivedPorts?.routing
+    const node=routes?{...raw,inputs:routes.inputs??raw.inputs,portEdges:routes.portEdges??raw.portEdges,
+      inRefs:routes.inRefs??raw.inRefs,conditionalInRefs:routes.conditionalInRefs??raw.conditionalInRefs}:raw
     const {id,parent,path,type,source,operator,layers,layerNumber,site,inputs=[],outputs=[]} = node
-    const {external,conditional,conditionalSite,inRefs=[],outRefs=[],conditionalInRefs=[],conditionalOutRefs=[]}=node
+    const {external,conditional,conditionalSite,inRefs=[],conditionalInRefs=[],conditionalOutRefs=[]}=node
+    const outRefs=[...(node.outRefs||[])]
+    for(const {index,from} of node.derivedPorts?.returns||[]){
+      if(!outRefs.some(([i,id])=>i===index&&id===from))outRefs.push([index,from])
+    }
     const item = {static:true,id,path,type,source,operator,layers,layerNumber,external,conditional}
     record.modules.push(item)
     const m = {...item,instances:[]}
@@ -18,7 +25,8 @@ function studioSourceIndex(graph) {
     paths.set(path,m)
     const functionalSite=node.functionalSite
     const location = {static:true,id,parent,m,source:site||conditionalSite||functionalSite||null,conditional,conditionalSite,functionalSite,
-      inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges:node.portEdges,up:[],down:[]}
+      inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs,merges:routes?.merges,
+      portEdges:node.derivedPorts?.edges?.length?[...(node.portEdges||[]),...node.derivedPorts.edges]:node.portEdges,up:[],down:[]}
     calls.set(id,location)
     m.instances.push(location)
   }
@@ -136,9 +144,34 @@ function windowAttentionLabel(operator) {
   return `窗口 ${vector(operator.windowSize,1,'×')} · 配置位移 ${vector(operator.shiftSize,0,'、')}`
 }
 
+// Matrix sizes in the illustration are per sample and head. The source
+// analyser does not establish whether extra bias/zero keys are appended.
+function attentionMatrices(op,count,inputs,output) {
+  const width=op.embedDim
+  if(!count || !Number.isSafeInteger(width) || width<=0 || width%count ||
+    (op.numHeads!=null && op.numHeads!==count))return null
+  const shapes=inputs.map(p=>p?.shape)
+  const rank=shapes[0]?.length
+  if(rank!==2 && !(rank===3 && typeof op.batchFirst==='boolean'))return null
+  const sizes=[width,op.kdim,op.vdim]
+  const valid=d=>Number.isSafeInteger(d) ? d>0 : typeof d==='string' && !!d.trim() && !/[?…]/.test(d)
+  if(shapes.some((s,i)=>!Array.isArray(s) || s.length!==rank || !s.every(valid) ||
+    (Number.isSafeInteger(s.at(-1)) && sizes[i]!=null && s.at(-1)!==sizes[i])))return null
+  const [q,k,v]=shapes
+  const seq=rank===2 || !op.batchFirst ? 0 : 1
+  if(rank===3 && shapes.some(s=>s[1-seq]!==q[1-seq]))return null
+  if(k[seq]!==v[seq])return null
+  if(Array.isArray(output?.shape) && !output.shape.includes('…') &&
+    (output.shape.length!==rank || output.shape.some((d,i)=>d!==q[i])))return null
+  const head=width/count, score=`${q[seq]}×${k[seq]}`
+  const query=`${q[seq]}×${head}`, memory=`${k[seq]}×${head}`
+  return {'proj-Q':query,'proj-K':memory,'proj-V':memory,score,scale:score,mask:score,softmax:score,
+    value:query,concat:`${q[seq]}×${width}`,'output-projection':`${q[seq]}×${width}`}
+}
+
 // This diagram is a mathematical expansion of one call. Its parts are local
 // diagram keys only and never enter the execution tree, replay, or AI grants.
-function attentionStructure(call, detail=false, heads=0) {
+function attentionStructure(call, detail=false, heads=0, ports) {
   const m=call?.m
   if (m?.type!=='MultiheadAttention' || (m.operator && m.operator.kind!==m.type)) return null
   const source=!!call.static
@@ -148,20 +181,35 @@ function attentionStructure(call, detail=false, heads=0) {
   const arg=(index,key)=>inputs.find(t=>t.path===`args[${index}]` || t.path===`kwargs['${key}']`)
   const mask=verified && (arg(5,'attn_mask') || arg(3,'key_padding_mask'))
   const shape=t=>Array.isArray(t?.shape)?t.shape.join('×')||'标量':'未采集'
+  const count=(source || verified) && Number.isSafeInteger(heads) && heads>0 ? heads : null
+  const boundary=source ? [ports?.inputs?.[0],ports?.inputs?.[1],ports?.inputs?.[2],ports?.outputs?.[0]] : []
+  const matrices=source && attentionMatrices(m.operator,count,boundary.slice(0,3),boundary[3])
+  const origins={declared:'源码声明',given:'指定输入',recommended:'推荐输入',inferred:'静态推导',topic:'会话补充'}
+  const evidence=boundary.map(p=>Array.isArray(p?.shape) && origins[p.evidence]).filter(Boolean)
+  const note=source ? ['静态示意（非实测）',[...new Set(evidence)].join('、'),matrices && '单样本每头，省略附加键值'].filter(Boolean).join(' · ') : null
+  const portLabel=i=>Array.isArray(boundary[i]?.shape) ? shape(boundary[i]) : '未知'
   const bindings=['query','key','value'].map((k,i)=>verified ? shape(arg(i,k)) : '未核实')
   const output=shape(call.outputs?.find(t=>['outputs[0]','outputs'].includes(t.path)))
   const nodes=[],wires=[]
   const add=(id,kind,title,subtitle,x,y,w,h,tone)=>{
     const module=kind && {id:`illustration.${id}`,path:subtitle,type:kind,operator:{kind,...(kind==='Softmax'?{dim:-1}:{})}}
     if (source && module) module.static=true
-    nodes.push({id,module,title,subtitle,x,y,w,h,tone})
+    if(matrices?.[id]){
+      const short={score:'QKᵀ',scale:'缩放',mask:'掩码后得分',softmax:'沿键归一化',value:'权重乘 V'}
+      if(id.startsWith('proj-')){
+        title=`Linear · ${id.slice(-1)}`
+        subtitle=matrices[id]
+      }else subtitle=`${short[id] || subtitle} · ${matrices[id]}`
+    }
+    const port=boundary[['Q','K','V','out'].indexOf(id)]
+    const origin=Array.isArray(port?.shape) && origins[port.evidence]
+    nodes.push({id,module,title,subtitle,x,y,w,h,tone,...(origin && {origin})})
   }
   // Coordinates are centres. Increased height is reserved only by the nested
   // scaled dot-product panel. Both levels keep exactly the same outer ports.
   const wire=(from,to,x,y,endY,via)=>wires.push({from,to,d:`M${x} ${y}${via||''}V${endY}`})
   const upper=221, lower=detail?634:309, height=lower+170
-  const count=(source || verified) && Number.isSafeInteger(heads) && heads>0 ? heads : null
-  add('out',null,'输出',source ? call.outputs?.join(', ') || '形状未知' : output,280,47,174,38,'mint')
+  add('out',null,'输出',source ? portLabel(3) : output,280,47,174,38,'mint')
   add('output-projection','Linear','Linear','输出投影',280,109,224,46,'sky')
   add('concat','Concat','Concat','拼接各头',280,177,224,46,'gold')
   wire('output-projection','out',280,86,68)
@@ -170,7 +218,7 @@ function attentionStructure(call, detail=false, heads=0) {
   const xs=[101,280,459]
   for (const [i,key] of ['Q','K','V'].entries()) {
     const x=xs[i]
-    add(key,null,key,source ? ['查询','键','值'][i] : bindings[i],x,lower+132,148,46,'mint')
+    add(key,null,key,source ? portLabel(i) : bindings[i],x,lower+132,148,46,'mint')
     add(`proj-${key}`,'Linear','Linear',`${key} 投影`,x,lower+56,148,50,'sky')
     wire(key,`proj-${key}`,x,lower+109,lower+83)
     wire(`proj-${key}`,'attention',x,lower+31,lower+2)
@@ -192,7 +240,7 @@ function attentionStructure(call, detail=false, heads=0) {
   }
   const name=m.path||m.type
   const owner=!source && m.instances?.length>1?`${name} · #${call.id}`:name
-  return {width:560,height,links:[],nodes:[],attention:{owner,nodes,wires,upper,lower,detail,count,verified,mask:!!mask,call}}
+  return {width:560,height,links:[],nodes:[],attention:{owner,nodes,wires,upper,lower,detail,count,verified,mask:!!mask,call,note}}
 }
 
 // Each frame owns a local diagram. A nested edge is routed once, at the
@@ -208,6 +256,25 @@ function archTone(c) {
 function archShape(t) {
   return Array.isArray(t?.shape) ? t.shape.join('×') || '标量' : '未采集'
 }
+function archEvidence(evidence){
+  return ({measured:'实测',declared:'声明',recommended:'推荐',inferred:'推导',given:'给定',topic:'专题',ai:'AI 补充',uncovered:'未覆盖'})[evidence]
+}
+function archPortShape(port){
+  if(port.isNone)return '可选 None'
+  if(port.evidence==='uncovered'||port.uncovered)return '未覆盖'
+  if(port.control){
+    const value=port.value, source=archEvidence(port.evidence)
+    const label=value==null || value==='' ? (port.control==='bool'?'参数（布尔开关）':'参数') : `参数 ${value}`
+    return source ? `${label} · ${source}` : label
+  }
+  if(!port.shape)return port.upstream?`上游 ${archShape({shape:port.upstream})}`:'未知'
+  if(port.whenEnabled)return `${port.whenEnabled} 开启时 ${archShape(port)}，否则 None`
+  if(port.evidence==='topic')return `专题 [${port.shape.join(',')}]`
+  return (['recommended','ai','measured'].includes(port.evidence)?archEvidence(port.evidence)+' ':'')+archShape(port)
+}
+function archParameters(call){
+  return (call.parameters || []).map(({name,value})=>`${name} = ${value===null?'None':value}`)
+}
 function archExtent(s) {
   return Array.from(s).reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 16 : 9), 0)
 }
@@ -216,8 +283,8 @@ function archPorts(call, field, flow, boundary=false) {
   if (call.static) {
     const known=flow?.nodes[call.id]?.[field]
     if(known?.length)return known.map((port,i)=>{
-      const name=boundary || list[i] || known.length>1 ? port.name : ''
-      const dims=port.shape ? archShape(port) : '未知'
+      const name=boundary || list[i] || known.length>1 || port.control || port.isNone ? port.name || list[i] : ''
+      const dims=archPortShape(port)
       return name ? `${name} · ${dims}` : dims
     })
     if(field==='inputs' && call.m.operator?.kind==='MultiheadAttention' && list.length<3)
@@ -241,6 +308,12 @@ function archCard(call, children, inside, counts, fused, flow) {
   const short = path.length > 24 ? '…' + path.slice(-23) : path
   const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
   const badges=[], details=[]
+  if(call.static)for(const item of (call.merges||[]).slice(0,4)){
+    if(!Number.isInteger(item.count)||item.count<2||item.count>8||!Number.isInteger(item.index)||!inputs[item.index])continue
+    const name=flow?.nodes[call.id]?.inputs?.[item.index]?.name || call.inputs[item.index]
+    details.push(`${name} · ${item.count} 路${item.operation==='add'?'相加':'逐元素运算'}${item.reordered?'后换轴':''}`)
+  }
+  if(!call.static)for(const label of archParameters(call))details.push(`实测参数 · ${label}`)
   const windowLabel=call.static && windowAttentionLabel(call.m.operator)
   if(windowLabel)details.push(windowLabel)
   if(call.static && call.m.external){
@@ -717,7 +790,7 @@ function architectureLayout(record, ix, opened = new Set(), counts=studioCounts(
       let inside=null
       if (opened.has(c.id)) {
         if(kids.length) inside=frame(c,kids)
-        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads)
+        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads,flow?.nodes[c.id])
       }
       const card = archCard(c,kids.length,inside,metric,fused,flow)
       if (record.static) card.layerNumber=c.m.layerNumber

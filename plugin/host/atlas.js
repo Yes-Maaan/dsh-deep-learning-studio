@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto'
 import {architectureLayout,studioSourceIndex,studioCounts} from '../core/atlas-layout.js'
 import {studioOverview,studioOverviewSvg} from '../core/overview.js'
+import {studioRoutedNode} from '../core/shape-flow.js'
 import {esc,positive,label,location,metadata,evidence,sections,topicTitle} from './atlas-sections.js'
 function modelName(name,fallback){
   // Scanner variants use “Model [config] (parameter · file.py)”.
@@ -12,6 +13,7 @@ function modelName(name,fallback){
 }
 function diagram(graph,options,supplemental){
   if(!Array.isArray(graph?.nodes)||!graph.nodes.length)throw Error('未找到可导出的模型节点')
+  if(!supplemental)graph={...graph,nodes:graph.nodes.map(studioRoutedNode)}
   const ids=new Set(), groups=new Set()
   for(const {id,parent} of graph.nodes){
     if(!positive(id)||ids.has(id)||parent!=null&&!positive(parent))throw Error('模型节点编号无效')
@@ -31,9 +33,10 @@ function diagram(graph,options,supplemental){
   const name=supplemental&&topicTitle(graph.title)||modelName(graph.name,nodes[0].type)
   // Keep full port references in memory only. Sanitize layout labels before
   // producing SVG as well as projecting the separately serialized inspector.
-  const layoutNodes=graph.nodes.map(({inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges},i)=>
-    ({...nodes[i],inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges}))
-  const facts=evidence(graph,nodes,layoutNodes,edges,options)
+  const layoutNodes=graph.nodes.map(({inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges,derivedPorts},i)=>
+    ({...nodes[i],inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges,
+      derivedPorts:derivedPorts?{...derivedPorts,routing:derivedPorts.routing?.inputs?{inputs:nodes[i].inputs,merges:derivedPorts.routing.merges}:undefined}:undefined}))
+  const facts=evidence(graph,nodes,layoutNodes,edges,{...options,supplemental})
   const {flow}=facts
   const {record,ix}=studioSourceIndex({name,nodes:layoutNodes,edges,warnings,files:{}})
   const counts=studioCounts(record,ix), opened=new Set()
@@ -54,7 +57,7 @@ function diagram(graph,options,supplemental){
     for(const key of ['inRefs','outRefs','conditionalInRefs','conditionalOutRefs'])if(Array.isArray(n[key])){
       refs[key]=n[key].filter(r=>Array.isArray(r)&&Number.isSafeInteger(r[0])&&r[0]>=0&&ids.has(r[1])).map(([port,id])=>[port,id])
     }
-    if(Array.isArray(n.portEdges))refs.portEdges=n.portEdges.filter(e=>ids.has(e.from)&&ids.has(e.to)).map(e=>({
+    if(Array.isArray(n.portEdges))refs.portEdges=[...n.portEdges,...(n.derivedPorts?.edges||[])].filter(e=>ids.has(e.from)&&ids.has(e.to)).map(e=>({
       from:e.from,to:e.to,fromPort:Number.isSafeInteger(e.fromPort)?e.fromPort:undefined,toPort:Number.isSafeInteger(e.toPort)?e.toPort:undefined,conditional:!!e.conditional
     }))
     if(Object.keys(refs).length)boundaries[n.id]=refs
@@ -104,7 +107,10 @@ function renderPage(scene,count,covered,supplemental){
 
 export function renderStudioAtlas(graphs,options={}){
   if(!Array.isArray(graphs)||!graphs.length)throw Error('请至少选择一个模型')
-  const models=graphs.map((graph,i)=>diagram(graph,i===0?options:{},i>0&&options.supplemental===true))
+  const matching=JSON.stringify(options.shapes||[])===JSON.stringify(options.drawingShapes||[])
+  const topics=options.supplemental===true && matching
+    ?graphs.slice(1).map(g=>({nodes:g.nodes.map(n=>metadata(n,true))})):[]
+  const models=graphs.map((graph,i)=>diagram(graph,i===0?{...options,topics,portShapes:matching?options.portShapes:undefined}:{},i>0&&options.supplemental===true))
   const hasTopics=models[1]?.supplemental===true
   const initialTopic=hasTopics?(Number.isInteger(options.initialTopic)&&options.initialTopic>=0&&options.initialTopic<models.length?options.initialTopic:1):0
   if(hasTopics){
@@ -179,11 +185,12 @@ function go(id,port,output){
   const props={layers:'层数',numHeads:'注意力头数',embedDim:'通道宽度',windowSize:'窗口',shiftSize:'配置位移',inFeatures:'输入特征',outFeatures:'输出特征',inChannels:'输入通道',outChannels:'输出通道',kernelSize:'卷积核',stride:'步长'};
   for(const [key,label] of Object.entries(props)){const v=node[key]??node.operator?.[key];pair(label,Array.isArray(v)?v.join(' × '):v)}
   const row=model.flow.nodes[id];
+  const sources={given:'给定',declared:'声明',inferred:'推导',recommended:'推荐',topic:'专题',ai:'AI 补充'};
   for(const [key,title] of [['inputs','输入'],['outputs','输出']]){
     const ports=row?.[key]||[];
-    pair(title,ports.map(p=>p.name+(p.isNone?' None':p.shape?' ['+p.shape.join(', ')+'] '+({given:'给定',declared:'声明',inferred:'推导',recommended:'推荐'}[p.evidence]||''):'')).join('\\n'))
+    pair(title,ports.map(p=>p.name+(p.isNone?' 可选 None':p.whenEnabled&&p.shape?' '+p.whenEnabled+' 开启时 ['+p.shape.join(', ')+']，否则 None':p.shape?' ['+p.shape.join(', ')+'] '+(sources[p.evidence]||''):p.upstream?' 上游 ['+p.upstream.join(', ')+']':p.value!=null?' 参数 '+p.value+' '+(sources[p.evidence]||''):p.control==='bool'?' 布尔开关':p.control?' 标量':' 未知')).join('\\n'))
   }
-  for(const call of model.calls)if(call.moduleId===id){const show=list=>list.map(v=>v?'['+v.join(', ')+']':'').join(' · ');pair('实测 #'+call.callId,show(call.inputs)+' → '+show(call.outputs))}
+  for(const call of model.calls)if(call.moduleId===id){const show=list=>list.map(v=>v?'['+v.join(', ')+']':'').join(' · ');pair('实测 #'+call.callId,show(call.inputs)+' → '+show(call.outputs));if(call.parameters)pair('实测参数 #'+call.callId,call.parameters.map(p=>p.name+' = '+(p.value??'None')).join(' · '))}
   const children=model.nodes.filter(n=>n.parent===node.id);if(children.length)pair('直接子模块',children.length);
   for(const [tag,side,other] of [['上游','to','from'],['下游','from','to']]){const names=model.edges.filter(e=>e[side]===id).map(e=>model.nodes.find(n=>n.id===e[other]).path+(e.conditional?'（条件）':''));pair(tag,names.join(' · '))}
   stage.scrollTop=stage.scrollLeft=0;fit();selected?.scrollIntoView({block:'nearest',inline:'nearest'});

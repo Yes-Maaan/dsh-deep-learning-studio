@@ -39,7 +39,8 @@ export async function lastDisplayRequest(binding){
       if(typeof d.arguments!=='string'||d.arguments.length>384*1024)continue
       let args
       try{args=JSON.parse(d.arguments)}catch{continue}
-      if(args?.action==='display'&&args.revision===r.revision&&args.model===r.model&&/^[a-f0-9]{16}$/.test(r.model)){
+      if(args?.action==='display'&&args.revision===r.revision&&args.model===r.model&&/^[a-f0-9]{16}$/.test(r.model)&&
+        args.requestId===r.requestId&&(r.requestId===undefined||runId(r.requestId))){
         return {model:r.model,id:r.id,checksum:r.checksum,revision:r.revision,args}
       }
     }
@@ -48,7 +49,8 @@ export async function lastDisplayRequest(binding){
   return null
 }
 
-const header=d=>({id:d.id,model:d.payload.model,revision:d.payload.revision,legacy:d.payload.legacy})
+const header=d=>({id:d.id,model:d.payload.model,revision:d.payload.revision,legacy:d.payload.legacy,
+  ...(d.payload.requestId?{requestId:d.payload.requestId}:{})})
 export async function drawingHint(binding,catalog){
   const {state,guard}=binding
   if(state.drawing)return header(state.drawing)
@@ -64,7 +66,8 @@ export async function drawingHint(binding,catalog){
     state.recoveryChecked=!!catalog||!!candidate
   }
   const row=state.recovery
-  return row?{id:row.id,model:row.model,revision:row.revision,legacy:!!row.legacy}:null
+  return row?{id:row.id,model:row.model,revision:row.revision,legacy:!!row.legacy,
+    ...(row.args?.requestId?{requestId:row.args.requestId}:{})}:null
 }
 
 export async function drawingFor(binding,graph){
@@ -74,7 +77,7 @@ export async function drawingFor(binding,graph){
   if(!state.drawing&&candidate?.model===graph.id){
     const args=candidate.legacy?await restoreLegacyDiagram(binding,graph,candidate.legacy):candidate.args
     check(args,'旧图无法核对，请在本会话重新绘制。')
-    const drawing=await prepareDrawing(binding,graph,args,!!candidate.legacy)
+    const drawing=await prepareDrawing(binding,graph,args,!!candidate.legacy,true)
     guard()
     check(candidate.legacy||drawing.checksum===candidate.checksum,'引用或图解已变化，需重新绘制。')
     if(!state.drawing)state.drawing={...drawing,id:candidate.id}

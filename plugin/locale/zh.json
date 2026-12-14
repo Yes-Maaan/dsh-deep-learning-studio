@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Deep Learning Studio · 深度学习工作台",
-    "description": "本地解析模型，按配置推荐输入。从简图逐层展开，查看源码和 PyTorch 实测数据流。调用 /dlstudio-model-graph 在平台内直接重绘，点击导出图解另存。"
+    "description": "在详细数据流设置输入、输出断点。经单次授权后，步入或步进本地 PyTorch 前向并查看实时形状。支持源码分析、会话绘图和实测回放。"
   }
 }

@@ -52,6 +52,60 @@ export function studioPortShape(port,inputs){
 export function studioPortKind(port){
   return port.kind==='unknown' && (port.shape || port.divisible || port.dtype || port.whenNone)?'tensor':port.kind
 }
+
+// 只为表单提供候选值，最终仍由 resolveStudioDraft 和宿主签名分别校验。
+function studioSmallAxis(name,example){
+  if(/^(b|bs|batch|batch_size)$/i.test(name))return 1
+  const size=/^(h|w|height|width|orig_h|orig_w)\d*$/i.test(name)?32:
+    /^(s|l|t|seq_len|length|time|sequence)\d*$/i.test(name)?8:null
+  return size?Math.min(size,example || size):example || 8
+}
+function studioAxisMultiple(a,b){
+  if(!studioPositive(a) || !studioPositive(b))return null
+  let x=a,y=b
+  while(y)[x,y]=[y,x%y]
+  const multiple=a/x*b
+  return studioPositive(multiple)?multiple:null
+}
+export function studioSmallShapes(ports,rows,bindingsText=''){
+  const shared=new Map(), bound=new Map()
+  for(const pair of bindingsText.trim().replace(/\s*=\s*/g,'=').split(/[,，\s]+/u)){
+    const [name,value]=pair.split('=')
+    if(studioName(name) && /^\d+$/.test(value))bound.set(name,Number(value))
+  }
+  const plans=ports.map((port,i)=>{
+    const row=rows[i]
+    if(row.kind!=='tensor')return null
+    const template=studioPortShape(port,rows), axes=template || port.recommendedShape || port.example
+    if(!Array.isArray(axes) || !axes.length)return null
+    const sample=port.example?.length===axes.length && port.example.every((n,j)=>studioPositive(n) && n>=(port.minimum?.[j]??1) &&
+      (!studioPositive(axes[j]) || n===axes[j]) && n%(port.divisible?.[j]??1)===0)?port.example:[]
+    const chosen=row.edited || row.supplied ? row.shape.replace(/[\[\]]/gu,'').split(/[,，×]/u):[]
+    return axes.map((axis,j)=>{
+      if(typeof axis==='number')return {fixed:axis}
+      const hint=port.recommendedShape?.length===axes.length?port.recommendedShape[j]:null
+      const key=studioName(axis)?axis:Symbol(), item=shared.get(key) || {name:axis,multiple:1,minimum:1}
+      const example=sample[j] || hint
+      if(studioPositive(example))item.example=Math.min(item.example || example,example)
+      item.multiple=studioAxisMultiple(item.multiple,port.divisible?.[j]??1)
+      item.minimum=Math.max(item.minimum,port.minimum?.[j]??1)
+      if(/^\d+$/.test(chosen[j]?.trim()))bound.set(key,Number(chosen[j]))
+      shared.set(key,item)
+      return {key}
+    })
+  })
+  for(const [key,{name,multiple,minimum,example}] of shared){
+    if(bound.has(key))continue
+    const n=Math.max(minimum,studioSmallAxis(name,example))
+    bound.set(key,multiple?Math.ceil(n/multiple)*multiple:null)
+  }
+  return plans.map(plan=>plan?.map(({fixed,key})=>fixed??bound.get(key))??null)
+}
+
+export function studioInputBytes(inputs){
+  return inputs.reduce((sum,item)=>item.kind==='tensor'?
+    sum+item.shape.reduce((size,n)=>size*n,studioDtypes[item.dtype]):sum,0)
+}
 export function validateStudioInputs(signature,inputs,params){
   const entry=studioEntry(signature?.entry,params)
   const ports=signature.inputs, names=new Set(), symbols=new Map()
@@ -82,7 +136,7 @@ export function validateStudioInputs(signature,inputs,params){
     studioRequire(shape.length && (template==null || (Array.isArray(template) && template.length===shape.length)),`${name} 需要 ${template?.length ?? '1 至 16'} 个轴`)
     studioRequire(typeof dtype==='string' && Object.hasOwn(studioDtypes,dtype),`${name} 数据类型不支持`)
     studioRequire(!port.dtype || dtype===port.dtype || (!port.dtypeFixed && ((port.dtype==='float32' && dtype.includes('float')) || (port.dtype==='int64' && dtype==='int32'))),`${name} 数据类型与 ${port.dtype} 不符`)
-    studioRequire(fill==='ones' || fill==='zeros' || (fill==='randn' && dtype.includes('float')),`${name} 填充方式不适用`)
+    studioRequire(fill==='ones' || fill==='zeros' || (['randn','small'].includes(fill) && dtype.includes('float')),`${name} 填充方式不适用`)
     let size=studioDtypes[dtype]
     shape.forEach((n,j)=>{
       studioBind(symbols,template?.[j],n,`${name} 第 ${j+1} 轴`)
@@ -91,6 +145,9 @@ export function validateStudioInputs(signature,inputs,params){
     })
     for(const [axis,factor] of Object.entries(port.divisible || {})){
       studioRequire(/^(0|[1-9]\d*)$/.test(axis) && studioPositive(factor) && shape[axis]%factor===0,`${name} 第 ${Number(axis)+1} 轴须能被 ${factor} 整除`)
+    }
+    for(const [axis,bound] of Object.entries(port.minimum || {})){
+      studioRequire(/^(0|[1-9]\d*)$/.test(axis) && studioPositive(bound) && shape[axis]>=bound,`${name} 第 ${Number(axis)+1} 轴至少为 ${bound}`)
     }
     bytes+=size
     return {name,kind,shape:[...shape],dtype,fill}

@@ -116,14 +116,24 @@ export function studioBridge(ctx, binding, signal, translate) {
 
   async function open(runId) {
     if (!/^[a-f0-9]{32}$/.test(runId)) throw new Error('运行编号无效。')
-    const location = await command('open',{runId})
-    if (!/^\.dlstudio\/[a-f0-9]{64}\/[a-f0-9]{32}\/record\.json$/.test(location.path) || location.path.split('/')[2] !== runId) {
+    return readRecord(runId,await command('open',{runId}))
+  }
+
+  async function readRecord(runId,location) {
+    if (!/^\.dlstudio\/[a-f0-9]{64}\/[a-f0-9]{32}\/record\.json$/.test(location?.path) || location.path.split('/')[2] !== runId) {
       throw new Error('诊断记录不属于本次请求。')
     }
     const record = parse(await checkedRead(remote,session,location,signal,recordLimit))
     if (record.runId !== runId) throw new Error('记录与回执不一致。')
     verified.add(record)
     return record
+  }
+
+  async function runSynthetic(action,options){
+    if(!options.ticket)throw new Error('请先检查输入和执行范围。')
+    const receipt=await project(action,options)
+    if(receipt?.synthetic!==true)throw new Error('未收到本次合成前向回执。')
+    return open(receipt.runId)
   }
 
   const assertVerified = record => {
@@ -134,16 +144,38 @@ export function studioBridge(ctx, binding, signal, translate) {
     context: () => ({connected, connectionError, sessionId:session, workspace:binding?.workspace || ''}),
     createProject: name=>project('createProject',{name}),
     quickPreview:options=>project('quickPreview',options),
-    async quickRun(ticket,trustPartial){
-      if(!ticket)throw new Error('请先检查输入和执行范围。')
-      const receipt=await project('quickRun',{ticket,trustPartial:trustPartial===true})
-      if(!receipt.synthetic)throw new Error('未收到本次合成前向回执。')
-      const record=await open(receipt.runId)
-      return record
+    quickRun:(ticket,trustPartial)=>runSynthetic('quickRun',{ticket,trustPartial:trustPartial===true}),
+    quickArm:(ticket,requestId,trustPartial)=>project('quickArm',{ticket,requestId,trustPartial:trustPartial===true}),
+    quickRevoke:ticket=>project('quickRevoke',{ticket}),
+    quickRunAfter:(ticket,requestId,mode,displayId)=>runSynthetic('quickRunAfter',{ticket,requestId,mode,displayId}),
+    async debugStart(graph,debugId,ticket,trustPartial,points,stopOnEntry=false){
+      const ids=new Map(graph.nodes.map(n=>[n.path,n.id]))
+      const breakpoints=points.map(({path,kind,occurrence})=>{
+        if(!ids.has(path))throw Error('断点模块已变化，请重新选择。')
+        return {moduleId:ids.get(path),kind,occurrence}
+      })
+      const result=await project('debugStart',{model:graph.id,revision:graph.revision,debugId,ticket,trustPartial:trustPartial===true,breakpoints,
+        ...(stopOnEntry===true?{stopOnEntry:true}:{})})
+      if(!result?.started||result.model!==graph.id||result.revision!==graph.revision)throw Error('调试启动回执不匹配。')
+    },
+    debugRead:(debugId,after)=>project('debugRead',{debugId,after}),
+    debugControl:(debugId,step,seq)=>project('debugControl',{debugId,step,seq}),
+    async restoreMeasured(graph,runId){
+      if(!/^[a-f0-9]{32}$/.test(runId))throw new Error('运行编号无效。')
+      return readRecord(runId,await project('restoreMeasured',{model:graph.id,revision:graph.revision,runId}))
     },
     experiments: async()=>dlsExperimentExcerpts(await project('experiments'),row=>checkedRead(remote,session,row,signal,256*1024),signal),
     watchDrawing:fn=>observeStudioDrawing(ctx,session,signal,fn),
-    canvasHint:async()=> (await project('canvasHint')).drawing,
+    canvasHint:async()=>(await project('canvasHint')).drawing,
+    async readDrawing(graph,displayId){
+      const {id:model,revision}=graph
+      const drawing=(await project('readDrawing',{model,revision,displayId}))?.drawing
+      if(!displayId||drawing?.id!==displayId||drawing.model!==model||drawing.revision!==revision||
+          !Array.isArray(drawing.notes)||!Array.isArray(drawing.topics)||!Array.isArray(drawing.shapes)){
+        throw new Error('会话图解与当前入口或版本不匹配，请重新检查。')
+      }
+      return drawing
+    },
     async exportGraph(graph,{shapes,runId,initialTopic=0}={}){
       const displayId=graph.drawing?.id||''
       const report=await project(runId?'exportMeasured':'exportCanvas',{model:graph.id,revision:graph.revision,
@@ -161,11 +193,11 @@ export function studioBridge(ctx, binding, signal, translate) {
       sourceViews.add(record)
       return {ix,record,graph}
     },
-    async skillsAvailable(){
+    async skillsAvailable(name='algorithm-development'){
       signal.throwIfAborted()
       const result=await remote.skills.list({sessionId:session},signal)
       signal.throwIfAborted()
-      return result?.ok && result.value.skills.some(item=>item.name==='algorithm-development')
+      return result?.ok && result.value.skills.some(item=>item.name===name)
     },
     async loadFile(file) {
       if (!file || !file.size || file.size > recordLimit) throw new Error('请选择不超过 32 MiB 的诊断记录。')

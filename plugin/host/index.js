@@ -1,8 +1,10 @@
 import { randomBytes } from 'node:crypto'
 import { lstatSync, realpathSync } from 'node:fs'
+import { lstat, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { summary, validateRecord, shareCandidates } from '../core/records.js'
 import { launch, launchSynthetic } from './process.js'
+import { debugPoints, debugSession } from './debug-session.js'
 import { scanStudioProject, studioRepository } from './inspect-project.js'
 import { createStudioProject } from './scaffold.js'
 import { experimentIndex } from './experiments.js'
@@ -21,6 +23,11 @@ const fields = {
   inspectProject: ['root','python','model'], inspectFile:['root','model','file','sha256'],
   createProject: ['root','name'], repository:['root'], experiments:['root'], exportGraph:['root','model','revision'],
   quickPreview:['root','model','revision','python','inputs','params'],quickRun:['root','ticket','trustPartial'],
+  quickArm:['root','ticket','requestId','trustPartial'],quickRevoke:['root','ticket'],
+  quickRunAfter:['root','ticket','requestId','mode','displayId'],
+  debugStart:['root','ticket','trustPartial','model','revision','debugId','breakpoints'],
+  debugRead:['root','debugId','after'],debugControl:['root','debugId','step','seq'],
+  readDrawing:['root','model','revision','displayId'],restoreMeasured:['root','model','revision','runId'],
   exportMeasured:['root','model','revision','runId'],exportWithShapes:['root','model','revision','shapes'],
   canvasHint:['root'], exportCanvas:['root','model','revision','displayId','initialTopic','shapes'],
 }
@@ -33,7 +40,11 @@ function parse(text) {
   let body
   try { body = JSON.parse(text) } catch { throw new Notice(invalid) }
   check(typeof body?.action === 'string' && Object.hasOwn(fields, body.action), invalid)
-  const keys = fields[body.action]
+  let keys = fields[body.action]
+  if(body.action==='debugStart'&&Object.hasOwn(body,'stopOnEntry')){
+    check(typeof body.stopOnEntry==='boolean',invalid)
+    keys = [...keys,'stopOnEntry']
+  }
   check(Object.keys(body).length === keys.length + 1 && keys.every(key => Object.hasOwn(body, key)), invalid)
   if (keys.includes('runId')) check(runId(body.runId), invalid)
   if (keys.includes('callId')) check(Number.isSafeInteger(body.callId) && body.callId > 0, invalid)
@@ -56,6 +67,30 @@ function identity(ctx, agent) {
   return { session, root, scope, projectId, mode: policy.mode, key: hash(JSON.stringify([scope, policy])) }
 }
 
+// Also notice new siblings (e.g. a package shadowing a module). This only
+// covers source ancestors, so publishing still requires full import resolution.
+async function sourceDirectories(binding,graph,signal,verify){
+  const dirs=new Set([binding.root])
+  const record={source:{files:graph.files}}
+  for(const file of Object.keys(graph.files)){
+    signal.throwIfAborted()
+    if(verify)await locateSource(binding,record,file)
+    let dir=binding.root
+    for(const part of relative(file,'.py').split('/').slice(0,-1)){
+      dir=path.join(dir,part)
+      dirs.add(dir)
+    }
+  }
+  const rows=[]
+  for(const dir of dirs){
+    signal.throwIfAborted()
+    const info=await lstat(dir,{bigint:true})
+    check(info.isDirectory() && await realpath(dir)===dir)
+    rows.push(`${info.dev}/${info.ino}/${info.mtimeNs}/${info.ctimeNs}`)
+  }
+  return hash(rows.join('\n'))
+}
+
 export function apply(ctx) {
   const states = new Map()
   let disposed = false
@@ -63,7 +98,8 @@ export function apply(ctx) {
     const state = states.get(session)
     states.delete(session)
     clearTimeout(state?.clearTimer)
-    if (state) { state.ticket=undefined; state.structure=null; state.pending = null; state.values = [] }
+    if (state) { state.ticket=undefined; state.structure=null; state.skillGraph=null; state.pending = null; state.values = []; state.debug=null }
+    clearTimeout(state?.debugClear)
     state?.projectJob?.abort()
     state?.skillScan?.abort()
     state?.job?.controller.abort()
@@ -86,7 +122,7 @@ export function apply(ctx) {
     const { session, key } = base
     if (states.get(session)?.key !== key) {
       invalidate(session)
-      states.set(session, { key, offset: session.inheritedEventCount, runs: new Map(), started: new Set() })
+      states.set(session, { key, offset: session.inheritedEventCount, runs: new Map(), started: new Set(), completedRequests:new Set() })
     }
     const state = states.get(session)
     function guardCurrent() {
@@ -102,20 +138,52 @@ export function apply(ctx) {
     return load(binding, index.get(`${scope}/${id}`))
   }
 
-  async function diagnose(binding, body, signal) {
+  function verifyQuick(binding,body,prior,trustPartial){
+    const {mode,root,state}=binding
+    check(root===body.root && prior?.quick && prior.allowed && prior.ticket===body.ticket &&
+      prior.graph===state.structure && !state.projectJob && prior.revision===studioRevision(binding,prior.graph) &&
+      typeof trustPartial==='boolean' && mode!=='read-only' && Date.now()<prior.expires,'前向确认无效或已过期，请重新预检。')
+    check(!prior.partial||(mode==='danger-full-access' && trustPartial),'本次部分保护运行须单独确认可信入口。')
+  }
+
+  function verifyAnalysis(state,body,prior){
+    const {arm,graph,revision,spec}=prior
+    const drawing=state.drawing
+    check(arm && arm.requestId===body.requestId,'本轮分析尚未预约。')
+    if(body.mode==='program'){
+      check(body.displayId==='' && (drawing?.id??state.recovery?.id??'')===arm.displayId &&
+        state.paintOrder===arm.order,'分析期间画布已变化，请重新确认。')
+      return
+    }
+    check(body.mode==='ai' && drawing?.id===body.displayId && drawing.id!==arm.displayId &&
+      drawing.previousId===arm.displayId && drawing.order!==arm.order && drawing.order===state.paintOrder &&
+      drawing.payload.requestId===arm.requestId && drawing.payload.model===graph.id && drawing.payload.revision===revision,
+    '缺少本轮对应的会话图解，请重新确认。')
+    const {shapes}=drawing.payload
+    check(!shapes.length || JSON.stringify(shapes)===JSON.stringify(spec.inputs.map(row=>row.shape??null)),
+      '图解形状与预检不符，请核对输入后重新预检。')
+  }
+
+  async function diagnose(binding, body, signal, debug) {
     const { state, mode } = binding
     const prior = state.ticket
+    const after=body.action==='quickRunAfter'
+    if(after||body.action==='quickRun'||debug)check(prior?.quick && prior.ticket===body.ticket,'前向确认无效或已过期，请重新预检。')
     state.ticket = undefined
-    if(body.action==='quickPreview'||body.action==='quickRun'){
+    if(body.action==='quickPreview'||body.action==='quickRun'||after||debug){
       const graph=state.structure, preflight=body.action==='quickPreview'
+      const trustPartial=after?prior.arm?.trustPartial:body.trustPartial
       check(binding.root===body.root && graph && !state.projectJob,'需要先在当前项目中选择并分析模型。')
       const revision=studioRevision(binding,graph)
       if(preflight){
         check(body.model===graph.id && revision===body.revision,'模型已变化，请重新分析。')
       }else{
-        check(prior?.quick && prior.ticket===body.ticket && prior.revision===revision && prior.graph===graph &&
-          typeof body.trustPartial==='boolean' && mode!=='read-only' && Date.now()<=prior.expires,'前向确认无效或已过期，请重新预检。')
-        check(!prior.partial||(mode==='danger-full-access' && body.trustPartial===true),'本次部分保护运行须单独确认可信入口。')
+        verifyQuick(binding,body,prior,trustPartial)
+        if(after){
+          verifyAnalysis(state,body,prior)
+          state.completedRequests.add(body.requestId)
+          state.job.pendingTicket=prior.ticket
+        }else check(!prior.arm,'已预约的前向须等待本轮分析完成。')
       }
       const signature=graph.nodes[0].signature
       check(signature?.entry && graph.files[signature.entry.file],'没有可验证的模型构造入口，请用配置诊断。')
@@ -126,20 +194,35 @@ export function apply(ctx) {
       const stillCurrent=()=>{
         binding.guard()
         check(state.structure===graph && !state.projectJob,'模型选择已变化，前向已停止。')
+        if(after && state.job.pendingTicket)verifyAnalysis(state,body,prior)
       }
       const locked={...binding,guard:stillCurrent}
       for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
+      if(after && body.mode==='ai')await drawingFor(locked,graph)
       stillCurrent()
-      const result=await launchSynthetic(ctx,locked,python,spec,signal,preflight?undefined:prior,body.trustPartial)
+      // The sandbox may await confinement. Close the revocation window only
+      // at spawn, so a running job can finish after its ticket expires.
+      const runner=after||debug?{sandbox:ctx.sandbox,subprocess:{
+        resolveExecutable:(...args)=>ctx.subprocess.resolveExecutable(...args),
+        spawn(options){
+          stillCurrent()
+          check(Date.now()<prior.expires,'前向确认已过期，请重新预检。')
+          state.job.pendingTicket=undefined
+          return ctx.subprocess.spawn(options)
+        },
+      }}:ctx
+      const result=await launchSynthetic(runner,locked,python,spec,signal,preflight?undefined:prior,trustPartial,debug)
       stillCurrent()
       if(preflight){
         const ticket=result.allowed?randomBytes(32).toString('hex'):null
-        if(ticket)state.ticket={...result,ticket,quick:true,revision,graph,spec,python,expires:Date.now()+300000}
-        return {ticket,summary:result.summary,partial:result.partial,allowed:result.allowed}
+        const expires=ticket?Date.now()+300000:null
+        if(ticket)state.ticket={...result,ticket,quick:true,revision,graph,spec,python,expires}
+        return {ticket,expires,summary:result.summary,partial:result.partial,allowed:result.allowed}
       }
       // A verified run receipt, never a client-supplied event list, is the
       // only source of measured shapes in a static diagram export.
-      const receipt=await publishSelection(locked,result)
+      if(debug)for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
+      const receipt=await publishSelection(locked,result,{synthetic:true})
       return {...receipt,entryId:graph.id,revision,synthetic:true}
     }
     if (body.action === 'adopt') {
@@ -163,8 +246,8 @@ export function apply(ctx) {
     return publishSelection(binding,record)
   }
 
-  async function publishSelection(binding, record) {
-    const receipt = await publish(binding,record)
+  async function publishSelection(binding, record, options) {
+    const receipt = await publish(binding,record,options)
     binding.guard()
     const state=binding.state
     clearTimeout(state.clearTimer)
@@ -183,15 +266,87 @@ export function apply(ctx) {
       '该会话的实际目录已改变，请在工作区列表重新选择。')
     const {action}=body
     guard()
+    if(action==='debugStart'){
+      const prior=state.ticket,graph=state.structure
+      check(!state.job&&!state.writing,'请先完成或停止本会话的其他运行。')
+      check(!prior?.arm,'已有预约，请先撤回再单独预检调试。')
+      verifyQuick(binding,body,prior,body.trustPartial)
+      check(graph.id===body.model&&body.revision===prior.revision&&runId(body.debugId)&&state.debug?.id!==body.debugId,
+        '本次调试必须对应当前入口、版本和新编号。')
+      const points=debugPoints(graph,body.breakpoints)
+      const controller=new AbortController()
+      // A command's own signal expires with its response. Continue under the
+      // session guard, the debugger's lease and an independently owned signal.
+      const checkCurrent=()=>{
+        binding.guardCurrent()
+        check(state.structure===graph,'模型选择已变更。')
+      }
+      const debug=debugSession(body.debugId,points,checkCurrent,controller)
+      debug.stopOnEntry=body.stopOnEntry===true
+      const locked={...binding,guard(){controller.signal.throwIfAborted();checkCurrent()}}
+      clearTimeout(state.debugClear)
+      state.debug=debug
+      const job=state.job={controller,debug}
+      job.promise=diagnose(locked,body,controller.signal,debug).then(
+        receipt=>debug.settle(receipt),err=>debug.settle(null,err)
+      ).finally(()=>{
+        if(state.job===job)state.job=undefined
+        if(state.debug===debug){
+          state.debugClear=setTimeout(()=>{if(state.debug===debug)state.debug=null},300000)
+          state.debugClear.unref?.()
+        }
+      })
+      return {started:true,model:graph.id,revision:prior.revision}
+    }
+    if(action==='debugRead'||action==='debugControl'){
+      const debug=state.debug
+      check(runId(body.debugId)&&debug?.id===body.debugId,'调试已结束或会话不匹配。')
+      if(action==='debugRead')return debug.read(body.after,signal)
+      return debug.control(body.step,body.seq,async()=>{
+        const {files}=state.structure
+        for(const name of Object.keys(files))await locateSource(binding,{source:{files}},name)
+        guard()
+      })
+    }
     if(action==='inspectFile') {
       const known=state.sources?.get(body.model)
       check(known && Object.hasOwn(known,body.file) && known[body.file]===body.sha256,'源码已变化，请重新分析当前项目。')
       return locateSource(binding,{source:{files:known}},body.file)
     }
     if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog)}
-    if(['exportGraph','exportWithShapes','exportMeasured','exportCanvas'].includes(action)){
+    if(action==='quickRevoke'){
+      if(state.job?.pendingTicket && state.job.pendingTicket===body.ticket){
+        state.job.controller.abort()
+        return {revoked:true}
+      }
+      const revoked=state.ticket?.quick===true && state.ticket.ticket===body.ticket
+      if(revoked)state.ticket=undefined
+      return {revoked}
+    }
+    if(action==='quickArm'){
+      const prior=state.ticket
+      check(!state.job && !state.writing && prior?.quick && prior.ticket===body.ticket && !prior.arm,'没有可预约的前向预检。')
+      state.ticket=undefined
+      verifyQuick(binding,body,prior,body.trustPartial)
+      check(runId(body.requestId) && !state.completedRequests.has(body.requestId) && state.recovery?.args?.requestId!==body.requestId,
+        '本轮关联编号无效或分析已完成，请重新确认。')
+      prior.arm={requestId:body.requestId,trustPartial:body.trustPartial,displayId:state.drawing?.id??state.recovery?.id??'',order:state.paintOrder}
+      state.ticket=prior
+      return {armed:true,expires:prior.expires}
+    }
+    if(['exportGraph','exportWithShapes','exportMeasured','exportCanvas','readDrawing','restoreMeasured'].includes(action)){
       check(state.structure && state.structure.id===body.model,'模型选择已改变，请重新分析。')
       const graph=state.structure
+      if(action==='readDrawing'||action==='restoreMeasured'){
+        check(body.revision===studioRevision(binding,graph),'模型版本已改变，请重新分析。')
+        for(const file of Object.keys(graph.files))await locateSource(binding,{source:{files:graph.files}},file)
+        if(action==='readDrawing'){
+          const drawing=await drawingFor(binding,graph)
+          guard()
+          check(state.structure===graph && drawing && drawing.id===body.displayId && state.drawing?.id===drawing.id,'画布已更新，请重新查看。')
+          return {drawing}
+        }
+      }
       let options=action==='exportWithShapes'?{shapes:body.shapes}:{}
       if(action==='exportCanvas'){
         const drawing=state.drawing?.payload.model===graph.id && state.drawing.payload.revision===body.revision?state.drawing:null
@@ -201,11 +356,15 @@ export function apply(ctx) {
         const current={...binding,guard(){guard();check(state.structure===graph&&expected===state.drawing,'画布已更新，请重新导出。')}}
         return exportGraph(current,graph,body.revision,{drawing,initialTopic:body.initialTopic,shapes:body.shapes.length?body.shapes:undefined})
       }
-      if(action==='exportMeasured'){
+      if(action==='exportMeasured'||action==='restoreMeasured'){
         const index=await receipts(binding.session,state,signal)
         const row=index.get(`${binding.scope}/${body.runId}`)
-        check(row?.synthetic && row.entryId===graph.id && row.revision===body.revision,'记录和当前模型版本不匹配。')
-        const {record}=await load(binding,row)
+        check(row?.synthetic===true && row.entryId===graph.id && row.revision===body.revision,'记录和当前模型版本不匹配。')
+        const {record,path:recordPath,sha256}=await load(binding,row)
+        if(action==='restoreMeasured'){
+          check(state.structure===graph && record.projectId===projectId,'模型已切换，请重新查看。')
+          return {path:recordPath,sha256}
+        }
         check(record.status!=='failed' && state.structure===graph,'前向失败或模型已切换，不能合并实测图。')
         options={measured:measuredCalls(record),partial:record.status==='partial'}
         if(state.drawing?.payload.revision===body.revision)options.drawing=state.drawing
@@ -222,8 +381,11 @@ export function apply(ctx) {
     if(action==='repository') return studioRepository(ctx,binding,AbortSignal.any([signal,AbortSignal.timeout(15000)]))
     check(action==='inspectProject' && typeof body.python==='string' && body.python.length<2048 && typeof body.model==='string' && body.model.length<=128,invalid)
     check(!state.job,'有诊断正在处理，请先完成或取消。')
+    state.debug=null;clearTimeout(state.debugClear)
     if(state.ticket?.quick)state.ticket=undefined
     state.structure=null
+    state.skillGraph=null
+    state.skillScan?.abort()
     state.projectJob?.abort()
     const controller=new AbortController()
     state.projectJob=controller
@@ -238,7 +400,10 @@ export function apply(ctx) {
         sources.set(body.model,report.files)
         if(sources.size>16)sources.delete(sources.keys().next().value)
         let drawing=null,drawingNotice=''
-        try{drawing=await drawingFor(binding,report)}catch(e){
+        try{
+          if(!state.drawing && !state.recoveryChecked)await drawingHint(binding,state.catalog)
+          drawing=await drawingFor(binding,report)
+        }catch(e){
           drawingNotice=e instanceof Notice?e.message:'无法核对旧图和当前模型。请在本会话重新绘制。'
         }
         guard();combined.throwIfAborted()
@@ -261,7 +426,7 @@ export function apply(ctx) {
     const { action } = body
     const binding = bind(agent, signal)
     const { session, scope, state, guard } = binding
-    const synthetic=action==='quickPreview'||action==='quickRun'
+    const synthetic=action==='quickPreview'||action==='quickRun'||action==='quickRunAfter'
     if (Object.hasOwn(body,'root')&&!synthetic)return projectRequest(binding,body,agent,signal)
     if (action === 'selection') return { selection: state.selection ?? null, grant:state.pending?.kind ?? null }
     if (action === 'revoke') {
@@ -273,6 +438,7 @@ export function apply(ctx) {
       return { revoked: true }
     }
     if (action === 'cancel') {
+      check(!state.job?.debug,'请从当前调试窗口停止本次前向。')
       state.ticket = undefined
       const job = state.job
       job?.controller.abort()
@@ -337,13 +503,30 @@ export function apply(ctx) {
   })
   // Reading or displaying a graph does not replace the graph that owns the
   // user's input form. The visible client adopts a new revision explicitly.
-  const skillScan=async (binding,model,signal)=>{
+  const skillScan=async (binding,model,signal,{revision,display}={})=>{
     const state=binding.state
     check(!state.skillScan,'当前会话正在检查模型，完成后再试。')
     const pending=state.skillScan=new AbortController()
+    const combined=AbortSignal.any([signal,pending.signal])
+    const previous=state.skillGraph
+    state.skillGraph=null
     try{
-      const graph=await scanStudioProject(ctx,binding,{model},AbortSignal.any([signal,pending.signal]))
+      if(!display && revision && previous?.graph.id===model && previous.revision===revision){
+        const dirs=await sourceDirectories(binding,previous.graph,combined,true).catch(()=>null)
+        combined.throwIfAborted()
+        binding.guard()
+        if(dirs===previous.dirs){
+          state.skillGraph=previous
+          return previous.graph
+        }
+      }
+      const graph=await scanStudioProject(ctx,binding,{model},combined)
+      const current=model && !display && !state.projectJob && studioRevision(binding,graph)
+      const dirs=current && (revision===undefined || current===revision) &&
+        await sourceDirectories(binding,graph,combined,false).catch(()=>null)
+      combined.throwIfAborted()
       binding.guard()
+      if(dirs)state.skillGraph={graph,revision:current,dirs}
       return graph
     }finally{if(state.skillScan===pending)state.skillScan=null}
   }

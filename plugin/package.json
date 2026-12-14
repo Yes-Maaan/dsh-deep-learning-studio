@@ -1,10 +1,10 @@
 {
   "name": "@local/deep-learning-studio",
-  "version": "0.8.3",
+  "version": "0.10.2",
   "private": true,
-  "description": "默认分组简图，逐级查看模型和实测数据流。按模型配置推荐输入，在当前会话直接重绘，按需导出同一版图解。",
+  "description": "在详细数据流给模块输入、输出设断点，步入或步进一次本地 PyTorch 前向，实时查看形状。支持源码分析、会话绘图与实测回放。",
   "type": "module",
-  "engines": { "dsh": "0.3.0-rc.1" },
+  "engines": { "dsh": ">=0.3.0-rc.2" },
   "exports": {
     ".": "./host/index.js",
     "./client": "./client.js",

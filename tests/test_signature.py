@@ -122,6 +122,21 @@ def build_input(config): return ((torch.rand(2, 5, 24, 48),), {})
             self.assertEqual(stamp['shape'], ['B', 6])
             self.assertEqual((decode['kind'], decode['keywordOnly'], decode['default']), ('bool', True, False))
 
+    def test_minimum_size_guards_and_permuted_convolution(self):
+        a, b = self.analyze('''
+            class Net(nn.Module):
+                def __init__(self): self.patch = nn.Conv2d(3, 8, (45, 5), stride=2, padding=(1, 1))
+                def forward(self, a, b):
+                    if a.size(-2) <= 35: raise ValueError()
+                    batch, length, channels = b.shape
+                    assert 8 < length and channels >= 6
+                    if length > 24: b = b.clone()
+                    return self.patch(a.permute(0, 3, 1, 2)), b
+        ''')
+        self.assertEqual(a['shape'], ['B', 'H', 'W', 3])
+        self.assertEqual(a['minimum'], {'1': 43, '2': 36})
+        self.assertEqual(b['minimum'], {'1': 9, '2': 6})
+
     def test_asserts_and_nonvalidating_branch(self):
         a, b, scale = self.analyze('''
             class Net(nn.Module):

@@ -90,8 +90,8 @@ export async function publishDiagram({root,scope,guard,mode},id,html){
   return {path:[...parts,'model.html'].join('/'),sha256:hash(bytes),bytes:bytes.length}
 }
 
-export async function publish({ root, scope, guard }, result) {
-  const record = validateRecord(redactRecord(validateRecord(result)))
+export async function publish({ root, scope, guard }, result, options) {
+  const record = validateRecord(redactRecord(validateRecord(result),options))
   const { runId: id, status, createdAt } = record
   check(runId(id) && typeof createdAt === 'string' && /^\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)$/.test(createdAt) && Number.isFinite(Date.parse(createdAt)))
   const bytes = Buffer.from(JSON.stringify(record))

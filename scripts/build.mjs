@@ -9,9 +9,9 @@ const [manifest,records,extensions,bridge,workbench,entry,baseCss] = await Promi
 ].map(read))
 const components=['formulas','architecture','code','workspaces','project','forward','experiments','platform','overview']
 const shared=await Promise.all(['shape-flow','input-spec','overview'].map(name=>read(`plugin/core/${name}.js`)))
-const modules=await Promise.all(['reference','attention','repetition','source-index','trace','project-tabs','conversation',...components].map(async name=>{
+const modules=await Promise.all(['reference','attention','repetition','source-index','trace','project-tabs','conversation','analysis','debug',...components].map(async name=>{
   const source=await read(`client/${name}.mjs`)
-  return source.replace(/^import \{[^\n]+\} from '(?:\.\/(?:attention|repetition|trace|source-index|experiments|project-tabs)\.mjs|\.\.\/plugin\/core\/(?:input-spec|shape-flow|overview)\.js)'\s*$/gm,'')
+  return source.replace(/^import \{[^\n]+\} from '(?:\.\/(?:analysis|debug|attention|repetition|trace|source-index|experiments|project-tabs)\.mjs|\.\.\/plugin\/core\/(?:input-spec|shape-flow|overview)\.js)'\s*$/gm,'')
 }))
 const css=[baseCss,...await Promise.all(components.map(name=>read(`client/${name}.css`)))].join('\n')
 const source = [records,extensions,...shared,...modules,bridge.replace(/^import \{[^\n]+\} from '(?:\.\.\/plugin\/core\/records\.js|\.\/(?:reference|experiments)\.mjs)'\s*$/gm,''),workbench,entry]

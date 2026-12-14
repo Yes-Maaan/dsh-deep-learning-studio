@@ -61,6 +61,57 @@ export async function prepareStudioSkill(ctx,api,reference,valid) {
   return appendStudioDraft(ctx,api,reference,studioSkillPrompt)
 }
 
+export function studioGraphPrompt(graph,requestId) {
+  const {id,name}=graph||{}
+  if(typeof id!=='string'||!/^[a-f0-9]{16}$/.test(id)||
+      typeof requestId!=='string'||!/^[a-f0-9]{32}$/.test(requestId))throw new Error('模型入口或本轮编号无效，请重新分析。')
+  const label=typeof name==='string'&&/^(?=.{1,40}$)[\p{L}_][\p{L}\p{N}_]*(?: \[[A-Z][A-Z0-9_]{0,15}\])?$/u.test(name)&&
+    !/(?:password|api_?key|secret|credential|access_?token|bearer|[a-f0-9]{32})/i.test(name)?`「${name}」`:''
+  return [
+    `/dlstudio-model-graph 请直接用 dlstudio_graph inspect 检查当前入口${label}（model=${id}，compact=true），沿用本轮 revision。`,
+    '按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。详细数据流仅用 portShapes 补有依据的缺口。只做静态分析，无需代运行。',
+    `入口和版本一致时，先用一次 dlstudio_graph display 在会话画布交付简图和必要的局部专题，顶层原样回传 requestId=${requestId}。默认简短确认，不逐层复述。`
+  ].join('\n')
+}
+
+export async function prepareStudioGraphDraft(ctx,api,ref,{graph,requestId,append=false,valid}) {
+  const prompt=studioGraphPrompt(graph,requestId)
+  const {sessionId,workspace}=api.context(),binding=ref?.binding
+  function snapshot(){
+    const current=api.context()
+    if(!sessionId||!binding||!valid()||current.sessionId!==sessionId||current.workspace!==workspace||
+        ref.sessionId!==sessionId||ref.binding!==binding||binding.sessionId!==sessionId||ctx.sessions.binding(sessionId)!==binding){
+      throw new Error('会话或分析目标已改变，请重新选择。')
+    }
+    const state=binding.session.getSnapshot()
+    if(state.sessionId!==sessionId||state.removed||state.openState!=='open')throw new Error('会话已关闭或正在重新连接。')
+    try{
+      const editor=ctx.conversation.input.for(binding.ctx)
+      const {phase,draft,draftRev,attachmentIds}=editor.state.getSnapshot()
+      if(phase==='plain'&&editor.canInsertReferences()&&typeof draft==='string'&&Array.isArray(attachmentIds)){
+        return {draft,draftRev,ids:[...attachmentIds]}
+      }
+    }catch{throw new Error('原生输入框尚未就绪，请稍后重试。')}
+    throw new Error('输入框正忙或不可编辑，请稍后重试。')
+  }
+  const before=snapshot()
+  let available
+  try{available=await api.skillsAvailable('dlstudio-model-graph')}
+  catch{throw new Error('暂时无法核对当前会话的技能，请重试。')}
+  const now=snapshot()
+  if(!available)throw new Error('当前会话没有可用的 dlstudio-model-graph 技能，请重试或切换到程序直出。')
+  if(now.draft.includes(`requestId=${requestId}`))return {status:'existing'}
+  if(append!==true&&(now.draft.length||now.ids.length))return {status:'occupied'}
+  if(now.draftRev!==before.draftRev||now.draft!==before.draft||now.ids.length!==before.ids.length||
+      now.ids.some((id,i)=>id!==before.ids[i]))throw new Error('输入框内容已变化，请核对草稿后重试。')
+  let result
+  try{result=ctx.conversation.input.requestDraftInitialization(binding,{prompt,whenDraftExists:append===true?'append':'keep'})}
+  catch{throw new Error('会话输入框已变化，请核对草稿后重试。')}
+  if(result==='applied')return {status:'applied'}
+  if(result==='preserved')return {status:'occupied'}
+  throw new Error('未能写入分析草稿，请检查输入框后重试。')
+}
+
 // Borrow only the input facade. The original main conversation owns the
 // transcript, approval controls, editor, attachments and draft throughout.
 export function studioChatBinding(ctx,api,tabs) {
@@ -68,6 +119,10 @@ export function studioChatBinding(ctx,api,tabs) {
   const sessionId=api.context().sessionId
   const valid=ref=>!!ref && ref===active && tabs.mounted()===sessionId
   api.appendDraft = text => appendStudioDraft(ctx,api,valid(active)?active:null,text)
+  api.prepareGraphDraft = options=>{
+    const target=active
+    return prepareStudioGraphDraft(ctx,api,target,{...options,valid:()=>valid(target)&&options.valid()})
+  }
   api.prepareSkill = ()=>{
     const target=active
     return prepareStudioSkill(ctx,api,target,()=>valid(target))

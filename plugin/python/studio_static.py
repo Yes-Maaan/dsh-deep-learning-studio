@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from studio_construct import Construction, DYNAMIC, LIMIT, Truncated, dotted, assignment, location, EXTERNAL_BLOCKS, EXTERNAL_OPS
 from studio_flow import Forward
 from studio_signature import signature
+from studio_ports import derive_ports
 from studio_frameworks import LAYER_BASES, CONTAINERS, layer_api
 
 MIB = 1 << 20
@@ -406,8 +407,16 @@ class Graph(Construction):
         self.budget = 100000
         self.transfers = set()
         self.bridges = {}
+        self.joined = []
         self.incomplete = set()
         self.tuple_outputs = {}
+        self.constructor_args = {}
+
+    def expand(self, parent, name, module, stack):
+        node = super().expand(parent, name, module, stack)
+        if node and node['id'] in self.forwards:
+            self.constructor_args[node['id']] = module.args, module.kwargs
+        return node
 
     def step(self, cost=1):
         self.budget -= cost
@@ -481,6 +490,104 @@ class Graph(Construction):
         if len(refs) < 512 and point not in refs:
             refs.append(point)
 
+    def joined_routes(self):
+        """Collapse only slots proven to form one argument at one call site.
+
+        Keep the original scan for existing drawing checksums. Consumers use
+        the corrected projection for shapes, connections and argument labels.
+        """
+        pending = {}
+        # The dependency reader can prove the origin of an input but lose
+        # its layout through preprocessing. Restore only a unique, declared
+        # tensor argument with independently established size evidence.
+        root = self.nodes[0]
+        destinations = {e['to'] for e in root.get('portEdges', [])}
+        fields = root.get('signature', {}).get('inputs', ())
+        for i, key in root.get('inRefs', ()):
+            if (key in destinations or i >= len(fields) or fields[i]['kind'] != 'tensor'
+                    or [i, key] in root.get('conditionalInRefs', ())):
+                continue
+            node = self.nodes[key-1]
+            meta = node.get('derivedPorts', {})
+            args = meta.get('inputs', ())
+            if (node['parent'] != root['id'] or node.get('conditional') or meta.get('commonCalls')
+                    or len(args) != 1 or args[0]['index'] != 0 or not args[0].get('shape')
+                    or not node.get('operator', {}).get('kind', '').startswith('Conv')
+                    or sum(j == key for _, j in root.get('inRefs', ())) != 1):
+                continue
+            if not any(isinstance(d, list) and d[:2] == ['axis', i] for d in args[0]['shape']):
+                continue
+            root.setdefault('derivedPorts', {}).setdefault('edges', []).append({
+                'from': root['id'], 'fromPort': i, 'fromCall': 0, 'to': key, 'toPort': 0,
+                'toCall': 0, 'conditional': False, 'modified': True})
+        for parent, node, arg, sources, slots, chain in self.joined:
+            key = node['id']
+            if any(s[0] != parent['id'] and self.nodes[s[0]-1]['parent'] != parent['id'] for s in sources):
+                continue
+            expected = dict(zip(sources, slots or [arg]*len(sources)))
+            incoming = [e for e in parent.get('portEdges', ()) if e['to'] == key and e['toPort'] in expected.values()]
+            if len(incoming) != len(sources) or any(e['conditional'] or e.get('when') or e['toCall'] or
+                    expected.get((e['from'],e['fromPort'],e['fromCall'])) != e['toPort'] for e in incoming):
+                continue
+            pending.setdefault(key, []).append((parent, node, arg, slots, chain, incoming))
+        for merges in pending.values():
+            parent, node = merges[0][:2]
+            def routing(n):
+                return n.setdefault('derivedPorts', {}).setdefault('routing', {})
+            key = node['id']
+            paths = routing(parent).get('portEdges', parent['portEdges'])
+            if merges[0][3] is None:
+                replacements = {id(e):list(chain) for _,_,_,_,chain,edges in merges for e in edges}
+                routing(parent)['portEdges'] = [dict(e,transforms=replacements[id(e)]) if id(e) in replacements else e for e in paths]
+                continue
+            local = routing(node).get('portEdges', node.get('portEdges', ()))
+            groups, names = {}, node.get('inputs', ())
+            for _,_,arg,slots,chain,_ in merges:
+                if not slots or not all(i < len(names) for i in slots):
+                    continue
+                # Do not collapse values entering different branches, calls,
+                # or different positions even if their text labels coincide.
+                used = [{(e['to'],e['toPort'],e['toCall']) for e in local if e['from']==key and e['fromPort']==i} for i in slots]
+                if not used[0] or any(s != used[0] for s in used) or any(j != arg or c for _,j,c in used[0]):
+                    continue
+                for i in slots:
+                    groups[i] = (min(slots), chain)
+            if not groups:
+                continue
+            keep = [i for i in range(len(names)) if i not in groups or groups[i][0] == i]
+            pos = {i:k for k,i in enumerate(keep)}
+            mapping = {i:pos[groups[i][0]] if i in groups else pos[i] for i in range(len(names))}
+            if any(e['to']==key and e['toPort'] not in mapping for e in paths):
+                continue
+            def outer(e):
+                if e['to'] != key:
+                    return e
+                i = e['toPort']
+                result = dict(e, toPort=mapping[i])
+                if i in groups:
+                    result['transforms'] = list(groups[i][1])
+                return result
+            def inner(e):
+                if e['from'] != key:
+                    return e
+                i = e['fromPort']
+                if i in groups and groups[i][0] != i:
+                    return None
+                return dict(e, fromPort=mapping.get(i,i))
+            routing(parent)['portEdges'] = [outer(e) for e in paths]
+            route = routing(node)
+            route['inputs'] = [names[i] for i in keep]
+            route['merges'] = [dict(index=pos[i], count=chain[0].get('count', 2),
+                                   operation=chain[0].get('operation', 'broadcast'),
+                                   reordered=any(t['kind'] in ('Transpose', 'Permute', 'Movedim') for t in chain[1:]))
+                               for i, (target, chain) in groups.items() if i == target]
+            route['portEdges'] = [v for e in local if (v:=inner(e)) is not None]
+            refs = list(dict.fromkeys((e['fromPort'],e['to']) for e in route['portEdges'] if e['from']==key))
+            route['inRefs'] = [list(pair) for pair in refs]
+            route['conditionalInRefs'] = [list(pair) for pair in refs if all(e['conditional'] for e in route['portEdges']
+                                        if e['from']==key and (e['fromPort'],e['to'])==pair)]
+            route['oldInputs'] = [mapping[i] for i in range(len(names))]
+
     def build(self, model):
         self.used.add(model['file'])
         try:
@@ -491,6 +598,8 @@ class Graph(Construction):
             return {'error': '无法确认模型定义，请重新扫描。'}
         try:
             self.nodes[0]['signature'] = signature(self, *self.project.entries[model['id']])
+            derive_ports(self)
+            self.joined_routes()
         except (Truncated, RecursionError):
             self.project.warn(LIMIT)
         return dict(model, nodes=self.nodes, files={f: self.project.files[f] for f in sorted(self.used)},
@@ -513,22 +622,31 @@ def main():
     return {'error': '模型已变化或不存在，请重新扫描。'}
 
 
+def encode(result, limit):
+    text = json.dumps(result, ensure_ascii=True, separators=(',', ':'))
+    if len(text) > limit and result.get('nodes'):
+        for node in result['nodes']:
+            node.pop('derivedPorts', None)
+        text = json.dumps(result, ensure_ascii=True, separators=(',', ':'))
+    if len(text) > limit and result.get('nodes'):
+        result['nodes'][0].pop('signature', None)
+        for node in result['nodes']:
+            for edge in node.get('portEdges', []):
+                edge.pop('transforms', None)
+        if LIMIT not in result['warnings']:
+            result['warnings'].append(LIMIT)
+        text = json.dumps(result, ensure_ascii=True, separators=(',', ':'))
+    if len(text) > limit:
+        raise Truncated
+    return text
+
+
 if __name__ == '__main__':
     warnings.simplefilter('ignore')
     prefix = 'DLSTUDIO_STATIC_V1 '
     try:
         result = main()
-        text = json.dumps(result, ensure_ascii=True, separators=(',', ':'))
-        if len(text) + len(prefix) + 2 > 2 * MIB and result.get('nodes'):
-            result['nodes'][0].pop('signature', None)
-            for node in result['nodes']:
-                for edge in node.get('portEdges', []):
-                    edge.pop('transforms', None)
-            if LIMIT not in result['warnings']:
-                result['warnings'].append(LIMIT)
-            text = json.dumps(result, ensure_ascii=True, separators=(',', ':'))
-        if len(text) + len(prefix) + 2 > 2 * MIB:
-            raise Truncated
+        text = encode(result, 2 * MIB - len(prefix) - 2)
     except Exception:
         result = {'error': '源码分析失败，请检查项目路径、权限或缩小分析范围。'}
         text = json.dumps(result)

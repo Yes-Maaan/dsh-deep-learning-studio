@@ -7,7 +7,8 @@ export function studioOverview(graph,scopeId,flow,options={}) {
     if(!children.has(p))children.set(p,[])
     children.get(p).push(n)
   }
-  const root=byId.get(scopeId??all[0]?.id), local=root && root.parent!=null && root.parent!==0
+  const raw=byId.get(scopeId??all[0]?.id),root=raw?.derivedPorts?.routing?{...raw,...raw.derivedPorts.routing}:raw
+  const local=root && root.parent!=null && root.parent!==0
   const items=children.get(root?.id??0) || (root?[root]:[])
   const leaf=items[0]===root, nodes=[], owner=new Map(), edges=[], pairs=new Map()
   const last=n=>String(n.path||'').split('.').pop()
@@ -17,6 +18,10 @@ export function studioOverview(graph,scopeId,flow,options={}) {
     const value=flow?.nodes?.[n.id]?.[side]?.[i]
     if(measured)return value?.evidence==='measured'?shape(value):''
     if(topic)return shape(n[side]?.[i])
+    if(value?.control&&value.value!=null)return '参数 '+String(value.value)
+    if(value?.whenEnabled&&shape(value))return '启用时 '+shape(value)
+    if(value?.evidence==='ai' && shape(value))return 'AI 补充 '+shape(value)
+    if(value?.evidence==='topic' && shape(value))return '专题 '+shape(value)
     if(value?.evidence==='recommended' && shape(value))return '推荐 '+shape(value)
     return shape(value)||shape(n[side]?.[i])
   }
@@ -34,7 +39,7 @@ export function studioOverview(graph,scopeId,flow,options={}) {
       ...(root.inRefs||[]).map(([i])=>Number.isInteger(i)&&i<128?i+1:0),1)
     for(let i=0;i<count;i++){
       const entry=signature[i], origin=sources[i]
-      const label=topic?clean(origin.inputLabel||origin.type,`输入 ${i+1}`):entry?.name||clean(portName(root.inputs?.[i]??facts[i],i),`输入 ${i+1}`)
+      const label=topic?clean(origin.inputLabel||origin.type,`输入 ${i+1}`):entry?.name||clean(portName(facts[i]?.name??root.inputs?.[i],i),`输入 ${i+1}`)
       const hint=shape({shape:entry?.recommendedShape}), value=facts[i]
       const size=topic?shape(origin.inputs?.[0])||origin.inputHint||'':dims(root,'inputs',i)||shape(entry)||(hint?`推荐 ${hint}`:'')
       const dtype=entry?.dtype||(entry?.recommendedDtype?
@@ -78,7 +83,7 @@ export function studioOverview(graph,scopeId,flow,options={}) {
       ...(root.outRefs||[]).map(([i])=>Number.isInteger(i)&&i<128?i+1:0),1)
     for(let i=0;i<count;i++){
       const sink=sinks[i],fallback=count>1?`输出 ${i+1}`:local?'模块输出':'模型输出'
-      const name=topic?sink.outputLabel||(count>1?sink.type:fallback):outputs[i]?.name||root.outputs?.[i]||facts[i]?.name
+      const name=topic?sink.outputLabel||(count>1?sink.type:fallback):outputs[i]?.name||facts[i]?.name||root.outputs?.[i]
       const label=clean(name==='output'?null:name,fallback)
       const size=topic?shape(sink.outputs?.[0]):dims(root,'outputs',i)||shape(outputs[i])
       const producers=(root.outRefs||[]).filter(r=>r[0]===i).map(r=>byId.get(r[1])).filter(Boolean)
@@ -110,7 +115,7 @@ export function studioOverview(graph,scopeId,flow,options={}) {
       owner.get(id).output=true
       link(owner.get(id),outputNodes[i],outputConditions.has(`${i}/${id}`))
     }
-    for(const e of root.portEdges||[]){
+    for(const e of [...(root.portEdges||[]),...(root.derivedPorts?.edges||[])]){
       if(e.to===root.id){
         if(owner.has(e.from))owner.get(e.from).output=true
         link(e.from===root.id?inputNodes[e.fromPort]:owner.get(e.from),outputNodes[e.toPort],e.conditional)

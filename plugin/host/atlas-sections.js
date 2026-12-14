@@ -1,4 +1,5 @@
-import {studioShapeFlow} from '../core/shape-flow.js'
+import {studioDisplayFlow,studioTopicFlow} from '../core/shape-flow.js'
+import {studioParameterRows} from '../core/records.js'
 
 export const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 export const positive=v=>Number.isSafeInteger(v)&&v>0
@@ -15,15 +16,17 @@ const numeric=v=>Number.isSafeInteger(v)&&v>=0
 const symbol=v=>typeof v==='string' && (v==='?'||/^[\p{L}_][\p{L}\p{M}\p{N}_]{0,63}$/u.test(v)&&!privateName.test(v))
 const shape=(v,valid=numeric)=>Array.isArray(v)&&v.length<=64&&v.every(valid)?v:null
 const dims=v=>shape(v,d=>numeric(d)||symbol(d))
-export const topicTitle=s=>typeof s==='string'&&/^[\p{L}\p{M}\p{N}_ .·＋+×→()（）、，：:【】\[\]—-]{1,128}$/u.test(s)&&!privateName.test(s)?s.trim():''
+export const topicTitle=s=>typeof s==='string'&&/^[\p{L}\p{M}\p{N}_ .·＋+×→()（）、，：:【】\[\]—,=＝%％÷*\/／−–-]{1,128}$/u.test(s)&&
+  !/(?:^|[\s(（=])\/[\w.]+(?:\/|$)|\/\/|\.\.\/|:\//u.test(s)&&!privateName.test(s)?s.trim():''
 const shapeLabel=v=>typeof v==='string'&&/^\[[\p{L}\p{N}_, ?…×*()+/-]*\]$/u.test(v)&&v.length<=401&&!privateName.test(v)&&!/(?:\[|,)\/|\/\/|\/[a-zA-Z]+\//.test(v)
-const computed=v=>shape(v,d=>numeric(d)||symbol(d)||typeof d==='string'&&/^[\p{L}\p{N}_…⌊⌋⌈⌉()·+/?-]{1,96}$/u.test(d)&&!privateName.test(d))
+const computed=v=>shape(v,d=>numeric(d)||symbol(d)||typeof d==='string'&&/^[\p{L}\p{N}_…⌊⌋⌈⌉()·×*+/?-]{1,96}$/u.test(d)&&!privateName.test(d))
 const fieldNames={layers:'层数',numHeads:'注意力头数',embedDim:'通道宽度',windowSize:'窗口',shiftSize:'配置位移',inFeatures:'输入特征',outFeatures:'输出特征',inChannels:'输入通道',outChannels:'输出通道',kernelSize:'卷积核',stride:'步长',padding:'填充',dilation:'膨胀率',outputPadding:'输出填充',outputSize:'输出尺寸',normalizedShape:'归一化维度',startDim:'起始轴',endDim:'结束轴',dim:'轴',kdim:'键宽度',vdim:'值宽度'}
 export function metadata(n,supplemental){
   const {id,parent}=n
   const result={id,parent,path:n.path===''?'':label(n.path,`模块${id}`),type:label(n.type)}
   if(supplemental){
     result.type=topicTitle(n.type)||result.type
+    if(n.inheritedInput===true)result.inheritedInput=true
     for(const key of ['inputLabel','outputLabel'])if(topicTitle(n[key]))result[key]=topicTitle(n[key])
     if(typeof n.inputHint==='string'&&shapeLabel(n.inputHint.replace(/^推荐 /,'')))result.inputHint=n.inputHint
   }
@@ -61,20 +64,24 @@ function readSignature(raw){
 
 // Keep untrusted descriptions, diagnostics and graph files out of the serialized record.
 // Measure calls stay separate even when paths or tensor dimensions happen to match.
-export function evidence(raw,nodes,layoutNodes,edges,{notes,shapes,measured}){
+export function evidence(raw,nodes,layoutNodes,edges,{notes,shapes,measured,supplemental,topics,portShapes}){
   const signature=readSignature(raw.nodes[0].signature)
   if(signature)layoutNodes[0].signature=signature
   // Explicit null chooses the None branch. Missing or invalid dimensions do not.
   const given=list(shapes).map(s=>s===null?null:shape(s,positive)??undefined)
-  const result=studioShapeFlow({nodes:layoutNodes,edges},given)
+  const graph={nodes:layoutNodes,edges}
+  const result=supplemental?studioTopicFlow(graph):studioDisplayFlow(graph,given,topics,portShapes)
   const flow={nodes:{},gaps:list(result.gaps).length}
   const byPath=new Map(),ids=new Set(nodes.map(n=>n.id))
   for(const [i,n] of nodes.entries()){
     if(n.path===raw.nodes[i].path)byPath.set(n.path,byPath.has(n.path)?null:n.id)
     const record=result.nodes[n.id]
     const ports=key=>list(record?.[key]).map((v,k)=>({
-      name:label(v.name,n[key][k]||`${key==='inputs'?'输入':'输出'} ${k+1}`),shape:computed(v.shape),...(v.isNone?{isNone:true}:{}),
-      evidence:i===0&&key==='inputs'&&given[k]?'given':['declared','inferred','given','recommended'].includes(v.evidence)?v.evidence:'unknown'
+      name:(supplemental&&topicTitle(v.name))||label(v.name,n[key][k]||`${key==='inputs'?'输入':'输出'} ${k+1}`),shape:computed(v.shape),...(v.isNone?{isNone:true}:{}),
+      ...(v.upstream?{upstream:computed(v.upstream)}:{}),...(v.control?{control:v.control}:{}),
+      ...(label(v.whenEnabled,'')?{whenEnabled:v.whenEnabled}:{}),
+      ...(v.control&&label(v.name,'')&&(typeof v.value==='boolean'||computed([v.value]))?{value:v.value}:{}),
+      evidence:i===0&&key==='inputs'&&given[k]?'given':['declared','inferred','given','recommended','topic','ai'].includes(v.evidence)?v.evidence:'unknown'
     }))
     flow.nodes[n.id]={inputs:ports('inputs'),outputs:ports('outputs'),conditional:!!record?.conditional}
   }
@@ -84,7 +91,9 @@ export function evidence(raw,nodes,layoutNodes,edges,{notes,shapes,measured}){
     const {modulePath,callId}=row
     const io=key=>list(row[key]).map(v=>shape(v))
     const upstream=list(row.upstream).filter(id=>observed.has(id)&&id!==callId)
-    calls.push({modulePath,callId,moduleId:byPath.get(modulePath),inputs:io('inputs'),outputs:io('outputs'),...(upstream.length?{upstream}:{})})
+    const parameters=studioParameterRows(row.parameters)
+    calls.push({modulePath,callId,moduleId:byPath.get(modulePath),inputs:io('inputs'),outputs:io('outputs'),
+      ...(parameters.length?{parameters}:{}),...(upstream.length?{upstream}:{})})
   }
   const revisions=[]
   const plain=s=>typeof s==='string' && s.trim() && !privateName.test(s) && !/(?:[A-Za-z]:[\\/]|\\\\|(?:^|[\s(])(?:\.\.[\\/]|\/(?:[^\s/]+\/)+)|Bearer\s+\S+|-----BEGIN [^\n]*KEY-----)/i.test(s)
@@ -103,14 +112,14 @@ export function evidence(raw,nodes,layoutNodes,edges,{notes,shapes,measured}){
   const routes=[]
   for(const owner of layoutNodes){
     const incoming=new Map()
-    for(const edge of list(owner.portEdges)){
+    for(const edge of [...list(owner.portEdges),...list(owner.derivedPorts?.edges)]){
       const {from,to,fromPort,toPort,toCall=0}=edge
       if(!ids.has(from)||!ids.has(to)||![fromPort,toPort,toCall].every(numeric))continue
       const key=`${to}/${toPort}/${toCall}`
       if(!incoming.has(key))incoming.set(key,{owner:owner.id,to,toPort,links:[]})
       const inputName=i=>flow.nodes[owner.id].inputs[i]?.name||`输入 ${i+1}`
       const transforms=list(edge.transforms).map(op=>{
-        if(op?.kind==='Broadcast')return positive(op.count)?`${op.count} 路广播运算`:'广播运算'
+        if(op?.kind==='Broadcast')return `${positive(op.count)?op.count:2} 路${op.operation==='add'?'相加':'广播运算'}`
         if(op?.kind==='GridSample'&&numeric(op.gridPort))return `网格采样（${inputName(op.gridPort)}）`
         if(op?.kind==='PatchMergingPad')return '补齐后合并相邻块'
         if(!['Flatten','Permute','Transpose','Movedim','Reshape','Unsqueeze','Squeeze'].includes(op?.kind))return '中间变换'
@@ -140,12 +149,12 @@ const math=new Map(Object.entries({
 }))
 const show=s=>s?`[${s.join(', ')}]`:''
 const where=s=>s?.file?`${esc(s.file)} · L${s.line}`:''
-const tag={declared:'声明',inferred:'推导',given:'给定',recommended:'推荐',unknown:''}
+const tag={declared:'声明',inferred:'推导',given:'给定',recommended:'推荐',topic:'专题',ai:'AI 补充',unknown:''}
 function recommendation(v){
   const text=[show(v?.recommendedShape),v?.recommendedDtype].filter(Boolean).join(' · ')
   return text?(v.optional?'启用时推荐 ':'推荐 ')+text:''
 }
-const flowText=ports=>ports.map(p=>[p.name,p.isNone?'None':show(p.shape),p.shape&&tag[p.evidence]].filter(Boolean).join(' · ')).join('\n')
+const flowText=ports=>ports.map(p=>[p.name,p.isNone?'None':p.whenEnabled?`${p.whenEnabled} 开启时 ${show(p.shape)}，否则 None`:p.upstream?'上游 '+show(p.upstream):p.value!=null?'参数 '+p.value:p.control==='bool'?'布尔开关':p.control?'标量':show(p.shape),(p.shape||p.value!=null)&&tag[p.evidence]].filter(Boolean).join(' · ')).join('\n')
 const props=n=>Object.entries(fieldNames).flatMap(([key,name])=>{
   const val=n[key]??n.operator?.[key]
   return val==null?[]:[`${name} ${Array.isArray(val)?val.join(' × '):val}`]
@@ -222,9 +231,9 @@ export function sections(model,index,topics=[]){
     const hints=n===root?inputs.filter(v=>recommendation(v)).map(v=>v.name+' · '+recommendation(v)):[]
     return [jump(n),[n.type,n.layerNumber,row.conditional||n.conditional?'条件路径':'',props(n)].filter(Boolean).join(' · '),[flowText(row.inputs),...hints].filter(Boolean).join('\n'),flowText(row.outputs),ref(n)]
   })
-  const shapeIntro=model.supplemental?'本专题由对话技能补充。图中维度为说明用符号，未经前向实测。':'声明来自源码。推导使用已知输入与算子规则。空白处缺少形状依据。'
+  const shapeIntro=model.supplemental?'本专题由对话技能补充。图中维度为说明用符号，未经前向实测。':'声明来自源码，推导使用算子规则。专题指会话补充，未经前向实测。上游只标记变换前的形状。'
   chapter('shapes','形状总表',`<p>${shapeIntro}</p>`+table(['模块','类型与参数','输入','输出','位置'],rows)+notesFor('shape'))
-  if(calls.length)chapter('measured','前向实测',`<p>${model.partial?'采集不完整，无法核实所有来源或调用。':''}本次合成前向记录了 ${calls.length} 次调用。共享模块按调用编号分列。上游仅给出有张量传递证据的调用编号，空白表示未确认。</p>`+table(['调用','模块路径','上游调用','输入','输出'],calls.map(c=>[c.callId,c.moduleId?jump(byId.get(c.moduleId)):c.modulePath||'入口',(c.upstream||[]).map(n=>'#'+n).join(' · '),c.inputs.map(show).join('\n'),c.outputs.map(show).join('\n')])))
+  if(calls.length)chapter('measured','前向实测',`<p>${model.partial?'采集不完整，无法核实所有来源或调用。':''}本次合成前向记录了 ${calls.length} 次调用。共享模块按调用编号分列。上游仅给出有张量传递证据的调用编号，空白表示未确认。</p>`+table(['调用','模块路径','上游调用','输入','输出','实测参数'],calls.map(c=>[c.callId,c.moduleId?jump(byId.get(c.moduleId)):c.modulePath||'入口',(c.upstream||[]).map(n=>'#'+n).join(' · '),c.inputs.map(show).join('\n'),c.outputs.map(show).join('\n'),(c.parameters||[]).map(p=>`${p.name} = ${p.value??'None'}`).join('\n')])))
   const formulas=new Map(),losses=[]
   for(const n of nodes){
     const kind=n.operator?.kind

@@ -73,6 +73,39 @@ function operatorMetadata(m) {
   return {operator:out}
 }
 
+// Keep this allowlist aligned with studio_probe._parameters. Explicit scalar
+// controls never occupy a tensor slot or participate in raw-value sharing.
+const dimensions = new Set(`img_height image_height img_width image_width height width h w
+  img_size image_size patch_size window_size shift_size kernel_size stride size
+  num_heads head_dim embed_dim dim channels in_channels out_channels batch_size
+  seq_len sequence_length`.split(/\s+/))
+const switches = new Set(`training is_causal causal need_weights average_attn_weights
+  use_mask use_cache return_dict return_attention output_attentions output_hidden_states
+  batch_first align_corners keepdim`.split(/\s+/))
+const masks = new Set('mask attn_mask attention_mask key_padding_mask padding_mask'.split(' '))
+
+function validParameters(rows) {
+  if (!Array.isArray(rows) || rows.length > 32) return false
+  const names = new Set(), indices = new Set()
+  for (const row of rows) {
+    if (!isObject(row)) return false
+    const {name, index, value} = row
+    if (typeof name !== 'string' || !/^[A-Za-z_]{1,32}$/.test(name) || !natural(index) || index >= 128 ||
+        names.has(name) || indices.has(index)) return false
+    const key = name.toLowerCase()
+    if (!(dimensions.has(key) && Number.isSafeInteger(value)) &&
+        !(switches.has(key) && (typeof value === 'boolean' || value === null)) &&
+        !(masks.has(key) && value === null)) return false
+    names.add(name)
+    indices.add(index)
+  }
+  return true
+}
+
+function studioParameterRows(rows) {
+  return validParameters(rows) ? rows.map(({name,index,value}) => ({name,index,value})) : []
+}
+
 function validateRecord(r) {
   ensure(isObject(r) && r.schemaVersion === 1 && identifier(r.runId) && identifier(r.projectId), '版本或标识')
   ensure(['completed', 'partial', 'failed'].includes(r.status), '运行状态')
@@ -98,6 +131,7 @@ function validateRecord(r) {
     seq = e.seq
     optionalText(e,'error')
     ensure(e.occurrence == null || natural(e.occurrence), '调用次序')
+    if (Object.hasOwn(e,'parameters')) ensure(e.kind === 'enter' && validParameters(e.parameters), '调用参数')
     if (e.kind === 'enter') {
       ensure(!calls.has(e.callId) && (e.parentCallId == null || (calls.has(e.parentCallId) && !closed.has(e.parentCallId))), '父调用')
       calls.set(e.callId, e.moduleId)
@@ -137,7 +171,7 @@ function cleanTensor(t) {
     stats:keep(t.stats,'mode total sampled finite nan posInf negInf min max mean std constant') }
 }
 
-function redactRecord(record) {
+function redactRecord(record, {synthetic = false} = {}) {
   const r = validateRecord(record)
   const files = Object.entries(r.source?.files ?? {}).filter(([,v]) => typeof v === 'string' && /^[a-f0-9]{64}$/i.test(v))
   return {
@@ -147,6 +181,7 @@ function redactRecord(record) {
     environment:keep(r.environment,'torch python torchvision device platform'),
     modules:r.modules.map(m => ({...keep(m,'id path type params trainable directParams calls'), ...operatorMetadata(m), aliases:[...(m.aliases ?? [m.path])], source:position(m.source)})),
     events:r.events.map(e => ({...keep(e,'seq kind callId moduleId parentCallId occurrence'), source:position(e.source),
+      ...(synthetic === true && e.kind === 'enter' && e.parameters?.length ? {parameters:studioParameterRows(e.parameters)} : {}),
       ...(e.inputs ? {inputs:e.inputs.map(cleanTensor)} : {}), ...(e.outputs ? {outputs:e.outputs.map(cleanTensor)} : {}),
       ...(e.kind === 'error' ? {error:'此调用异常结束，原始异常内容未共享。'} : {})})),
     edges:cleanEdges(r.edges), graph:{status:r.graph.status, nodes:r.graph.nodes.map(n=>keep(n,'id op target')),
@@ -325,6 +360,10 @@ const supported = kind => preserves.test(kind) || spatial.test(kind) || ['Linear
 
 function studioFlowOperator(m) {
   const op=m?.operator || {}
+  if(/^torchvision\.models\.swin_transformer\.SwinTransformerBlock(?:V2)?$/.test(m?.external)){
+    if(op.kind==='StochasticDepth')return {kind:'Identity'}
+    if(/^ShiftedWindowAttention(?:V2)?$/.test(op.kind))return {...op,windowAttention:true}
+  }
   if(op.kind==='StochasticDepth' && /^(?:torchvision\.)?ops\.stochastic_depth\.StochasticDepth$/.test(m.external))return {kind:'Identity'}
   if(op.kind==='MLP' && /^(?:torchvision\.)?ops\.misc\.MLP$/.test(m.external) && positive(op.outFeatures))return {...op,kind:'Linear'}
   return op
@@ -395,6 +434,34 @@ function studioFlowBroadcast(a,b) {
     else return null
   }
   return out
+}
+
+// Multi-source expressions are evaluated in two stages. Each incoming edge
+// describes the SAME operation on all operands, followed by one layout change.
+// Transforming the operands separately would be wrong for different ranks.
+function studioMergedShape(group) {
+  const first=group[0], count=first.ops[0].count??2
+  if(!index(count)||count<2||count>64||group.length!==count||first.ops.length>8)return null
+  const spec=JSON.stringify(first.ops)
+  if(group.some(v=>JSON.stringify(v.ops)!==spec))return null
+  let dims=group.map(v=>v.shape).reduce(studioFlowBroadcast)
+  for(const op of first.ops.slice(1)){
+    if(!dims||!op)return null
+    if(op.kind==='Identity')continue
+    if(!['Permute','Transpose','Movedim'].includes(op.kind))return null
+    dims=studioFlowTransform(dims,op)
+  }
+  return dims
+}
+
+// Overlay only verified, non-executable routes. Original arrays still take
+// part in the session revision so old diagrams can be reopened unchanged.
+function studioRoutedNode(node){
+  const routes=node.derivedPorts?.routing
+  if(!routes)return node
+  const result={...node}
+  for(const field of ['inputs','portEdges','inRefs','conditionalInRefs'])if(Array.isArray(routes[field]))result[field]=routes[field]
+  return result
 }
 
 function studioFlowTransform(x,op) {
@@ -532,12 +599,114 @@ function put(map,port,value) {
   }
 }
 
+// A bounded expression describes how a size depends on a particular entry
+// axis. Re-evaluate it after editing the inputs, without evaluating source text.
+function studioDerivedPorts(graph,seeds){
+  const resolved=new Map(), repeated=new Map()
+  let budget=100000
+  for(const owner of graph.nodes)for(const e of owner.portEdges||[]){
+    if(e.fromCall>0&&e.from!==owner.id)repeated.set(e.from,Math.max(repeated.get(e.from)||0,e.fromCall+1))
+    if(e.toCall>0&&e.to!==owner.id)repeated.set(e.to,Math.max(repeated.get(e.to)||0,e.toCall+1))
+  }
+  function size(expr,ctx,depth=0){
+    if(--budget<0||depth>24)return null
+    if(index(expr))return expr<=2**31?expr:null
+    if(!Array.isArray(expr))return null
+    const [op,a,b]=expr
+    if(op==='ifNone'&&expr.length===4&&index(a)){
+      const port=seeds[a]
+      if(!port)return null
+      if(!port.isNone&&port.evidence!=='given')ctx.weak=true
+      return size(port.isNone?b:expr[3],ctx,depth+1)
+    }
+    if(expr.length!==3)return null
+    if(op==='axis'){
+      const port=index(a)&&seeds[a]
+      if(!port||port.isNone||!Number.isInteger(b)||b< -16||b>=16)return null
+      if(port.evidence==='recommended')ctx.weak=true
+      const d=port.shape?.at(b)
+      return positive(d)||typeof d==='string'&&/^[\p{L}_][\p{L}\p{N}_]{0,63}$/u.test(d)?d:null
+    }
+    const x=size(a,ctx,depth+1),y=size(b,ctx,depth+1)
+    if(x==null||y==null||!['add','sub','mul','floor','ceil','mod'].includes(op))return null
+    if(['floor','ceil','mod'].includes(op)&&!positive(y))return null
+    if(typeof x==='number'&&typeof y==='number'){
+      const d=op==='mul'?x*y:op==='add'?x+y:op==='sub'?x-y:op==='ceil'?Math.ceil(x/y):op==='floor'?Math.floor(x/y):((x%y)+y)%y
+      return Number.isSafeInteger(d)&&Math.abs(d)<=2**31?d:null
+    }
+    if(op==='mul'&&x===1)return y
+    if((op==='mul'||op==='floor'||op==='ceil')&&y===1)return x
+    if(op==='mod')return null
+    const text=op==='floor'?`⌊${x}/${y}⌋`:op==='ceil'?`⌈${x}/${y}⌉`:op==='mul'?`${x}·${y}`:`(${x}${op==='add'?'+':'-'}${y})`
+    return text.length<=96?text:null
+  }
+  for(const n of graph.nodes){
+    const meta=n.derivedPorts
+    if(!meta||(repeated.has(n.id)&&meta.commonCalls!==repeated.get(n.id))||budget<0)continue
+    const row={inputs:new Map(),outputs:new Map()}
+    for(const field of ['inputs','outputs']){
+      if(!Array.isArray(meta[field]))continue
+      const seen=new Set()
+      for(const entry of meta[field].slice(0,512)){
+        const i=entry?.index,name=entry?.name||n[field]?.[i]||(!i?(field==='outputs'?'output':'input'):'')
+        if(!index(i)||i>=512||typeof name!=='string'||!/^[_\p{L}][_\p{L}\p{M}\p{N}]{0,127}$/u.test(name))continue
+        if(seen.has(i)){row[field].delete(i);continue}
+        seen.add(i)
+        const ctx={weak:entry.recommended===true},p={name}
+        if(Object.hasOwn(entry,'value')){
+          const v=entry.value
+          if(v===null)Object.assign(p,{isNone:true,evidence:'declared'})
+          else if(typeof v==='boolean')Object.assign(p,{control:'bool',value:v,evidence:'declared'})
+          else {
+            const d=size(v,ctx)
+            p.control='scalar'
+            if(positive(d)||typeof d==='string'||d===0)Object.assign(p,{value:d,evidence:ctx.weak?'recommended':Array.isArray(v)?'inferred':'declared'})
+          }
+        }else if(Array.isArray(entry.shape)&&entry.shape.length<=16){
+          const dims=entry.shape.map(d=>size(d,ctx))
+          if(dims.every(d=>positive(d)||typeof d==='string'))Object.assign(p,fact(dims,ctx.weak?'recommended':'inferred'))
+        }
+        if(field==='outputs'&&index(entry.residualInput))p.residualInput=entry.residualInput
+        if(field==='outputs'&&index(entry.whenEnabled)&&n.signature?.inputs?.[entry.whenEnabled]?.kind==='bool'){
+          p.whenEnabled=n.signature.inputs[entry.whenEnabled].name
+        }
+        // A container has no forward of its own. Optional parameters of a
+        // child are not additional incoming tensors on the collapsed card.
+        if(field==='inputs'&&n.type==='ModuleList'&&i>=(n.inputs?.length||0)&&!p.control&&!p.shape)continue
+        row[field].set(i,p)
+      }
+    }
+    if(row.inputs.size||row.outputs.size)resolved.set(n.id,row)
+  }
+  return resolved
+}
+
+function studioApplyDerived(map,details,inputs){
+  if(!details)return
+  for(const [i,p] of details){
+    const known=map.get(i)||fact(null)
+    if(known.isNone||known.control)continue
+    if(p.isNone||p.control){
+      if(!known.shape)map.set(i,{...known,...p})
+      continue
+    }
+    if(p.shape&&studioRefines(known,p.shape))map.set(i,{...known,...fact(p.shape,p.evidence),...(p.whenEnabled?{whenEnabled:p.whenEnabled}:{})})
+    // An unresolved residual operand could still broadcast. Such a return is
+    // a recommendation, never a proof or a link to a different output slot.
+    else if(!p.shape&&inputs&&index(p.residualInput)){
+      const candidate=inputs.get(p.residualInput)?.shape
+      if(candidate&&candidate.length&&!candidate.includes('?')&&studioRefines(known,candidate))map.set(i,{...known,...fact(candidate,'recommended')})
+    }
+  }
+}
+
 // All-port inference and single-port tracing share the same scheduling,
 // call-site separation, transform rules and missing-evidence semantics.
 function studioShapeFlow(graph,shapes=[]) {
+  if(graph.nodes.some(n=>n.derivedPorts?.routing))graph={...graph,nodes:graph.nodes.map(studioRoutedNode)}
   const nodes={}, calls=new Map(), root=graph.nodes[0]
   if(!root)return {nodes,gaps:[]}
-  for(const m of graph.nodes)calls.set(m.id,{...m,m})
+  for(const m of graph.nodes)calls.set(m.id,{...m,m,portEdges:m.derivedPorts?.edges?.length?[...(m.portEdges||[]),...m.derivedPorts.edges]:m.portEdges})
   const signature=root.signature?.inputs || []
   const count=Math.max(signature.length,root.inputs?.length||0)
   const seeds=Array.from({length:count},(_,i)=>{
@@ -546,29 +715,36 @@ function studioShapeFlow(graph,shapes=[]) {
     return {name:entry?.name || root.inputs?.[i] || `输入 ${i+1}`,...fact(shape,Array.isArray(given)?'given':entry?.shape?'declared':'recommended'),
       ...(given===null && (!entry?.kind || ['tensor','unknown'].includes(entry.kind)) ? {isNone:true} : {})}
   })
-  const flow={nodes,gaps:[]}
+  const flow={nodes,gaps:[]},derived=studioDerivedPorts(graph,seeds)
   const save=(call,values,outputs,conditional)=>{
     const prior=nodes[call.id], op=studioFlowOperator(call.m)
+    const details=derived.get(call.id)
+    studioApplyDerived(values,details?.inputs)
+    studioApplyDerived(outputs,details?.outputs,values)
     function ports(field,map) {
       const names=call[field] || [], previous=prior?.[field], output=field==='outputs'
       let size=Math.max(names.length,previous?.length || 0,output ? 1 : 0)
+      if(details)for(const i of details[field].keys())size=Math.max(size,i+1)
       for(const i of map.keys())size=Math.max(size,i+1)
       if(!output && op.kind==='MultiheadAttention')size=Math.max(size,3)
       else if(!output && supported(op.kind))size=Math.max(size,1)
       return Array.from({length:Math.min(size,4096)},(_,i)=>{
         const label=output ? '输出' : '输入'
         const role=!output && op.kind==='MultiheadAttention' && ['query','key','value'][i]
-        const name=(!output && call.id===root.id && seeds[i]?.name) || names[i] || role || `${label} ${i+1}`
+        const name=(!output && call.id===root.id && seeds[i]?.name) || (!output&&call.derivedPorts?.routing?.inputs?.[i]) ||
+          details?.[field].get(i)?.name || names[i] || role || `${label} ${i+1}`
         const value=map.get(i) || (output && (i || call.portEdges) ? fact(null) : declared(op,i,output))
         // A reused module has one card. Differing invocations must not make
         // that card silently show the last invocation's dimensions.
         if(prior && JSON.stringify(previous[i]?.shape)!==JSON.stringify(value.shape))return {name,...fact(null)}
-        return {name,shape:value.shape,evidence:value.evidence,...(value.isNone ? {isNone:true} : {})}
+        return {name,shape:value.shape,evidence:value.evidence,...(value.isNone ? {isNone:true} : {}),
+          ...(value.whenEnabled?{whenEnabled:value.whenEnabled}:{}),
+          ...(value.control?{control:value.control}:{}),...(value.value!=null?{value:value.value}:{})}
       })
     }
     nodes[call.id]={inputs:ports('inputs',values),outputs:ports('outputs',outputs),conditional:!!(conditional || prior?.conditional)}
   }
-  flow.gaps=studioFlowTrace({static:true},{calls},root.id,null,null,null,{seeds,save}).gaps
+  flow.gaps=studioFlowTrace({static:true},{calls},root.id,null,null,null,{seeds,save,derived}).gaps
   for(const call of calls.values())if(!nodes[call.id])save(call,new Map(),new Map(),call.conditional)
   const bindings=new Map()
   for(const [i,port] of signature.entries())if(Array.isArray(shapes?.[i])){
@@ -578,6 +754,201 @@ function studioShapeFlow(graph,shapes=[]) {
     const port=nodes[root.id].outputs[i]
     if(port && !port.shape && Array.isArray(out.recommendedShape)){
       Object.assign(port,{name:out.name||port.name,...fact(out.recommendedShape.map(d=>bindings.get(d)??d),'recommended')})
+    }
+  }
+  return flow
+}
+
+// The topic graph stores labelled dimensions, not Python argument names. Decode
+// only the non-executable axis grammar accepted by the drawing tool.
+function studioTopicDims(value){
+  if(typeof value!=='string'||value.length>410)return null
+  const match=/^(?:推荐 )?\[([^\[\]]*)\]$/u.exec(value)
+  if(!match)return null
+  const axes=match[1]?match[1].split(',').map(v=>v.trim()):[]
+  if(axes.length>16||!axes.every(v=>/^[A-Za-z0-9_?×*()+\/-]{1,24}$/u.test(v)))return null
+  return axes.map(v=>/^\d+$/.test(v)&&Number(v)<=2**30?Number(v):v)
+}
+
+function studioTopicFlow(graph){
+  const nodes={},root=graph.nodes[0],byId=new Map(graph.nodes.map(n=>[n.id,n]))
+  const bound=(refs,i)=>byId.get(refs?.find(([port])=>port===i)?.[1])
+  for(const n of graph.nodes){
+    const ports=field=>(n[field]||[]).map((value,i)=>{
+      const input=field==='inputs'
+      const step=n===root?bound(input?root.inRefs:root.outRefs,i):n
+      const label=input?step?.inputLabel:step?.outputLabel
+      const shape=studioTopicDims(value),hint=input&&(n===root||i===0)?step?.inputHint:null
+      return {name:label||`${input?'输入':'输出'} ${i+1}`,
+        ...fact(shape||studioTopicDims(hint),!shape&&hint?.startsWith('推荐 ')?'recommended':'topic')}
+    })
+    nodes[n.id]={inputs:ports('inputs'),outputs:ports('outputs'),conditional:!!n.conditional}
+  }
+  return {nodes,gaps:[]}
+}
+
+// Show a supplemental dimension only where it refines a missing/partial fact.
+// Never feed it back to the scanner, an execution request, or a measured call.
+function studioRefines(known,dims){
+  if(!dims||known?.isNone||!known||dims.includes('…'))return false
+  if(!known.shape)return true
+  const prior=known.shape,partial=prior[0]==='…'
+  if(!partial&&!prior.includes('?'))return false
+  const tail=partial?prior.slice(1):prior
+  if(partial?dims.length<tail.length:dims.length!==tail.length)return false
+  return tail.every((d,i)=>d==='?'||d===dims[dims.length-tail.length+i])
+}
+
+// Detail, trace, overview and offline pages share this read-only projection.
+// An explicit topics argument comes from the already checked export payload.
+function studioDisplayFlow(graph,shapes=[],topics,portShapes,base){
+  const flow=base||studioShapeFlow(graph,shapes),drawing=graph.drawing
+  if(!topics && drawing && graph.id && graph.revision && drawing.model===graph.id && drawing.revision===graph.revision &&
+      JSON.stringify(drawing.shapes||[])===JSON.stringify(shapes||[])){
+    topics=drawing.topics
+    portShapes=drawing.portShapes
+  }
+  const byId=new Map(graph.nodes.map(n=>[n.id,n])),root=graph.nodes[0]
+  if(!root)return flow
+  for(const [i,field] of (root.signature?.inputs||[]).entries()){
+    const p=flow.nodes[root.id].inputs[i]
+    if(p&&!p.shape&&!p.isNone&&['bool','scalar'].includes(field.kind))p.control=field.kind
+  }
+  if(topics?.length||portShapes?.length){
+    const candidates=new Map(),reused=new Set(),next=new Map(),incoming=new Map(),queue=[]
+    const inputSlots=new Map()
+    function registerSlot(id,i){
+      if(!index(i))return
+      if(!inputSlots.has(id))inputSlots.set(id,new Set())
+      inputSlots.get(id).add(i)
+    }
+    const key=(id,field,i)=>`${id}/${field}/${i}`
+    const port=(id,field,i)=>flow.nodes[id]?.[field]?.[i]
+    const joins=new Map()
+    for(const owner of graph.nodes.map(studioRoutedNode))for(const e of [...(owner.portEdges||[]),...(owner.derivedPorts?.edges||[])]){
+      if(e.from===owner.id)registerSlot(owner.id,e.fromPort)
+      if(e.to!==owner.id)registerSlot(e.to,e.toPort)
+      if(e.transforms!=null&&!Array.isArray(e.transforms))continue
+      for(const op of e.transforms||[])if(index(op?.gridPort))registerSlot(owner.id,op.gridPort)
+      if(e.fromCall>0&&e.from!==owner.id)reused.add(e.from)
+      if(e.toCall>0&&e.to!==owner.id)reused.add(e.to)
+      const target=key(e.to,e.to===owner.id?'outputs':'inputs',e.toPort)
+      incoming.set(target,(incoming.get(target)||0)+1)
+      if(e.conditional||e.when||e.fromCall||e.toCall)continue
+      const ops=e.transforms||[]
+      if([e.from,e.to].some(id=>id!==owner.id&&byId.get(id)?.parent!==owner.id))continue
+      const source=key(e.from,e.from===owner.id?'inputs':'outputs',e.fromPort)
+      if(ops[0]?.kind==='Broadcast'){
+        if(!joins.has(target))joins.set(target,{dest:[e.to,e.to===owner.id?'outputs':'inputs',e.toPort],sources:[]})
+        joins.get(target).sources.push({ops,port:port(e.from,e.from===owner.id?'inputs':'outputs',e.fromPort)})
+        if(!next.has(source))next.set(source,[])
+        next.get(source).push({dest:joins.get(target).dest,join:joins.get(target),ops:[]})
+        continue
+      }
+      if((e.modified&&!ops.length)||ops.length>32||!ops.every(t=>supported(t?.kind)))continue
+      if(!next.has(source))next.set(source,[])
+      next.get(source).push({dest:[e.to,e.to===owner.id?'outputs':'inputs',e.toPort],ops})
+    }
+    function transfer(shape,ops){
+      for(const op of ops){
+        if(!shape||shape.includes('…'))return null
+        const result=infer(op,new Map([[0,{shape}]]),()=>{})
+        if(result.evidence!=='inferred')return null
+        shape=result.shape
+      }
+      return shape
+    }
+    // A summary may include an earlier reshape in its description of a block.
+    // Check the first direct consumers' declared suffix before using that input.
+    const compatible=(k,shape)=>{
+      for(const {dest,ops,join} of next.get(k)||[]){
+        if(join)continue
+        const other=port(...dest)
+        if(other?.isNone)return false
+        if(other?.shape?.[0]==='…'&&!studioRefines(other,transfer(shape,ops)))return false
+      }
+      return true
+    }
+    for(const diagram of topics||[]){
+      const steps=diagram.nodes.slice(1),local=studioTopicFlow(diagram).nodes
+      const ids=steps.map(n=>Number(/^步骤[1-9]\d*\.模块([1-9]\d*)$/u.exec(n.path)?.[1]))
+      const counts=new Map()
+      for(const id of ids)counts.set(id,(counts.get(id)||0)+1)
+      for(const [j,step] of steps.entries()){
+        const id=ids[j],node=byId.get(id),row=flow.nodes[id]
+        // Several operations can be anchored to a single enclosing class.
+        // Their dimensions remain step annotations, never arbitrary port facts.
+        if(!node||counts.get(id)!==1||reused.has(id)||step.conditional||node.conditional||node.functionalSite)continue
+        if(id===root.id&&steps.length!==1)continue
+        for(const field of ['inputs','outputs']){
+          const values=local[step.id][field]
+          // The order of a summary's upstream steps does not specify Python
+          // argument positions. Multi-source inputs arrive via exact links.
+          if(values.length!==1||field==='inputs'&&step.inheritedInput)continue
+          const slots=inputSlots.get(id)
+          const single=field==='inputs'&&slots?.size===1&&node.portEdges?.length
+          if(row[field].length!==1&&!single)continue
+          const p=values[0],i=single?[...slots][0]:0
+          if(!p.shape||p.evidence!=='topic'||(p.shape.length&&p.shape.every(d=>d==='?')))continue
+          const k=key(id,field,i),prior=candidates.get(k)
+          if(!compatible(k,p.shape))continue
+          if(prior&&JSON.stringify(prior.shape)!==JSON.stringify(p.shape))prior.conflict=true
+          if(!prior)candidates.set(k,{id,field,i,shape:p.shape})
+        }
+      }
+    }
+    // A named port is more precise than a summary step. Require both the
+    // position and its verified name. Never infer an edge from this metadata.
+    const explicit=new Set()
+    for(const entry of Array.isArray(portShapes)?portShapes.slice(0,256):[]){
+      const {moduleId:id,field,index:i,name,shape}=entry||{}
+      if(!byId.has(id)||!['inputs','outputs'].includes(field)||!index(i)||reused.has(id))continue
+      const p=port(id,field,i),k=key(id,field,i)
+      if(!p||p.name!==name||p.control||p.isNone||!Array.isArray(shape)||!shape.length||shape.length>16||
+          !shape.every(d=>index(d)&&d<=2**30||typeof d==='string'&&/^[A-Za-z0-9_?×*()+\/-]{1,24}$/u.test(d))||
+          !studioRefines(p,shape)||!compatible(k,shape))continue
+      const conflict=explicit.has(k)&&JSON.stringify(candidates.get(k).shape)!==JSON.stringify(shape)
+      if(!explicit.has(k))candidates.set(k,{id,field,i,shape,evidence:'ai'})
+      else if(conflict)candidates.get(k).conflict=true
+      explicit.add(k)
+    }
+    function offer(id,field,i,dims,evidence='topic'){
+      const p=port(id,field,i),k=key(id,field,i),candidate=candidates.get(k)
+      if(!studioRefines(p,dims)||['topic','ai'].includes(p.evidence)||p.control||reused.has(id)||candidate?.conflict||
+          (byId.get(id)?.conditional&&!explicit.has(k)))return
+      if(candidate&&JSON.stringify(candidate.shape)!==JSON.stringify(dims))return
+      Object.assign(p,{shape:dims.slice(),evidence})
+      queue.push({id,field,i,k,shape:p.shape,evidence})
+    }
+    for(const {id,field,i,shape,evidence} of candidates.values())offer(id,field,i,shape,evidence)
+    for(const {id,field,i,k,shape,evidence} of queue){
+      for(const {dest,ops,join} of next.get(k)||[]){
+        const count=incoming.get(key(...dest))
+        if(join){
+          if(join.sources.length!==count||count>64)continue
+          const dims=studioMergedShape(join.sources.map(v=>({ops:v.ops,shape:v.port?.shape})))
+          if(dims)offer(...dest,dims,join.sources.some(v=>v.port?.evidence==='ai')?'ai':evidence)
+        }else if(count===1)offer(...dest,transfer(shape,ops),evidence)
+      }
+      const node=byId.get(id),op=studioFlowOperator(node)
+      if(field==='inputs')for(const out of node.derivedPorts?.outputs||[]){
+        if(out.residualInput===i&&!out.shape)offer(id,'outputs',out.index,shape,'recommended')
+      }
+      if(field==='inputs'&&i===0&&!node.portEdges&&supported(op.kind)){
+        const result=infer(op,new Map([[0,{shape}]]),()=>{})
+        if(result.evidence==='inferred')offer(id,'outputs',0,result.shape,evidence)
+      }
+    }
+  }
+  // An intervening reshape may make the output different. Preserve the
+  // producer's hint as such instead of asserting it is the return shape.
+  for(const n of graph.nodes){
+    const row=flow.nodes[n.id]
+    for(const [i,p] of row.outputs.entries())if(!p.shape&&!p.isNone){
+      const refs=(n.outRefs||[]).filter(([slot])=>slot===i)
+      if(refs.length!==1)continue
+      const source=flow.nodes[refs[0][1]]?.outputs
+      if(source?.length===1&&source[0].shape)p.upstream=source[0].shape
     }
   }
   return flow
@@ -610,10 +981,11 @@ function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
       if (gaps.length<64 && !gaps.includes(message)) gaps.push(message)
     }
     if (depth>64 || --budget<0) { warn('达到追踪上限'); return outputs }
+    if(all?.derived)studioApplyDerived(values,all.derived.get(id)?.inputs)
     const ports=[...values.keys()].sort((a,b)=>a-b), first=ports[0]
     for (const i of ports) {
       const v=values.get(i)
-      if (isStatic && !v.shape) Object.assign(v,declared(op,i))
+      if (isStatic && !v.shape && !v.control && !v.isNone) Object.assign(v,declared(op,i))
     }
     const input=values.get(first) || fact(null), conditional=!!call.conditional || [...values.values()].some(v=>v.conditional)
     const step={id,callIndex,layerNumber:m?.layerNumber,inputIndex:first,inputIndices:ports,
@@ -656,6 +1028,13 @@ function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
       }
     } else warn('缺少可确认的算子或端口依赖')
     step.outputIndices=[...outputs.keys()].sort((a,b)=>a-b)
+    if(!all)step.outputPorts=step.outputIndices.map(i=>{
+      const value=outputs.get(i),port=isStatic?flow?.nodes[id]?.outputs?.[i]:call.outputs?.[i]
+      const name=isStatic?(port?.name||call.outputs?.[i]):port?.path
+      const refine=isStatic&&!Array.isArray(shape)&&port?.shape&&
+        (studioRefines(value,port.shape)||JSON.stringify(value.shape)===JSON.stringify(port.shape))
+      return {index:i,name:name||`输出 ${i+1}`,shape:refine?port.shape:value.shape,evidence:refine?port.evidence:value.evidence}
+    })
     const output=outputs.get(step.outputIndices[0]) || fact(null)
     step.outputShape=output.shape
     step.outputEvidence=step.evidence=output.evidence
@@ -707,22 +1086,22 @@ function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
           }
           let v
           if (!isStatic) v=measured(b===entry ? owner.outputs?.[e.toPort] : ix.calls.get(b.id).inputs?.[e.toPort])
-          else if(e.transforms?.length===1 && e.transforms[0]?.kind==='Broadcast') {
+          else if(e.transforms?.[0]?.kind==='Broadcast') {
             // Only the joint pass sees both operands. A single-input trace
             // can use the result without adding the other operand's path.
             if(all) {
               const key=`${b.id}/${b.n}/${e.toPort}`
               if(!operands.has(key))operands.set(key,[])
               const group=operands.get(key), count=e.transforms[0].count ?? 2
-              group.push({shape:src.shape,conditional,count})
+              group.push({shape:src.shape,conditional,ops:e.transforms})
               if(!index(count) || count<2 || count>64 || group.length>count)v=fact(null)
               else if(group.length===count) {
                 conditional ||= group.some(p=>p.conditional)
-                const dims=group.every(p=>p.count===count) ? group.map(p=>p.shape).reduce(studioFlowBroadcast) : null
+                const dims=studioMergedShape(group)
                 v=fact(dims,'inferred')
               }
             } else {
-              const port=flow?.nodes[b.id]?.[b===entry ? 'outputs' : 'inputs'][e.toPort]
+              const port=!Array.isArray(shape)&&flow?.nodes[b.id]?.[b===entry ? 'outputs' : 'inputs'][e.toPort]
               v=port || fact(null)
             }
             if(v && !v.shape)warn('缺少可确认的广播维度')
@@ -737,7 +1116,12 @@ function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
                 else {v=fact(null);break}
               }
             }
-            if(!v.shape)warn('中间表达式改变了值，无法沿用形状')
+            if(!v.shape){
+              const field=b===entry?'outputs':'inputs'
+              const p=all?.derived?.get(b.id)?.[field].get(e.toPort) || (!Array.isArray(shape)&&flow?.nodes[b.id]?.[field]?.[e.toPort])
+              if(p?.shape&&['inferred','recommended'].includes(p.evidence))v={...fact(p.shape,p.evidence),...(p.whenEnabled?{whenEnabled:p.whenEnabled}:{})}
+              else warn('中间表达式改变了值，无法沿用形状')
+            }
           } else v=src
           if(v)put(b===entry ? outputs : b.values,e.toPort,{...v,conditional})
           if (!targets.has(e.fromPort)) targets.set(e.fromPort,new Set())
@@ -756,6 +1140,7 @@ function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
     for (const j of jobs.values()) if (!j.incoming) ready.push(j)
     for (const j of ready) {
       const c=ix.calls.get(j.id)
+      if(all?.derived&&!j.incoming&&!j.n)studioApplyDerived(j.values,all.derived.get(j.id)?.inputs)
       const pos=steps.length
       j.outs=j.values.size ? visit(c,j.values,isStatic ? j.n : (c.occurrence || 1)-1,depth+1,j.incoming>1) : new Map()
       j.step=steps[pos]
@@ -765,6 +1150,20 @@ function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
     if (!outputs.size) warn(isStatic ? '没有可确认的输出端口路径' : '张量身份缺失或变化，未追踪到模块输出')
   }
   visit(scope,new Map(all ? inputs.map((v,i)=>[i,{...v}]) : [[inputIndex,{...seed}]]),(scope.occurrence || 1)-1,0)
+  // Reconcile only the ports actually visited. A topic must never supply an
+  // extra dependency, change the selected path, or replace a measured tensor.
+  if(isStatic&&!all&&flow&&!Array.isArray(shape))for(const step of steps){
+    for(const side of ['input','output']){
+      const slot=side==='input'?step.inputIndex:step.outputIndices?.[0]
+      const p=flow.nodes[step.id]?.[`${side}s`]?.[slot]
+      const known=step[`${side}Shape`]
+      if(!p?.shape||!['topic','ai','recommended','inferred'].includes(p.evidence))continue
+      if(!known||studioRefines({shape:known},p.shape)||JSON.stringify(known)===JSON.stringify(p.shape)){
+        step[`${side}Shape`]=p.shape;step[`${side}Evidence`]=p.evidence
+        if(side==='output')step.evidence=p.evidence
+      }
+    }
+  }
   if (!isStatic) steps.sort((a,b)=>ix.calls.get(a.id).first-ix.calls.get(b.id).first)
   return result
 }
@@ -823,6 +1222,60 @@ function studioPortShape(port,inputs){
 function studioPortKind(port){
   return port.kind==='unknown' && (port.shape || port.divisible || port.dtype || port.whenNone)?'tensor':port.kind
 }
+
+// 只为表单提供候选值，最终仍由 resolveStudioDraft 和宿主签名分别校验。
+function studioSmallAxis(name,example){
+  if(/^(b|bs|batch|batch_size)$/i.test(name))return 1
+  const size=/^(h|w|height|width|orig_h|orig_w)\d*$/i.test(name)?32:
+    /^(s|l|t|seq_len|length|time|sequence)\d*$/i.test(name)?8:null
+  return size?Math.min(size,example || size):example || 8
+}
+function studioAxisMultiple(a,b){
+  if(!studioPositive(a) || !studioPositive(b))return null
+  let x=a,y=b
+  while(y)[x,y]=[y,x%y]
+  const multiple=a/x*b
+  return studioPositive(multiple)?multiple:null
+}
+function studioSmallShapes(ports,rows,bindingsText=''){
+  const shared=new Map(), bound=new Map()
+  for(const pair of bindingsText.trim().replace(/\s*=\s*/g,'=').split(/[,，\s]+/u)){
+    const [name,value]=pair.split('=')
+    if(studioName(name) && /^\d+$/.test(value))bound.set(name,Number(value))
+  }
+  const plans=ports.map((port,i)=>{
+    const row=rows[i]
+    if(row.kind!=='tensor')return null
+    const template=studioPortShape(port,rows), axes=template || port.recommendedShape || port.example
+    if(!Array.isArray(axes) || !axes.length)return null
+    const sample=port.example?.length===axes.length && port.example.every((n,j)=>studioPositive(n) && n>=(port.minimum?.[j]??1) &&
+      (!studioPositive(axes[j]) || n===axes[j]) && n%(port.divisible?.[j]??1)===0)?port.example:[]
+    const chosen=row.edited || row.supplied ? row.shape.replace(/[\[\]]/gu,'').split(/[,，×]/u):[]
+    return axes.map((axis,j)=>{
+      if(typeof axis==='number')return {fixed:axis}
+      const hint=port.recommendedShape?.length===axes.length?port.recommendedShape[j]:null
+      const key=studioName(axis)?axis:Symbol(), item=shared.get(key) || {name:axis,multiple:1,minimum:1}
+      const example=sample[j] || hint
+      if(studioPositive(example))item.example=Math.min(item.example || example,example)
+      item.multiple=studioAxisMultiple(item.multiple,port.divisible?.[j]??1)
+      item.minimum=Math.max(item.minimum,port.minimum?.[j]??1)
+      if(/^\d+$/.test(chosen[j]?.trim()))bound.set(key,Number(chosen[j]))
+      shared.set(key,item)
+      return {key}
+    })
+  })
+  for(const [key,{name,multiple,minimum,example}] of shared){
+    if(bound.has(key))continue
+    const n=Math.max(minimum,studioSmallAxis(name,example))
+    bound.set(key,multiple?Math.ceil(n/multiple)*multiple:null)
+  }
+  return plans.map(plan=>plan?.map(({fixed,key})=>fixed??bound.get(key))??null)
+}
+
+function studioInputBytes(inputs){
+  return inputs.reduce((sum,item)=>item.kind==='tensor'?
+    sum+item.shape.reduce((size,n)=>size*n,studioDtypes[item.dtype]):sum,0)
+}
 function validateStudioInputs(signature,inputs,params){
   const entry=studioEntry(signature?.entry,params)
   const ports=signature.inputs, names=new Set(), symbols=new Map()
@@ -853,7 +1306,7 @@ function validateStudioInputs(signature,inputs,params){
     studioRequire(shape.length && (template==null || (Array.isArray(template) && template.length===shape.length)),`${name} 需要 ${template?.length ?? '1 至 16'} 个轴`)
     studioRequire(typeof dtype==='string' && Object.hasOwn(studioDtypes,dtype),`${name} 数据类型不支持`)
     studioRequire(!port.dtype || dtype===port.dtype || (!port.dtypeFixed && ((port.dtype==='float32' && dtype.includes('float')) || (port.dtype==='int64' && dtype==='int32'))),`${name} 数据类型与 ${port.dtype} 不符`)
-    studioRequire(fill==='ones' || fill==='zeros' || (fill==='randn' && dtype.includes('float')),`${name} 填充方式不适用`)
+    studioRequire(fill==='ones' || fill==='zeros' || (['randn','small'].includes(fill) && dtype.includes('float')),`${name} 填充方式不适用`)
     let size=studioDtypes[dtype]
     shape.forEach((n,j)=>{
       studioBind(symbols,template?.[j],n,`${name} 第 ${j+1} 轴`)
@@ -862,6 +1315,9 @@ function validateStudioInputs(signature,inputs,params){
     })
     for(const [axis,factor] of Object.entries(port.divisible || {})){
       studioRequire(/^(0|[1-9]\d*)$/.test(axis) && studioPositive(factor) && shape[axis]%factor===0,`${name} 第 ${Number(axis)+1} 轴须能被 ${factor} 整除`)
+    }
+    for(const [axis,bound] of Object.entries(port.minimum || {})){
+      studioRequire(/^(0|[1-9]\d*)$/.test(axis) && studioPositive(bound) && shape[axis]>=bound,`${name} 第 ${Number(axis)+1} 轴至少为 ${bound}`)
     }
     bytes+=size
     return {name,kind,shape:[...shape],dtype,fill}
@@ -926,7 +1382,8 @@ function studioOverview(graph,scopeId,flow,options={}) {
     if(!children.has(p))children.set(p,[])
     children.get(p).push(n)
   }
-  const root=byId.get(scopeId??all[0]?.id), local=root && root.parent!=null && root.parent!==0
+  const raw=byId.get(scopeId??all[0]?.id),root=raw?.derivedPorts?.routing?{...raw,...raw.derivedPorts.routing}:raw
+  const local=root && root.parent!=null && root.parent!==0
   const items=children.get(root?.id??0) || (root?[root]:[])
   const leaf=items[0]===root, nodes=[], owner=new Map(), edges=[], pairs=new Map()
   const last=n=>String(n.path||'').split('.').pop()
@@ -936,6 +1393,10 @@ function studioOverview(graph,scopeId,flow,options={}) {
     const value=flow?.nodes?.[n.id]?.[side]?.[i]
     if(measured)return value?.evidence==='measured'?shape(value):''
     if(topic)return shape(n[side]?.[i])
+    if(value?.control&&value.value!=null)return '参数 '+String(value.value)
+    if(value?.whenEnabled&&shape(value))return '启用时 '+shape(value)
+    if(value?.evidence==='ai' && shape(value))return 'AI 补充 '+shape(value)
+    if(value?.evidence==='topic' && shape(value))return '专题 '+shape(value)
     if(value?.evidence==='recommended' && shape(value))return '推荐 '+shape(value)
     return shape(value)||shape(n[side]?.[i])
   }
@@ -953,7 +1414,7 @@ function studioOverview(graph,scopeId,flow,options={}) {
       ...(root.inRefs||[]).map(([i])=>Number.isInteger(i)&&i<128?i+1:0),1)
     for(let i=0;i<count;i++){
       const entry=signature[i], origin=sources[i]
-      const label=topic?clean(origin.inputLabel||origin.type,`输入 ${i+1}`):entry?.name||clean(portName(root.inputs?.[i]??facts[i],i),`输入 ${i+1}`)
+      const label=topic?clean(origin.inputLabel||origin.type,`输入 ${i+1}`):entry?.name||clean(portName(facts[i]?.name??root.inputs?.[i],i),`输入 ${i+1}`)
       const hint=shape({shape:entry?.recommendedShape}), value=facts[i]
       const size=topic?shape(origin.inputs?.[0])||origin.inputHint||'':dims(root,'inputs',i)||shape(entry)||(hint?`推荐 ${hint}`:'')
       const dtype=entry?.dtype||(entry?.recommendedDtype?
@@ -997,7 +1458,7 @@ function studioOverview(graph,scopeId,flow,options={}) {
       ...(root.outRefs||[]).map(([i])=>Number.isInteger(i)&&i<128?i+1:0),1)
     for(let i=0;i<count;i++){
       const sink=sinks[i],fallback=count>1?`输出 ${i+1}`:local?'模块输出':'模型输出'
-      const name=topic?sink.outputLabel||(count>1?sink.type:fallback):outputs[i]?.name||root.outputs?.[i]||facts[i]?.name
+      const name=topic?sink.outputLabel||(count>1?sink.type:fallback):outputs[i]?.name||facts[i]?.name||root.outputs?.[i]
       const label=clean(name==='output'?null:name,fallback)
       const size=topic?shape(sink.outputs?.[0]):dims(root,'outputs',i)||shape(outputs[i])
       const producers=(root.outRefs||[]).filter(r=>r[0]===i).map(r=>byId.get(r[1])).filter(Boolean)
@@ -1029,7 +1490,7 @@ function studioOverview(graph,scopeId,flow,options={}) {
       owner.get(id).output=true
       link(owner.get(id),outputNodes[i],outputConditions.has(`${i}/${id}`))
     }
-    for(const e of root.portEdges||[]){
+    for(const e of [...(root.portEdges||[]),...(root.derivedPorts?.edges||[])]){
       if(e.to===root.id){
         if(owner.has(e.from))owner.get(e.from).output=true
         link(e.from===root.id?inputNodes[e.fromPort]:owner.get(e.from),outputNodes[e.toPort],e.conditional)
@@ -1257,9 +1718,34 @@ function windowAttentionLabel(operator) {
   return `窗口 ${vector(operator.windowSize,1,'×')} · 配置位移 ${vector(operator.shiftSize,0,'、')}`
 }
 
+// Matrix sizes in the illustration are per sample and head. The source
+// analyser does not establish whether extra bias/zero keys are appended.
+function attentionMatrices(op,count,inputs,output) {
+  const width=op.embedDim
+  if(!count || !Number.isSafeInteger(width) || width<=0 || width%count ||
+    (op.numHeads!=null && op.numHeads!==count))return null
+  const shapes=inputs.map(p=>p?.shape)
+  const rank=shapes[0]?.length
+  if(rank!==2 && !(rank===3 && typeof op.batchFirst==='boolean'))return null
+  const sizes=[width,op.kdim,op.vdim]
+  const valid=d=>Number.isSafeInteger(d) ? d>0 : typeof d==='string' && !!d.trim() && !/[?…]/.test(d)
+  if(shapes.some((s,i)=>!Array.isArray(s) || s.length!==rank || !s.every(valid) ||
+    (Number.isSafeInteger(s.at(-1)) && sizes[i]!=null && s.at(-1)!==sizes[i])))return null
+  const [q,k,v]=shapes
+  const seq=rank===2 || !op.batchFirst ? 0 : 1
+  if(rank===3 && shapes.some(s=>s[1-seq]!==q[1-seq]))return null
+  if(k[seq]!==v[seq])return null
+  if(Array.isArray(output?.shape) && !output.shape.includes('…') &&
+    (output.shape.length!==rank || output.shape.some((d,i)=>d!==q[i])))return null
+  const head=width/count, score=`${q[seq]}×${k[seq]}`
+  const query=`${q[seq]}×${head}`, memory=`${k[seq]}×${head}`
+  return {'proj-Q':query,'proj-K':memory,'proj-V':memory,score,scale:score,mask:score,softmax:score,
+    value:query,concat:`${q[seq]}×${width}`,'output-projection':`${q[seq]}×${width}`}
+}
+
 // This diagram is a mathematical expansion of one call. Its parts are local
 // diagram keys only and never enter the execution tree, replay, or AI grants.
-function attentionStructure(call, detail=false, heads=0) {
+function attentionStructure(call, detail=false, heads=0, ports) {
   const m=call?.m
   if (m?.type!=='MultiheadAttention' || (m.operator && m.operator.kind!==m.type)) return null
   const source=!!call.static
@@ -1269,20 +1755,35 @@ function attentionStructure(call, detail=false, heads=0) {
   const arg=(index,key)=>inputs.find(t=>t.path===`args[${index}]` || t.path===`kwargs['${key}']`)
   const mask=verified && (arg(5,'attn_mask') || arg(3,'key_padding_mask'))
   const shape=t=>Array.isArray(t?.shape)?t.shape.join('×')||'标量':'未采集'
+  const count=(source || verified) && Number.isSafeInteger(heads) && heads>0 ? heads : null
+  const boundary=source ? [ports?.inputs?.[0],ports?.inputs?.[1],ports?.inputs?.[2],ports?.outputs?.[0]] : []
+  const matrices=source && attentionMatrices(m.operator,count,boundary.slice(0,3),boundary[3])
+  const origins={declared:'源码声明',given:'指定输入',recommended:'推荐输入',inferred:'静态推导',topic:'会话补充'}
+  const evidence=boundary.map(p=>Array.isArray(p?.shape) && origins[p.evidence]).filter(Boolean)
+  const note=source ? ['静态示意（非实测）',[...new Set(evidence)].join('、'),matrices && '单样本每头，省略附加键值'].filter(Boolean).join(' · ') : null
+  const portLabel=i=>Array.isArray(boundary[i]?.shape) ? shape(boundary[i]) : '未知'
   const bindings=['query','key','value'].map((k,i)=>verified ? shape(arg(i,k)) : '未核实')
   const output=shape(call.outputs?.find(t=>['outputs[0]','outputs'].includes(t.path)))
   const nodes=[],wires=[]
   const add=(id,kind,title,subtitle,x,y,w,h,tone)=>{
     const module=kind && {id:`illustration.${id}`,path:subtitle,type:kind,operator:{kind,...(kind==='Softmax'?{dim:-1}:{})}}
     if (source && module) module.static=true
-    nodes.push({id,module,title,subtitle,x,y,w,h,tone})
+    if(matrices?.[id]){
+      const short={score:'QKᵀ',scale:'缩放',mask:'掩码后得分',softmax:'沿键归一化',value:'权重乘 V'}
+      if(id.startsWith('proj-')){
+        title=`Linear · ${id.slice(-1)}`
+        subtitle=matrices[id]
+      }else subtitle=`${short[id] || subtitle} · ${matrices[id]}`
+    }
+    const port=boundary[['Q','K','V','out'].indexOf(id)]
+    const origin=Array.isArray(port?.shape) && origins[port.evidence]
+    nodes.push({id,module,title,subtitle,x,y,w,h,tone,...(origin && {origin})})
   }
   // Coordinates are centres. Increased height is reserved only by the nested
   // scaled dot-product panel. Both levels keep exactly the same outer ports.
   const wire=(from,to,x,y,endY,via)=>wires.push({from,to,d:`M${x} ${y}${via||''}V${endY}`})
   const upper=221, lower=detail?634:309, height=lower+170
-  const count=(source || verified) && Number.isSafeInteger(heads) && heads>0 ? heads : null
-  add('out',null,'输出',source ? call.outputs?.join(', ') || '形状未知' : output,280,47,174,38,'mint')
+  add('out',null,'输出',source ? portLabel(3) : output,280,47,174,38,'mint')
   add('output-projection','Linear','Linear','输出投影',280,109,224,46,'sky')
   add('concat','Concat','Concat','拼接各头',280,177,224,46,'gold')
   wire('output-projection','out',280,86,68)
@@ -1291,7 +1792,7 @@ function attentionStructure(call, detail=false, heads=0) {
   const xs=[101,280,459]
   for (const [i,key] of ['Q','K','V'].entries()) {
     const x=xs[i]
-    add(key,null,key,source ? ['查询','键','值'][i] : bindings[i],x,lower+132,148,46,'mint')
+    add(key,null,key,source ? portLabel(i) : bindings[i],x,lower+132,148,46,'mint')
     add(`proj-${key}`,'Linear','Linear',`${key} 投影`,x,lower+56,148,50,'sky')
     wire(key,`proj-${key}`,x,lower+109,lower+83)
     wire(`proj-${key}`,'attention',x,lower+31,lower+2)
@@ -1313,7 +1814,7 @@ function attentionStructure(call, detail=false, heads=0) {
   }
   const name=m.path||m.type
   const owner=!source && m.instances?.length>1?`${name} · #${call.id}`:name
-  return {width:560,height,links:[],nodes:[],attention:{owner,nodes,wires,upper,lower,detail,count,verified,mask:!!mask,call}}
+  return {width:560,height,links:[],nodes:[],attention:{owner,nodes,wires,upper,lower,detail,count,verified,mask:!!mask,call,note}}
 }
 
 function drawStudioAttention(model,ui) {
@@ -1322,31 +1823,38 @@ function drawStudioAttention(model,ui) {
   const connected=new Set()
   const lit=w=>!!current && (w.from===current || w.to===current)
   for(const w of wires)if(lit(w)){connected.add(w.from);connected.add(w.to)}
-  const label=(x,y,value,cls)=>h('text',{x,y,className:cls,textAnchor:'middle'},value)
+  const label=(x,y,value,cls,max=Infinity)=>{
+    let text='',width=0
+    for(const ch of value){
+      width+=ch.charCodeAt(0)>255 ? 13 : 8
+      if(width>max){text=Array.from(text).slice(0,-1).join('')+'…';break}
+      text+=ch
+    }
+    return h('text',{x,y,className:cls,textAnchor:'middle'},text!==value && h('title',null,value),text)
+  }
   const card=(node)=>{
     const {id,x,y,w,h:height,tone,title,subtitle,module}=node
-    const props=module ? action(`${t('查看公式')} ${owner} · ${t(subtitle)}`,()=>openLeaf(node),{'aria-pressed':current===id}) : {}
-    const long=Array.from(subtitle).length>17
+    const props=module ? action(`${t('查看公式')} ${owner} · ${t(module.path)}`,()=>openLeaf(node),{'aria-pressed':current===id}) : {}
     return h('g',{key:id,className:'arch-part','data-tone':tone,'data-flow':current===id?'selected':connected.has(id)?'linked':undefined,transform:`translate(${x} ${y})`,...props},
-      h('title',null,`${title} · ${t(subtitle)}`),
+      h('title',null,[title,t(subtitle),node.origin].filter(Boolean).join(' · ')),
       id.startsWith('proj-') && count>1 && h('rect',{x:-w/2+5,y:-height/2-5,width:w,height,rx:8,className:'arch-echo'}),
       h('rect',{x:-w/2,y:-height/2,width:w,height,rx:module?8:height/2,className:'arch-body'}),
       label(0,-2,t(title),'arch-op'),
-      label(0,14,long?`${Array.from(subtitle).slice(0,16).join('')}…`:t(subtitle),'arch-caption'),
+      label(0,14,t(subtitle),'arch-caption',w-(module?42:24)),
       module && label(w/2-14,5,'ƒ','arch-fn'))
   }
   const groupLabel=`${t(detail?'收起':'展开')} ${owner} · ${t('缩放点积注意力')}`
-  const heads=count?`${count}× ${t('头')}`:t('头数未知')
+  const heads=count?t('每头示意'):t('头数未知')
   const top=detail?upper+22:(upper+lower)/2
   return h('g',{className:'arch-attention'},
-    label(280,16,model.call.static?t('源码算子 · 数学结构示意 · 形状未知'):verified?t('数学结构示意 · 仅边界形状来自记录'):t('同名参考结构 · 算子身份未核实'),'arch-note'),
+    label(280,16,model.call.static?t(model.note):verified?t('数学结构示意 · 仅边界形状来自记录'):t('同名参考结构 · 算子身份未核实'),'arch-note',548),
     h('g',{'data-tone':'lilac'},
       !detail && count>1 && h('rect',{x:28,y:upper-6,width:516,height:lower-upper,rx:13,className:'arch-echo'}),
       h('rect',{x:22,y:upper,width:516,height:lower-upper,rx:13,className:detail?'arch-frame':'arch-body'}),
       h('g',{className:'arch-attention-title','data-flow':connected.has('attention')?'linked':undefined,...action(groupLabel,onDetail,{'aria-expanded':detail})},
         h('title',null,groupLabel),
         h('rect',{x:22,y:upper,width:516,height:detail?44:lower-upper,rx:12,className:'arch-body'}),
-        h('rect',{x:33,y:top-13,width:84,height:26,rx:13,className:'arch-pill'}),label(75,top+5,heads,'arch-count'),
+        h('rect',{x:33,y:top-13,width:84,height:26,rx:13,className:'arch-pill'}),label(75,top+5,heads,'arch-count',76),
         label(285,detail?top+6:top-1,'Scaled Dot-Product Attention','arch-title'),
         !detail && label(285,top+19,t('缩放点积注意力'),'arch-caption'),
         h('rect',{x:495,y:top-14,width:28,height:28,rx:7,className:'arch-pill'}),label(509,top+7,detail?'−':'+','arch-disclosure'))),
@@ -1448,9 +1956,16 @@ function studioSourceIndex(graph) {
     static:true, runId:graph.id, name:graph.name, source:{files:graph.files},
     modules:[], events:[], edges:graph.edges, warnings:[...graph.warnings]
   }
-  for (const node of graph.nodes) {
+  for (const raw of graph.nodes) {
+    const routes=raw.derivedPorts?.routing
+    const node=routes?{...raw,inputs:routes.inputs??raw.inputs,portEdges:routes.portEdges??raw.portEdges,
+      inRefs:routes.inRefs??raw.inRefs,conditionalInRefs:routes.conditionalInRefs??raw.conditionalInRefs}:raw
     const {id,parent,path,type,source,operator,layers,layerNumber,site,inputs=[],outputs=[]} = node
-    const {external,conditional,conditionalSite,inRefs=[],outRefs=[],conditionalInRefs=[],conditionalOutRefs=[]}=node
+    const {external,conditional,conditionalSite,inRefs=[],conditionalInRefs=[],conditionalOutRefs=[]}=node
+    const outRefs=[...(node.outRefs||[])]
+    for(const {index,from} of node.derivedPorts?.returns||[]){
+      if(!outRefs.some(([i,id])=>i===index&&id===from))outRefs.push([index,from])
+    }
     const item = {static:true,id,path,type,source,operator,layers,layerNumber,external,conditional}
     record.modules.push(item)
     const m = {...item,instances:[]}
@@ -1458,7 +1973,8 @@ function studioSourceIndex(graph) {
     paths.set(path,m)
     const functionalSite=node.functionalSite
     const location = {static:true,id,parent,m,source:site||conditionalSite||functionalSite||null,conditional,conditionalSite,functionalSite,
-      inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges:node.portEdges,up:[],down:[]}
+      inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs,merges:routes?.merges,
+      portEdges:node.derivedPorts?.edges?.length?[...(node.portEdges||[]),...node.derivedPorts.edges]:node.portEdges,up:[],down:[]}
     calls.set(id,location)
     m.instances.push(location)
   }
@@ -1487,8 +2003,13 @@ function studioSourceIndex(graph) {
 // Share the canvas's complete source pass when tracing one input. Replay
 // always uses the original call tensors, even if a source view is still open.
 function traceStudioInput(record,ix,scopeId,inputIndex,shape,flow) {
-  if(record.static && !flow && ix.graph?.nodes[0]?.signature)flow=studioShapeFlow(ix.graph)
-  return studioFlowTrace(record,ix,scopeId,inputIndex,shape,record.static ? flow : null)
+  if(record.static && !flow && ix.graph?.nodes[0]?.signature)flow=studioDisplayFlow(ix.graph)
+  const trace=studioFlowTrace(record,ix,scopeId,inputIndex,shape,record.static ? flow : null)
+  if(record.static && flow)for(const step of trace.steps){
+    const port=flow.nodes[step.id]?.inputs[step.inputIndex]
+    if(port?.control || port?.isNone)step.inputParameter=port
+  }
+  return trace
 }
 
 // Observe only the foreground session. Expansion and tab selection belong to DSH.
@@ -1601,6 +2122,57 @@ async function prepareStudioSkill(ctx,api,reference,valid) {
   return appendStudioDraft(ctx,api,reference,studioSkillPrompt)
 }
 
+function studioGraphPrompt(graph,requestId) {
+  const {id,name}=graph||{}
+  if(typeof id!=='string'||!/^[a-f0-9]{16}$/.test(id)||
+      typeof requestId!=='string'||!/^[a-f0-9]{32}$/.test(requestId))throw new Error('模型入口或本轮编号无效，请重新分析。')
+  const label=typeof name==='string'&&/^(?=.{1,40}$)[\p{L}_][\p{L}\p{N}_]*(?: \[[A-Z][A-Z0-9_]{0,15}\])?$/u.test(name)&&
+    !/(?:password|api_?key|secret|credential|access_?token|bearer|[a-f0-9]{32})/i.test(name)?`「${name}」`:''
+  return [
+    `/dlstudio-model-graph 请直接用 dlstudio_graph inspect 检查当前入口${label}（model=${id}，compact=true），沿用本轮 revision。`,
+    '按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。详细数据流仅用 portShapes 补有依据的缺口。只做静态分析，无需代运行。',
+    `入口和版本一致时，先用一次 dlstudio_graph display 在会话画布交付简图和必要的局部专题，顶层原样回传 requestId=${requestId}。默认简短确认，不逐层复述。`
+  ].join('\n')
+}
+
+async function prepareStudioGraphDraft(ctx,api,ref,{graph,requestId,append=false,valid}) {
+  const prompt=studioGraphPrompt(graph,requestId)
+  const {sessionId,workspace}=api.context(),binding=ref?.binding
+  function snapshot(){
+    const current=api.context()
+    if(!sessionId||!binding||!valid()||current.sessionId!==sessionId||current.workspace!==workspace||
+        ref.sessionId!==sessionId||ref.binding!==binding||binding.sessionId!==sessionId||ctx.sessions.binding(sessionId)!==binding){
+      throw new Error('会话或分析目标已改变，请重新选择。')
+    }
+    const state=binding.session.getSnapshot()
+    if(state.sessionId!==sessionId||state.removed||state.openState!=='open')throw new Error('会话已关闭或正在重新连接。')
+    try{
+      const editor=ctx.conversation.input.for(binding.ctx)
+      const {phase,draft,draftRev,attachmentIds}=editor.state.getSnapshot()
+      if(phase==='plain'&&editor.canInsertReferences()&&typeof draft==='string'&&Array.isArray(attachmentIds)){
+        return {draft,draftRev,ids:[...attachmentIds]}
+      }
+    }catch{throw new Error('原生输入框尚未就绪，请稍后重试。')}
+    throw new Error('输入框正忙或不可编辑，请稍后重试。')
+  }
+  const before=snapshot()
+  let available
+  try{available=await api.skillsAvailable('dlstudio-model-graph')}
+  catch{throw new Error('暂时无法核对当前会话的技能，请重试。')}
+  const now=snapshot()
+  if(!available)throw new Error('当前会话没有可用的 dlstudio-model-graph 技能，请重试或切换到程序直出。')
+  if(now.draft.includes(`requestId=${requestId}`))return {status:'existing'}
+  if(append!==true&&(now.draft.length||now.ids.length))return {status:'occupied'}
+  if(now.draftRev!==before.draftRev||now.draft!==before.draft||now.ids.length!==before.ids.length||
+      now.ids.some((id,i)=>id!==before.ids[i]))throw new Error('输入框内容已变化，请核对草稿后重试。')
+  let result
+  try{result=ctx.conversation.input.requestDraftInitialization(binding,{prompt,whenDraftExists:append===true?'append':'keep'})}
+  catch{throw new Error('会话输入框已变化，请核对草稿后重试。')}
+  if(result==='applied')return {status:'applied'}
+  if(result==='preserved')return {status:'occupied'}
+  throw new Error('未能写入分析草稿，请检查输入框后重试。')
+}
+
 // Borrow only the input facade. The original main conversation owns the
 // transcript, approval controls, editor, attachments and draft throughout.
 function studioChatBinding(ctx,api,tabs) {
@@ -1608,6 +2180,10 @@ function studioChatBinding(ctx,api,tabs) {
   const sessionId=api.context().sessionId
   const valid=ref=>!!ref && ref===active && tabs.mounted()===sessionId
   api.appendDraft = text => appendStudioDraft(ctx,api,valid(active)?active:null,text)
+  api.prepareGraphDraft = options=>{
+    const target=active
+    return prepareStudioGraphDraft(ctx,api,target,{...options,valid:()=>valid(target)&&options.valid()})
+  }
   api.prepareSkill = ()=>{
     const target=active
     return prepareStudioSkill(ctx,api,target,()=>valid(target))
@@ -1622,6 +2198,278 @@ function studioChatBinding(ctx,api,tabs) {
       return ()=>{active=null;release()}
     }
   }
+}
+
+// The only durable state is a view preference and references to host-verified
+// results. A reload must never restore a draft insertion, ticket or pending run.
+function studioAnalysisPreferences(storage,sessionId,projectId){
+  const valid=typeof sessionId==='string' && !!sessionId && typeof projectId==='string' && /^[a-f0-9]{64}$/.test(projectId)
+  const key=valid?`dlstudio:analysis:1:${sessionId}:${projectId}`:''
+  const clean=row=>{
+    if(!['program','ai'].includes(row?.mode) || typeof row.model!=='string'||typeof row.revision!=='string'||
+        !/^[a-f0-9]{16}$/.test(row.model) || !/^[a-f0-9]{64}$/.test(row.revision))return null
+    const runId=typeof row.runId==='string'&&/^[a-f0-9]{32}$/.test(row.runId)?row.runId:''
+    return {mode:row.mode,model:row.model,revision:row.revision,runId,measured:!!runId&&row.measured===true,
+      displayId:typeof row.displayId==='string'&&/^(?:[a-f0-9]{32}){1,2}$/.test(row.displayId)?row.displayId:'',
+      topic:Number.isInteger(row.topic)&&row.topic>=0&&row.topic<=8?row.topic:0}
+  }
+  return {
+    load(){
+      if(!valid)return null
+      try{return clean(JSON.parse(storage.getItem(key)))}catch{return null}
+    },
+    reset(){
+      if(valid)try{storage.removeItem(key)}catch{}
+    },
+    save(row){
+      const safe=clean(row)
+      if(!valid||!safe)return false
+      try{storage.setItem(key,JSON.stringify(safe));return true}catch{return false}
+    }
+  }
+}
+
+function studioAnalysisRound(phase='choice',mode=null){
+  const requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')
+  return {phase,mode,requestId,displayId:'',shapes:[]}
+}
+
+function studioAnalysisResume(saved,graph,intent){
+  const drawing=graph.drawing
+  const resume=saved?.model===graph.id&&saved.revision===graph.revision
+  const newer=!!drawing&&(intent==='incoming'||(intent==='resume'&&!!saved&&saved.displayId!==drawing.id))
+  const mode=newer?'ai':intent==='program'?'program':intent==='resume'&&saved?.model===graph.id?saved.mode:null
+  const phase=intent==='program'?'ready':mode?'idle':'choice'
+  const topic=resume&&drawing?.id===saved.displayId?saved.topic:null
+  return {round:studioAnalysisRound(phase,mode),
+    topic:mode==='ai'&&drawing?.topics?.length?(topic!=null&&topic<=drawing.topics.length?topic:1):0,
+    restoreId:resume?saved.runId:'',measured:!!(resume&&saved.measured&&!newer)}
+}
+
+function studioAnalysisMatch(round,graph,hint){
+  return !!(graph && hint && round?.mode==='ai' && round.phase==='waiting' &&
+    /^[a-f0-9]{32}$/.test(hint.id) && /^[a-f0-9]{32}$/.test(round.requestId) && hint.requestId===round.requestId && !hint.legacy &&
+    hint.id!==graph.drawing?.id && hint.model===graph.id && hint.revision===graph.revision)
+}
+
+function studioAnalysisView(view,round,drawing){
+  if(!studioAnalysisMatch(round,view?.graph,drawing))throw new Error('图解和本轮分析不一致，请核对入口与版本。')
+  const graph={...view.graph,drawing,drawingNotice:''}
+  return {view:{...view,graph,ix:{...view.ix,graph}},
+    round:{...round,phase:'ready',displayId:drawing.id,shapes:drawing.shapes||[]}}
+}
+
+// Compute coverage from actual root events and registered instances. Never
+// infer a transfer from shapes, call order, or the parameters of a static node.
+function studioRunSummary(record){
+  const entries=record.events.filter(e=>e.kind==='enter')
+  const roots=entries.filter(e=>e.parentCallId==null)
+  const root=roots.length===1?roots[0]:null
+  const end=root&&record.events.find(e=>e.kind==='exit'&&e.callId===root.callId)
+  const seen=new Set(entries.map(e=>e.moduleId))
+  const dims=ports=>(ports||[]).map(t=>`[${t.shape.join(',')}]`).join(' + ')
+  return {calls:entries.length,reused:entries.length-seen.size,modules:seen.size,
+    unobserved:record.modules.filter(m=>!seen.has(m.id)).map(m=>m.path||m.type),
+    input:dims(root?.inputs),output:dims(end?.outputs),
+    complete:record.status==='completed'&&!!end}
+}
+
+// Keep live observations apart from the static graph and the signed replay.
+// A single new invocation invalidates the preceding output, even when shapes match.
+function studioDebugState(){
+  return {id:'',status:'idle',active:false,current:null,byPath:new Map(),events:[],hit:[],
+    error:'',expires:0,pending:false,seq:0,skipped:0}
+}
+
+function studioDebugStartAtEntry(points,preference){
+  // A root output is already the last boundary. Offer a way to step through
+  // the whole model while retaining that breakpoint for the final output.
+  return !points.length||(preference??points.every(p=>p.path===''&&p.kind==='exit'))
+}
+
+function studioStepAvailability({active,status,current,pending,id}){
+  const paused=!!(active && status==='paused' && current?.paused===true)
+  const enabled=!!id && active && ['paused','running','starting'].includes(status)
+  return {paused,step:enabled && paused && !pending,stop:enabled}
+}
+
+function studioDebugActions(debug){
+  const {step,stop}=studioStepAvailability(debug)
+  const end=step&&debug.current.depth===0&&debug.current.kind==='exit'
+  const actions=[
+    ['continue',end?'完成前向':'继续','F5',end?'已到模型输出，完成本次前向并保存记录':'运行到下一个断点或结束',step],
+    ['over','步过','F10','从输入运行到当前模块的输出，从输出前进到同级或上级边界',step&&!end],
+    ['into','步入','F11','停在下一个模块输入或输出，遇到子模块时进入子模块',step&&!end],
+    ['next','单步','F9','单步执行到下一个模块输出，查看该层结果',step&&!end],
+    ['stop','停止','Shift+F5','请求终止这次前向',stop]
+  ]
+  return actions.map(([action,label,key,help,enabled])=>({action,label,key,enabled,
+    help:!debug.active?'预检并确认启动调试，暂停后才能单步执行':end&&!enabled?'已到根模块输出，请完成本次前向':help}))
+}
+
+function studioDebugKey(event,debug){
+  if(!debug?.active||event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.isComposing||
+     event.target?.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(event.target?.tagName))return
+  const item=studioDebugActions(debug).find(a=>a.key===(event.shiftKey?'Shift+':'')+event.key)
+  if(!item)return
+  event.preventDefault();event.stopPropagation()
+  if(!event.repeat&&item.enabled)debug.control(item.action)
+}
+
+function studioDebugAdvance(state,reply,points){
+  const {seq,events,phase,expires,error,skipped}=reply
+  if(!Number.isSafeInteger(seq)||seq<state.seq||!Array.isArray(events)||events.length>128||
+      !['starting','running','paused','stopping','completed','failed','stopped'].includes(phase))throw Error('调试状态与本次运行不匹配。')
+  const active=['starting','running','paused','stopping'].includes(phase)
+  const byPath=skipped?new Map():new Map(state.byPath),hit=[...state.hit]
+  let current=state.current,last=state.seq
+  for(const e of events){
+    if(!Number.isSafeInteger(e.seq)||e.seq<=last||e.seq>seq||!['enter','exit'].includes(e.kind)||
+       typeof e.path!=='string'||!Array.isArray(e.tensors))throw Error('调试事件顺序或字段异常。')
+    current=e;last=e.seq
+    const prior=byPath.get(e.path)
+    if(e.kind==='enter')byPath.set(e.path,{enter:e})
+    else byPath.set(e.path,{enter:prior?.enter?.callId===e.callId?prior.enter:undefined,exit:e})
+    if(e.reason==='breakpoint')for(const point of points){
+      if(e.path===point.path&&e.kind===point.kind&&(!point.occurrence||point.occurrence===e.occurrence)&&!hit.includes(point))hit.push(point)
+    }
+  }
+  if(last!==seq||phase==='paused'&&(!current?.paused||current.seq!==seq))throw Error('未收到本次暂停的运行端回执。')
+  const history=events.length?[...state.events,...events].slice(-80):state.events
+  return {...state,status:phase,active,current,expires,error:error||'',seq,hit,byPath,events:history,
+    skipped:state.skipped+(skipped||0),pending:false}
+}
+
+// Reads wait for a batch, a pause, or a bounded heartbeat on the host.
+// Serialise updates so a late read can never undo a successful step command.
+function studioDebugDriver(api,graph,id,points,change,finish){
+  let state={...studioDebugState(),active:true,id,status:'starting'},timer,closed=false,epoch=0,started=false,starting=false
+  const update=patch=>{if(!closed){state={...state,...patch};change(state)}}
+  const message=e=>String(e?.message||e)
+  const stop=()=>api.debugControl(id,'stop',state.seq).catch(()=>{})
+  function failure(e){
+    if(closed)return
+    clearTimeout(timer);epoch++
+    stop()
+    update({status:'failed',pending:false,active:false,expires:0,error:`${message(e)} 已请求停止，未确认退出时请检查本地进程。`})
+    closed=true
+  }
+  async function read(token){
+    if(closed||token!==epoch)return
+    try{
+      const reply=await api.debugRead(id,state.seq)
+      if(closed||token!==epoch)return
+      const next=studioDebugAdvance(state,reply,points)
+      if(!next.active){
+        if(reply.runId){
+          if(reply.synthetic!==true||reply.entryId!==graph.id||reply.revision!==graph.revision)throw Error('实测记录与调试入口不匹配。')
+          const record=await api.restoreMeasured(graph,reply.runId)
+          if(closed||token!==epoch)return
+          const paths=new Map()
+          for(const m of record.modules)for(const name of m.aliases||[m.path])paths.set(name,m.id)
+          next.hit=points.filter(point=>record.events.some(e=>e.moduleId===paths.get(point.path)&&e.kind===point.kind&&(!point.occurrence||point.occurrence===e.occurrence)))
+          finish(record)
+        }
+        update(next);closed=true
+        return
+      }
+      // A paused heartbeat carries no new data and should not disturb focus.
+      if(next.status!==state.status||next.seq!==state.seq||state.pending)update(next)
+      timer=setTimeout(()=>read(token),next.status==='paused'?8000:60)
+    }catch(e){if(token===epoch)failure(e)}
+  }
+  async function control(action){
+    if(closed||!state.active||state.status==='stopping'||(action!=='stop'&&(state.pending||state.status!=='paused')))return
+    const token=++epoch
+    clearTimeout(timer)
+    update({pending:true,status:action==='stop'?'stopping':'running',expires:0})
+    if(!started)return
+    try{
+      await api.debugControl(id,action,state.seq)
+      if(!closed&&token===epoch){
+        update({pending:false,status:action==='stop'?'stopping':'running',expires:0})
+        read(token)
+      }
+    }catch(e){
+      if(token!==epoch||closed)return
+      if(action==='stop')return failure(e)
+      // A source change can be detected while the process is paused. Wait
+      // for the host to confirm termination instead of guessing its status.
+      update({pending:true,status:'stopping',error:message(e)})
+      try{await api.debugControl(id,'stop',state.seq);read(token)}catch{failure(e)}
+    }
+  }
+  return {
+    async start(ticket,trustPartial,stopOnEntry=false){
+      if(closed||starting)throw Error('本次调试已失效。')
+      starting=true
+      update({})
+      try{
+        await api.debugStart(graph,id,ticket,trustPartial,points,stopOnEntry)
+        started=true
+        if(closed){await stop();return}
+        if(state.status==='stopping')await api.debugControl(id,'stop',state.seq)
+        read(epoch)
+      }catch(e){
+        if(!closed){update({active:false,status:'failed',pending:false,error:message(e)});closed=true;stop()}
+        throw e
+      }
+    },
+    control,
+    dispose(){
+      if(closed)return
+      closed=true;epoch++;clearTimeout(timer)
+      if(state.active)stop()
+    }
+  }
+}
+
+function useStudioDebug(React,api,graph,enabled,visible,locked,onPending,onStart,onFinish){
+  const {useState,useRef,useEffect}=React
+  const [points,setPoints]=useState([]),[openToken,openForm]=useState(0),[detailToken,focusDetail]=useState(0)
+  const [preference,preferEntry]=useState(null),[preflightToken,requestCheck]=useState(0)
+  const [state,show]=useState(studioDebugState),live=useRef(null)
+  const scope=JSON.stringify([graph?.id,graph?.revision,graph?.drawing?.id,enabled])
+  function dispose(){
+    const current=live.current
+    if(!current)return
+    live.current=null;current.dispose();onPending(false)
+  }
+  useEffect(()=>{
+    setPoints([]);show(studioDebugState());openForm(0);focusDetail(0);preferEntry(null);requestCheck(0)
+    const leave=()=>live.current?.control('stop')
+    window.addEventListener('pagehide',leave)
+    return ()=>{
+      window.removeEventListener('pagehide',leave);dispose()
+    }
+  },[scope])
+  useEffect(()=>{if(!visible)live.current?.control('stop')},[visible])
+  const dismiss=()=>{if(!live.current)show(studioDebugState())}
+  const stopOnEntry=studioDebugStartAtEntry(points,preference)
+  return {...state,locked:locked||state.active,breakpoints:points,openToken,detailToken,preflightToken,stopOnEntry,
+    preferEntry(value){if(!live.current&&!locked)preferEntry(value)},
+    enterDetail(){focusDetail(n=>n+1)},
+    open(fromEntry){
+      if(!enabled||live.current||locked)return
+      dismiss();preferEntry(fromEntry);openForm(n=>n+1);requestCheck(n=>n+1)
+    },
+    setBreakpoints(next){
+      if(live.current||locked||next.length>32)return
+      dismiss();setPoints(next)
+      if(next.length>points.length)openForm(n=>n+1)
+      if(!next.length)preferEntry(null)
+    },
+    async start(ticket,trustPartial){
+      if(live.current||!graph||!enabled||!visible||document.hidden||locked||!api.modelPaneActive?.())throw Error('请在当前模型页面确认调试。')
+      const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')
+      const driver=studioDebugDriver(api,graph,id,points,next=>{
+        if(live.current!==driver)return
+        show(next)
+        if(!next.active){live.current=null;onPending(false)}
+      },record=>{if(live.current===driver)onFinish(record)})
+      live.current=driver;onStart();onPending(true)
+      await driver.start(ticket,trustPartial,stopOnEntry)
+    },control:action=>live.current?.control(action),dismiss}
 }
 
 // Static expressions only. Record data goes into text nodes, never into markup.
@@ -1773,6 +2621,25 @@ function archTone(c) {
 function archShape(t) {
   return Array.isArray(t?.shape) ? t.shape.join('×') || '标量' : '未采集'
 }
+function archEvidence(evidence){
+  return ({measured:'实测',declared:'声明',recommended:'推荐',inferred:'推导',given:'给定',topic:'专题',ai:'AI 补充',uncovered:'未覆盖'})[evidence]
+}
+function archPortShape(port){
+  if(port.isNone)return '可选 None'
+  if(port.evidence==='uncovered'||port.uncovered)return '未覆盖'
+  if(port.control){
+    const value=port.value, source=archEvidence(port.evidence)
+    const label=value==null || value==='' ? (port.control==='bool'?'参数（布尔开关）':'参数') : `参数 ${value}`
+    return source ? `${label} · ${source}` : label
+  }
+  if(!port.shape)return port.upstream?`上游 ${archShape({shape:port.upstream})}`:'未知'
+  if(port.whenEnabled)return `${port.whenEnabled} 开启时 ${archShape(port)}，否则 None`
+  if(port.evidence==='topic')return `专题 [${port.shape.join(',')}]`
+  return (['recommended','ai','measured'].includes(port.evidence)?archEvidence(port.evidence)+' ':'')+archShape(port)
+}
+function archParameters(call){
+  return (call.parameters || []).map(({name,value})=>`${name} = ${value===null?'None':value}`)
+}
 function archExtent(s) {
   return Array.from(s).reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 16 : 9), 0)
 }
@@ -1781,8 +2648,8 @@ function archPorts(call, field, flow, boundary=false) {
   if (call.static) {
     const known=flow?.nodes[call.id]?.[field]
     if(known?.length)return known.map((port,i)=>{
-      const name=boundary || list[i] || known.length>1 ? port.name : ''
-      const dims=port.shape ? archShape(port) : '未知'
+      const name=boundary || list[i] || known.length>1 || port.control || port.isNone ? port.name || list[i] : ''
+      const dims=archPortShape(port)
       return name ? `${name} · ${dims}` : dims
     })
     if(field==='inputs' && call.m.operator?.kind==='MultiheadAttention' && list.length<3)
@@ -1806,6 +2673,12 @@ function archCard(call, children, inside, counts, fused, flow) {
   const short = path.length > 24 ? '…' + path.slice(-23) : path
   const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
   const badges=[], details=[]
+  if(call.static)for(const item of (call.merges||[]).slice(0,4)){
+    if(!Number.isInteger(item.count)||item.count<2||item.count>8||!Number.isInteger(item.index)||!inputs[item.index])continue
+    const name=flow?.nodes[call.id]?.inputs?.[item.index]?.name || call.inputs[item.index]
+    details.push(`${name} · ${item.count} 路${item.operation==='add'?'相加':'逐元素运算'}${item.reordered?'后换轴':''}`)
+  }
+  if(!call.static)for(const label of archParameters(call))details.push(`实测参数 · ${label}`)
   const windowLabel=call.static && windowAttentionLabel(call.m.operator)
   if(windowLabel)details.push(windowLabel)
   if(call.static && call.m.external){
@@ -2282,7 +3155,7 @@ function architectureLayout(record, ix, opened = new Set(), counts=studioCounts(
       let inside=null
       if (opened.has(c.id)) {
         if(kids.length) inside=frame(c,kids)
-        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads)
+        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads,flow?.nodes[c.id])
       }
       const card = archCard(c,kids.length,inside,metric,fused,flow)
       if (record.static) card.layerNumber=c.m.layerNumber
@@ -2350,6 +3223,30 @@ function architectureAncestors(ix,selected,root) {
 
 
 
+function architectureShapeLabel(port,t=text=>text){
+  if(port.control || port.isNone || port.whenEnabled || port.uncovered || !Array.isArray(port.shape))return archPortShape(port)
+  return (port.shape.join('×') || t('标量'))+' '+t(archEvidence(port.evidence) || '未知')
+}
+
+function architectureTraceOutputs(step,call,t=text=>text){
+  if(step.outputPorts?.length&&(step.outputPorts.length>1||call?.outputs?.length>1||step.outputPorts[0].index>0)){
+    return step.outputPorts.map(p=>`${p.name} · ${architectureShapeLabel(p,t)}`)
+  }
+  return [architectureShapeLabel({shape:step.outputShape,evidence:step.outputEvidence},t)]
+}
+
+function architectureTopicRows(diagram){
+  const flow=studioTopicFlow(diagram)
+  const text=ports=>ports.map(p=>p.shape?`[${p.shape.join(',')}]`:'?').join(' + ')
+  return diagram.nodes.slice(1).flatMap(n=>{
+    const match=/^步骤([1-9]\d*)\.模块([1-9]\d*)$/u.exec(n.path)
+    const row=flow.nodes[n.id]
+    if(!match||![...row.inputs,...row.outputs].some(p=>p.shape))return []
+    return [{step:n.id,id:Number(match[2]),title:`${match[1]} ${n.type}`,
+      text:`${text(row.inputs)||'?'} → ${text(row.outputs)||'?'}`}]
+  })
+}
+
 function studioShapeHint(text) {
   const value=text.trim()
   if(!value)return undefined
@@ -2407,13 +3304,81 @@ function architectureSelection(group,selected,port,trace,related){
   return {lit,colour:n=>current.has(n)?'selected':linked.has(n)?'linked':undefined}
 }
 
+// The view index merges source locations. Only the original declaration can
+// distinguish a parameter reference from a separate call of the same module.
+function architectureBreakpointLimit(node){
+  if(['ModuleList','ModuleDict','ParameterList','ParameterDict'].includes(node.type?.split('.').pop()))
+    return '此容器通常不会直接调用，请在实际调用的子模块或上级模块设置断点。'
+  if(node.functionalSite && !node.site && !node.conditionalSite)
+    return '此处只引用参数，请在实际调用的模块设置断点。'
+  return null
+}
+
+// One breakpoint per module boundary, even when the boundary has many tensors.
+function architectureBreakpoint(debug,path,kind,occurrence){
+  const points=debug.breakpoints
+  if(debug.locked || typeof path!=='string' || !['enter','exit'].includes(kind))return points
+  const index=points.findIndex(p=>p.path===path && p.kind===kind)
+  if(occurrence===null)return index<0 ? points : points.filter((_,i)=>i!==index)
+  if(!Number.isInteger(occurrence)||occurrence<0||occurrence>10000)return points
+  const point={path,kind,occurrence}
+  if(index<0)return points.length<32 ? [...points,point] : points
+  return points.map((p,i)=>i===index ? point : p)
+}
+
+function architectureObservation(debug,path){
+  if(!debug || typeof path!=='string')return null
+  const hit=debug.status==='paused' && debug.current?.paused && debug.current.path===path ? debug.current : null
+  const pair=debug.byPath.get(path)
+  const enter=hit?.kind==='enter' ? hit : pair?.enter
+  const exit=hit?.kind==='exit' ? hit : pair?.exit
+  const call=hit || enter || exit
+  if(!call || call.path!==path)return null
+  const matches=e=>e?.path===path && e.callId===call.callId && e.occurrence===call.occurrence
+  return {call,hit,enter:matches(enter)?enter:null,exit:hit?.kind!=='enter' && matches(exit)?exit:null}
+}
+
+function architectureMeasuredLabel(event,width,t=text=>text){
+  if(!event)return t('未采集')
+  const shapes=event.tensors.map(archShape)
+  const full=`${t('实测')} ${shapes.join(' / ') || t('无张量')}`
+  if(archExtent(full)<=width)return full
+  const suffix=shapes.length>1?` +${shapes.length-1}`:''
+  let first=shapes[0]||''
+  while(first && archExtent(`${t('实测')} ${first}…${suffix}`)>width)first=first.slice(0,-1)
+  return `${t('实测')} ${first}${first===shapes[0]?'':'…'}${suffix}`
+}
+
+// Root modules can be flattened into boundary ports. For a large expanded
+// frame keep its header visible instead of fitting a tiny copy of the graph.
+function architecturePausePoint(scene,id,kind){
+  const point=scene.positions.get(id)
+  if(point)return point
+  if(scene.root?.id!==id)return null
+  const field=kind==='enter'?'inputs':'outputs'
+  const node=scene.nodes.find(n=>n.field===field && n.port===0)
+  return node ? {x:node.x+node.width/2,y:node.y+node.height/2,node} : null
+}
+
 function createArchitecture(React, api, Formula) {
   const {createElement:h,useMemo,useState,useRef,useLayoutEffect} = React
   const t = text => api.t?.(text) || text
   const at = (x,y) => `translate(${x} ${y})`
   const text = (x,y,value,cls) => h('text',{x,y,className:cls,textAnchor:'middle'},value)
   const btn = (name,label,onClick,disabled) => h('button',{type:'button','aria-label':t(name),title:t(name),onClick,disabled},t(label))
-  return function Architecture({record,ix,selected,select,active,locateToken,onSource,onScope,shapes,initialScope=null}) {
+  return function Architecture({record,ix,selected,select,active,locateToken,onSource,onScope,shapes,initialScope=null,topic=0,topicStep,debug:controller}) {
+    const debug=record.static ? controller : null
+    const limits=useMemo(()=>{
+      const blocked=new Map()
+      if(debug)for(const node of ix.graph.nodes){
+        const reason=architectureBreakpointLimit(node)
+        if(reason)blocked.set(node.path,`${node.type} · ${t(reason)}`)
+      }
+      return blocked
+    },[ix,!!debug])
+    const pause=debug?.status==='paused' && debug.current?.paused ? debug.current : null
+    const pausedId=pause ? ix.paths.get(pause.path)?.id : null
+    const followed=useRef(null), flowPanel=useRef(null), pendingPause=useRef(null)
     const [opened,setOpened] = useState(() => new Set())
     const [history,remember]=useState(()=>{
       const parents=[]
@@ -2438,7 +3403,11 @@ function createArchitecture(React, api, Formula) {
     const located=useRef(null), restore=useRef(null), previousSelection=useRef(selected), previousScene=useRef(null)
     const arrow = 'arch-'+React.useId().replace(/[^\w-]/g,'')
     const counts = useMemo(() => studioCounts(record,ix),[record,ix])
-    const flow=useMemo(()=>record.static && ix.graph ? studioShapeFlow(ix.graph,shapes) : null,[record,ix,shapes])
+    const flow=useMemo(()=>record.static && ix.graph ? studioDisplayFlow(ix.graph,shapes) : null,[record,ix,shapes])
+    const drawing=record.static&&ix.graph?.drawing
+    const diagram=drawing&&drawing.model===ix.graph.id&&drawing.revision===ix.graph.revision&&drawing.topics?.[topic-1]
+    const topicRows=useMemo(()=>diagram?architectureTopicRows(diagram):[],[diagram])
+    const [stepChoice,chooseStep]=useState(topicStep)
     const scene = useMemo(() => architectureLayout(record,ix,opened,counts,scopeId,{flow}),[record,ix,opened,counts,scopeId,flow])
     const scope=ix.calls.get(scopeId), chosen=ix.calls.get(selected)
     const tableRows=useMemo(()=>table ? [...ix.calls.values()].filter(c=>!scope || c===scope || architectureAncestors(ix,c.id,null).has(scopeId)) : [],[ix,scope,scopeId,table])
@@ -2472,6 +3441,15 @@ function createArchitecture(React, api, Formula) {
         const z = point.node.inside ? Math.max(.62,Math.min(1.18,(h-42)/point.node.height,(w-48)/point.node.width)) : Math.max(.88,Math.min(1.18,v.z))
         const target = point.node.inside ? Math.min((h-point.node.height*z)/2,h-16-point.node.height*z)+point.node.header*z/2 : h/2
         return {x:w/2-point.x*z,y:target-point.y*z,z}
+      })
+    }
+    function revealPause(point){
+      const {w,h}=box()
+      move(v=>{
+        const z=Math.max(.88,v.z)
+        const width=point.node.width*z
+        const x=width>w-48 ? 24+width/2 : w/2
+        return {x:x-point.x*z,y:h/2-point.y*z,z}
       })
     }
     function zoom(factor,x=box().w/2,y=box().h/2) {
@@ -2565,6 +3543,11 @@ function createArchitecture(React, api, Formula) {
       const target=focus.current
       focus.current = null
       function position({w,h}) {
+        if(pendingPause.current?.id===target){
+          const hit=architecturePausePoint(scene,target,pendingPause.current.kind)
+          pendingPause.current=null
+          if(hit)return revealPause(hit)
+        }
         const point=scene.positions.get(target)
         if (record.static && target===scene.root?.id) fit(true)
         else if (point && (record.static || point.node.inside?.attention)) center(point)
@@ -2613,6 +3596,25 @@ function createArchitecture(React, api, Formula) {
       show(null)
       locate()
     },[record,ix,active,locateToken,selected,scene.root])
+    function followPause(){
+      markPort(null);show(null);setTable(false)
+      previousSelection.current=pausedId
+      select(pausedId)
+      const point=architecturePausePoint(scene,pausedId,pause.kind)
+      if(point)revealPause(point)
+      else {
+        pendingPause.current={id:pausedId,kind:pause.kind}
+        locate(pausedId)
+      }
+      if(flowPanel.current)flowPanel.current.scrollTop=0
+    }
+    useLayoutEffect(()=>{
+      if(!active || pausedId==null)return
+      const token=`${debug.id}/${pause.seq}`
+      if(followed.current===token)return
+      followed.current=token
+      followPause()
+    },[active,debug?.id,pause?.seq,pausedId])
     function reveal(e) {
       const el = e.currentTarget
       if (!el.matches(':focus-visible')) return
@@ -2623,28 +3625,67 @@ function createArchitecture(React, api, Formula) {
     }
     const action = (label,fn,props) => ({role:'button',tabIndex:0,'aria-label':label,onClick:fn,onFocus:reveal,
       onKeyDown:e=>{if (e.key==='Enter'||e.key===' ') { e.preventDefault(); e.stopPropagation(); fn() }},...props})
+    function portTitle(call,field,i,label){
+      const p=flow?.nodes[call.id]?.[field]?.[i]
+      if(!record.static)return [call[field]?.[i]?.path,call[field]?.[i]?.shape && t('实测'),label].filter(Boolean).join(' · ')
+      const source=p?.shape && archEvidence(p.evidence)
+      return source && !label.includes(source) ? `${label} · ${t(source)}` : label
+    }
+    const boundaryName=kind=>t(kind==='enter'?'输入':'输出')
+    const pointAt=(path,kind)=>debug.breakpoints.find(p=>p.path===path && p.kind===kind)
+    const change=(path,kind,value)=>{
+      if(limits.has(path))return
+      const next=architectureBreakpoint(debug,path,kind,value)
+      if(next!==debug.breakpoints)debug.setBreakpoints(next)
+    }
+    const condition=p=>p.occurrence?`${t('第')} ${p.occurrence} ${t('次')}`:t('每次')
+    function marker(n,kind,observed){
+      const path=n.call.m.path, point=pointAt(path,kind), hit=observed?.hit?.kind===kind
+      const reason=limits.get(path)
+      const disabled=!!reason || debug.locked || (!point && debug.breakpoints.length>=32)
+      const label=reason || [callName(n.call.id),boundaryName(kind),t(point?'移除断点':'添加断点'),point&&condition(point),
+        hit&&t('当前暂停'),observed?.[kind]&&architectureMeasuredLabel(observed[kind],Infinity,t),
+        disabled&&t(debug.locked?'调试期间已锁定':'最多 32 个断点')].filter(Boolean).join(' · ')
+      const y=n.field?n.height/2-12:kind==='enter'?n.height-24:0
+      const togglePoint=()=>{
+        if(disabled)return
+        markPort(null);pickInput(null);show(null)
+        previousSelection.current=n.call.id;select(n.call.id)
+        change(path,kind,point?null:0)
+      }
+      return h('g',{className:'arch-break',transform:at(n.inside?-16:-10,y),'data-hit':hit,'data-set':!!point,
+        ...action(label,togglePoint,{'aria-disabled':disabled,'aria-pressed':!!point,tabIndex:disabled?-1:0})},
+        h('title',null,label),h('rect',{width:28,height:24,rx:8}),
+        h('circle',{cx:7,cy:12,r:4}),text(19,16,t(kind==='enter'?'入':'出'),'arch-port-title'))
+    }
     function ends(n,colour) {
-      const label = `${n.name} ${n.shape}`
+      const name=debug && (debug.active||debug.id)?`${n.name} · ${t('静态')}`:n.name
+      const label = `${name} ${n.shape}`
       const canTrace=n.field==='inputs' && (n.port<n.call.inputs?.length ||
         (record.static && !!traceStudioInput(record,ix,n.call.id,null,undefined,flow).inputs[n.port]))
       const pressed=colour==='selected'
-      return h('g',{key:n.id,className:'arch-end',transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,
+      const end=h('g',{key:n.id,className:'arch-end',transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,
+        'data-pause':debug && n.call.id===pausedId && n.field===(pause.kind==='enter'?'inputs':'outputs') || undefined,
         ...action(`${t(canTrace?'追踪':'选择')}${label}`,()=>{
           if(pressed)return chooseInput(null,null)
           if(canTrace)return chooseInput(n.call.id,n.port)
           pickInput(null);show(null)
           markPort({scopeId:n.call.id,index:n.port,field:n.field,atSelection:n.call.id});select(n.call.id)
         },{'aria-pressed':pressed})},
-        h('title',null,`${n.path||n.name} · ${n.shape}`),
-        h('rect',{width:n.width,height:n.height,rx:20}),text(n.width/2,18,n.name,'arch-port-title'),text(n.width/2,35,n.shape,'arch-shape'))
+        h('title',null,`${name} · ${portTitle(n.call,n.field,n.port,n.shape)}`),
+        h('rect',{width:n.width,height:n.height,rx:20}),text(n.width/2,18,name,'arch-port-title'),text(n.width/2,35,n.shape,'arch-shape'))
+      if(!debug || n.port!==0 || n.call!==scene.root)return end
+      return h('g',{key:n.id},end,h('g',{transform:at(n.x,n.y)},marker(n,n.field==='inputs'?'enter':'exit',architectureObservation(debug,n.call.m.path))))
     }
-    function ports(n,out) {
+    function ports(n,out,observed) {
       const y = out ? 16 : n.height-8
-      return h('g',{className:'arch-ports'},text(14,y,out?t('出'):t('入'),'arch-port-title'),
+      const event=out?observed?.exit:observed?.enter
+      return h('g',{className:'arch-ports'},!debug && text(14,y,out?t('出'):t('入'),'arch-port-title'),
+        observed && text(n.width/2,y,architectureMeasuredLabel(event,n.width-48,t),'arch-shape'),
         (out?n.outputs:n.inputs).map((s,i)=>{
           const x = archPort(n,out,i)-n.x
-          return h('g',{key:i},h('title',null,(out?n.call.outputs:n.call.inputs)?.[i]?.path||s),
-            h('circle',{cx:x,cy:out?0:n.height,r:3}),text(x,y,s,'arch-shape'))
+          return h('g',{key:i},h('title',null,portTitle(n.call,out?'outputs':'inputs',i,s)),
+            h('circle',{cx:x,cy:out?0:n.height,r:3}),!observed && text(x,y,s,'arch-shape'))
         }))
     }
     function card(n,colour) {
@@ -2662,24 +3703,28 @@ function createArchitecture(React, api, Formula) {
       const open = () => toggle(n.id)
       const label = `${t(expanded?'收起':'展开')} ${n.name}`
       const header = n.inside ? n.header : n.height
+      const observed=architectureObservation(debug,n.call.m?.path)
       const textX=n.width/2+(n.badgeWidth-(control?32:desc?24:0))/2
-      return h('g',{key:n.id,transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,'data-related':trace?!!colour:undefined,className:'arch-card'},
+      return h('g',{key:n.id,transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,'data-related':trace?!!colour:undefined,className:'arch-card','data-pause':observed?.hit?.kind},
         n.inside && h('rect',{className:'arch-frame',width:n.width,height:n.height,rx:16}),
         h('g',{className:'arch-pick',...action(`${t('选择')} ${n.name}`,pick,{'aria-pressed':colour==='selected','data-containing':!activePort&&n.id===ancestor,'data-alert':!!n.call.alert})},
-          h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,`${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
+          h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,
+            observed && `${t('实测')} · ${condition(observed.call)} · ${architectureMeasuredLabel(observed.enter,Infinity,t)} → ${architectureMeasuredLabel(observed.exit,Infinity,t)}`,
+            `${debug?t('静态端口')+' · ':''}${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
           h('rect',{className:'arch-body',width:n.width,height:header,rx:12}),
-          !n.inside && ports(n,true),
+          !n.inside && ports(n,true,observed),
           n.badges.map(([num,kind],i)=>h('g',{key:kind,transform:at(9,header/2+(i-(n.badges.length-1)/2)*25)},
             h('rect',{className:'arch-pill',x:0,y:-11,width:n.badgeWidth,height:22,rx:7}),
             text(n.badgeWidth/2,5,`${num?`${num}× `:''}${t(kind)}`,'arch-count'))),
           text(textX,y+1,n.layerNumber?`${n.type}  ${n.layerNumber}`:n.type,'arch-title'),
           text(textX,y+18,n.id!==ancestor ? n.caption : record.static ? t('内含选中模块') : `${t('内含当前调用')} #${selected}`,'arch-caption'),
           n.details.map((value,i)=>h('text',{key:i,x:textX,y:y+36+i*18,className:'arch-detail',textAnchor:'middle'},value)),
-          !n.inside && ports(n,false),
+          !n.inside && ports(n,false,observed),
           !control && desc && text(n.width-18,y+9,'ƒ','arch-fn')),
         control && h('g',{className:'arch-toggle',transform:at(n.width-33,y-12),...action(label,open,{'aria-expanded':expanded})},
           h('title',null,label),h('rect',{width:27,height:27,rx:8}),h('path',{d:expanded?'M7 13.5h13':'M7 13.5h13M13.5 7v13'})),
-        n.inside && h('g',{transform:at((n.width-n.inside.width)/2,n.header+4)},draw(n.inside)))
+        n.inside && h('g',{transform:at((n.width-n.inside.width)/2,n.header+4)},draw(n.inside)),
+        debug && marker(n,'enter',observed),debug && marker(n,'exit',observed))
     }
     function wireTitle(edge) {
       if(!record.static)return edge.slot ? t('模型边界') : edge.tensorId!=null ? `Tensor #${edge.tensorId}` : `#${edge.from} → #${edge.to}`
@@ -2719,8 +3764,7 @@ function createArchitecture(React, api, Formula) {
       return (c?.m?.path || c?.m?.type || t('模型')) + (record.static?'':` · #${id}`)
     }
     function shapeLabel(shape,evidence) {
-      if(!Array.isArray(shape))return t('未知')
-      return (shape.join('×') || t('标量'))+' '+t(({measured:'实测',declared:'声明',recommended:'推荐',inferred:'推导',given:'给定'})[evidence] || '未知')
+      return architectureShapeLabel({shape,evidence},t)
     }
     function inputEvidence(id,i,evidence) {
       return flow && id===ix.graph.nodes[0]?.id && Array.isArray(shapes?.[i]) ? 'given' : evidence
@@ -2730,10 +3774,13 @@ function createArchitecture(React, api, Formula) {
       const rows=tableRows.slice(currentPage*size,(currentPage+1)*size)
       function cell(call,field) {
         const ports=record.static ? flow?.nodes[call.id]?.[field] : call[field]
+        const parameters=!record.static && field==='inputs' && archParameters(call)
         return h('td',null,ports?.length ? ports.map((p,i)=>h('div',{key:i},
-          h('span',null,record.static ? p.name : p.path),' ',h('code',null,shapeLabel(p.shape,
-            !record.static ? 'measured' : field==='inputs' ? inputEvidence(call.id,i,p.evidence) : p.evidence)))) :
-          t(record.static ? '未知' : ports ? '无张量' : '未采集'))
+          h('span',null,record.static ? p.name : p.path),' ',h('code',null,record.static ? architectureShapeLabel(
+            field==='inputs' ? {...p,evidence:inputEvidence(call.id,i,p.evidence)} : p,t) : shapeLabel(p.shape,'measured')))) :
+          t(record.static ? '未知' : ports ? '无张量' : '未采集'),
+          parameters?.length>0 && h('div',{className:'arch-parameters'},h('strong',null,t('实测参数')),
+            parameters.map((label,i)=>h('code',{key:i},label))))
       }
       return h('div',{className:'arch-table'},
         pages>1 && h('div',{className:'arch-actions'},
@@ -2749,17 +3796,66 @@ function createArchitecture(React, api, Formula) {
         flow?.gaps.length>0 && h('details',{className:'arch-gaps'},h('summary',null,`${t('全图形状证据不足')} · ${flow.gaps.length}`),
           flow.gaps.map((gap,i)=>h('div',{key:i},t(gap)))))
     }
+    function topicPanel(){
+      if(!topicRows.length)return null
+      const focused=topicRows.find(r=>r.step===stepChoice&&r.id===selected)||topicRows.find(r=>r.id===selected)
+      const changed=JSON.stringify(drawing.shapes||[])!==JSON.stringify(shapes||[])
+      return h('details',{className:'arch-topic-shapes'},
+        h('summary',null,t(changed?'专题原形状 · 已更改输入':'专题形状 · 非实测'),'　',focused?.title||diagram.title,
+          focused&&h('code',null,'　',focused.text)),
+        h('div',{className:'arch-steps'},topicRows.map(row=>h('div',{key:row.step,className:'arch-step'},
+          h('button',{type:'button','aria-current':row===focused?'step':undefined,title:`${row.title} · ${row.text}`,
+            disabled:!architectureDestination(ix,scopeId,row.id),onClick:()=>{chooseStep(row.step);jump(row.id)}},
+            h('strong',null,row.title),h('span',null,row.text))))))
+    }
+    function debugBar(){
+      const module=chosen?.m ?? scene.boundary?.m
+      const path=module?.path, observed=architectureObservation(debug,path)
+      const reason=limits.get(path)
+      const full=debug.breakpoints.length>=32
+      function control(kind){
+        const point=pointAt(path,kind), name=boundaryName(kind)+t('断点')
+        const label=reason ? `${name} · ${reason}` : [t(point?'移除':'添加')+name,t(kind==='enter'?'模块计算前':'返回调用方前'),point&&condition(point)].filter(Boolean).join(' · ')
+        return h('span',{className:'arch-condition'},
+          h('button',{type:'button',disabled:!!reason||debug.locked||(!point&&full),'aria-label':label,title:label,'aria-pressed':!!point,
+            onClick:()=>change(path,kind,point?null:0)},point?'● ':'○ ',name),
+          point && h('label',null,t('调用序号'),h('input',{type:'number',min:0,max:10000,step:1,disabled:!!reason||debug.locked,
+            'aria-label':name+t('调用序号，0 表示每次'),title:t('0 表示每次，或指定第 1 至 10000 次调用'),
+            value:point.occurrence,onFocus:e=>e.target.select(),onChange:e=>change(path,kind,Number(e.target.value))})))
+      }
+      function tensors(kind){
+        const event=observed[kind]
+        return h('span',{'data-current':observed.hit?.kind===kind},h('b',null,boundaryName(kind)),' ',
+          !event?t('未采集'):event.tensors.length?event.tensors.map((tensor,i)=>h('code',{key:i},
+            [tensor.path,archShape(tensor),tensor.dtype,tensor.device].join(' '))):t('无张量'))
+      }
+      return h('div',{className:'arch-debug',role:'group','aria-label':t('模块断点与实测形状')},
+        h('div',{className:'arch-actions'},
+          h('span',{className:'arch-points-count'},`${t('断点')} ${debug.breakpoints.length}/32`),
+          pausedId!=null && btn('重新定位当前暂停模块','定位暂停处',followPause),
+          pause && pausedId==null && h('span',{role:'status'},t('当前调用未能映射到静态节点，请查看上方实测形状。')),
+          module && h('code',{className:'arch-break-path',title:callName(module.id)},path||t('根模块')),
+          typeof path==='string' && control('enter'),typeof path==='string' && control('exit'),
+          (pointAt(path,'enter')||pointAt(path,'exit')) && h('span',null,t('0 = 每次')),
+          full && h('span',{role:'status'},t('已达 32 个断点上限')),
+          reason && h('span',{role:'status'},reason)),
+        observed ? h('div',{className:'arch-measured','data-hit':!!observed.hit},
+          h('strong',null,t(observed.hit?'当前暂停':'最近实测'),' · ',condition(observed.call),` · ${t('深度')} ${observed.call.depth}`),
+          tensors('enter'),tensors('exit')) : (debug.id||debug.active) && h('div',{className:'arch-measured'},t('所选模块尚无执行记录，端口显示静态信息')))
+    }
     function tracePanel() {
-      const options=candidates.flatMap(({id,inputs})=>inputs.map(({name,shape},index)=>({id,index,
+      const options=candidates.flatMap(({id,inputs})=>inputs.map(({name,shape,control,isNone},index)=>({id,index,
         value:`${id}/${index}`,label:[candidates.length>1 && callName(id),name || `${t('输入')} ${index+1}`,
-          Array.isArray(shape) && shapeLabel(shape,inputEvidence(id,index,inputs[index].evidence))].filter(Boolean).join(' · ')})))
-      return h('div',{className:'arch-flow'},
+          control || isNone ? archPortShape(inputs[index]) : Array.isArray(shape) && shapeLabel(shape,inputEvidence(id,index,inputs[index].evidence))].filter(Boolean).join(' · ')})))
+      return h('div',{className:'arch-flow',ref:flowPanel},
+        debug && debugBar(),
+        topicPanel(),
         h('div',{className:'arch-actions'},
           scope && btn('返回上一级','上一级',()=>back(history.length-1)),
           scope && btn('返回全图','返回全图',()=>back(0)),
           scope && h('code',{title:callName(scopeId)},callName(scopeId)),
           btn(record.static?'只看选中模块':'只看选中调用','只看内部',enter,!chosen || scopeId===selected),
-          h('button',{type:'button','aria-expanded':table,onClick:()=>setTable(!table)},t(table?'收起形状表':'形状表')),
+          h('button',{type:'button','aria-expanded':table,onClick:()=>setTable(!table)},t(table?'收起形状表':debug?'静态形状表':'形状表')),
           h('select',{'aria-label':t('追踪输入'),value:input?`${input.scopeId}/${input.index}`:'',disabled:!options.length,
             onChange:e=>{const item=options.find(o=>o.value===e.target.value);chooseInput(item?.id,item?.index)}},
             h('option',{value:''},t(options.length?'追踪输入':'无可追踪输入')),
@@ -2776,10 +3872,12 @@ function createArchitecture(React, api, Formula) {
             const flags=[studioInputRole(c,step),record.static && step.callIndex>0 && `${t('调用点')} ${step.callIndex+1}`,
               step.branch && t('分支'),step.merge && t('合并'),step.conditional && t('条件路径')].filter(Boolean)
             const detail=[name,...flags].join(' · ')
+            const outputs=architectureTraceOutputs(step,c,t)
+            const incoming=step.inputParameter ? `${step.inputParameter.name} · ${archPortShape(step.inputParameter)}` : shapeLabel(step.inputShape,seed&&i===0?'given':inputEvidence(id,step.inputIndex,step.inputEvidence))
             return h('div',{key:i,className:'arch-step'},
-              h('button',{type:'button',onClick:()=>jump(id),'aria-current':id===selected?'step':undefined,title:detail},
+              h('button',{type:'button',onClick:()=>jump(id),'aria-current':id===selected?'step':undefined,title:[detail,incoming,...outputs].join('\n')},
                 h('strong',null,`${i+1}  ${detail}`),
-                h('span',null,shapeLabel(step.inputShape,seed&&i===0?'given':inputEvidence(id,step.inputIndex,step.inputEvidence)),' → ',shapeLabel(step.outputShape,step.outputEvidence))),
+                outputs.length===1?h('span',null,incoming,' → ',outputs[0]):[h('span',{key:'in'},incoming),...outputs.map((s,k)=>h('span',{key:k},'→ ',s))]),
               onSource && (c?.source || c?.m?.source) && btn(`${t('查看源码')} ${name}`,'源码',()=>jump(id,true)))
           })),
         trace?.gaps.length>0 && h('details',{className:'arch-gaps'},h('summary',null,`${t('形状或路径证据不足')} · ${trace.gaps.length}`),trace.gaps.map((gap,i)=>h('div',{key:i},t(gap)))),
@@ -2793,7 +3891,7 @@ function createArchitecture(React, api, Formula) {
         btn(record.static?'定位选中模块':'定位选中调用',ancestor?'展开并定位':'定位',()=>locate(),!chosen||selected===scene.root?.id),
         btn('收起一级','收起一级',()=>toggle(lastOpen,opened.has(`dot:${lastOpen}`)),!lastGroup),
         btn('收起全部模块','收起全部',()=>{show(null);setOpened(new Set())},!lastGroup&&!current),
-        record.static && h('span',{className:'arch-static'},t('静态源码 · 未执行')),
+        record.static && h('span',{className:'arch-static'},t(debug?'源码结构 · 端口默认静态推导':'静态源码 · 未执行')),
         lastGroup && h('code',{className:'arch-location',title:lastGroup.name},lastGroup.name,opened.has(`dot:${lastOpen}`)?'  /  Scaled Dot-Product Attention':'')),
       tracePanel(),
       h('div',{className:'arch-area'},
@@ -3279,6 +4377,8 @@ function createWorkspaceHome(React,ctx,t) {
 }
 
 
+
+
 // Source views have no event stream. Never feed a static node into the inference
 // receipt, selection or raw-data grant operations.
 function studioStaticReference(record,node) {
@@ -3367,7 +4467,36 @@ function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) {
       error&&h('span',{role:'alert'},error))
   }
 
-  function SourceGraph({view,visible,setReference,shapes,topic,onTopic}) {
+  function DebugToolbar({debug,visible}){
+    const controls=ref(null),lastAction=ref(null)
+    const paused=debug.active&&debug.status==='paused'&&debug.current?.paused
+    const end=paused&&debug.current.depth===0&&debug.current.kind==='exit'
+    const count=debug.breakpoints.length
+    const lastOnly=count&&debug.breakpoints.every(p=>p.path===''&&p.kind==='exit')
+    React.useLayoutEffect(()=>{
+      if(!paused||!visible)return
+      const target=document.activeElement
+      if(target===document.body){
+        const button=lastAction.current
+        const next=button?.isConnected&&!button.disabled?button:controls.current
+        next?.focus({preventScroll:true})
+      }
+    },[paused,visible,debug.current?.seq])
+    const start=(label,fromEntry,primary)=>btn(label,()=>debug.open(fromEntry),{disabled:debug.locked,
+      className:primary?'dls-primary':'',title:t(fromEntry?'先核对输入并确认，暂停在根模块输入':'先核对输入并确认，执行到第一个命中断点')})
+    const idle=count?(lastOnly?'模型输出是最后一步。点「从入口单步」从头调试。':'断点已设置。点「运行到断点」预检并确认启动。'):'点「从入口单步」预检，也可以先设断点。'
+    const label=debug.active?(end?'已到模型输出，请完成本次前向。':paused?'已暂停 · 显式断点优先':debug.status==='stopping'?'正在停止…':'等待运行端暂停…'):
+      debug.locked?'请先完成当前操作。':debug.status!=='idle'?'本次调试已结束，可重新预检。':idle
+    return h('div',{className:'dls-stepbar',role:'group','aria-label':t('前向单步调试'),ref:controls,tabIndex:-1},
+      !debug.active&&start('从入口单步',true,debug.stopOnEntry),
+      !debug.active&&count>0&&start('运行到断点',false,!debug.stopOnEntry),
+      studioDebugActions(debug).map(({action,label,key,enabled,help})=>h('button',{type:'button',key:action,
+        'data-action':action,'aria-keyshortcuts':key,disabled:!enabled,title:`${t(help)} (${key})`,
+        onClick:e=>{lastAction.current=e.currentTarget;debug.control(action)}},t(label),h('kbd',{'aria-hidden':true},key))),
+      h('span',{role:'status'},t(label)))
+  }
+
+  function SourceGraph({view,visible,setReference,shapes,topic,onTopic,debug}) {
     const {ix,record,graph}=view
     const [active,setActive]=state(graph.nodes[0].id),[source,code]=state(false)
     const [tree,toggle]=state(false),[width,resize]=state(210)
@@ -3376,6 +4505,9 @@ function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) {
     const [entryScope,openDetail]=state(null)
     const [locate,focus]=state(0)
     const [scopeId,setScopeId]=state(null)
+    effect(()=>{
+      if(debug?.active||debug?.detailToken){mode(true);code(false);setReference(null)}
+    },[debug?.active,debug?.detailToken,debug?.status==='paused'&&debug.current?.seq])
     const current=ix.calls.get(active),m=current?.m
     const select=id=>{
       if(!ix.calls.has(id))return
@@ -3397,59 +4529,171 @@ function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) {
     const showSource=id=>{if(ix.calls.has(id))setActive(id);code(true);setReference(null)}
     const location=current?.source||m?.source
     return div('review',div('bar',btn('模块层级',()=>toggle(!tree),{'aria-pressed':tree}),
-      div('tabs',btn('简图',()=>{code(false);mode(false);setReference(null)},{'aria-pressed':!source&&!detail}),
+      div('tabs',btn('简图',()=>{code(false);mode(false);setReference(null)},{'aria-pressed':!source&&!detail,disabled:!!debug?.active}),
         btn('详细数据流',()=>detail?code(false):showDetail(topic?active:overviewScope??graph.nodes[0].id),{'aria-pressed':!source&&detail}),
         btn('源码',()=>showSource(active),{'aria-pressed':source})),
       h('small',{className:'dls-position',title:location?.file},location?`#${active} · ${location.file} · L${location.line}`:t('位置未解析'))),
+      debug&&(detail||debug.active)&&h(DebugToolbar,{debug,visible}),
       h('div',{className:'dls-panes',style:{'--dls-left':width+'px'}},
         tree && h(Tree,{ix,current:m,select:pick,scopeId:detail?scopeId:overviewScope}),tree && h(Resize,{side:'left',set:resize}),
         div('center',h('div',{className:'dls-model-stage',hidden:source},
-          detail?h(api.panelBoundary,{key:'detail'},h(Architecture,{record,ix,shapes,initialScope:entryScope,selected:active,select,active:visible&&!source,locateToken:locate,
+          detail?h(api.panelBoundary,{key:'detail'},h(Architecture,{record,ix,shapes,topic,debug,topicStep:trail.steps.get(graph.drawing?.topics?.[topic-1]),initialScope:entryScope,selected:active,select,active:visible&&!source,locateToken:locate,
             onScope:setScopeId,onSource:()=>{code(true);setReference(null)}})):
             h(api.panelBoundary,{key:'summary'},h(Overview,{graph,shapes,topic,onTopic,trail,display:graph.drawing,selected:active,
               active:visible&&!source,scopeId:overviewScope,onScope:openGroup,select,onDetail:showDetail,onSource:showSource}))),
           source && h(api.panelBoundary,null,h(Source,{record,ix,m,call:current,select:pick,go:select,trusted:true,
             onSelection:snippet=>setReference(studioCodeReference(record,snippet))})))),
-      div('static-status',h('span',null,t(graph.drawing?'会话重绘 · 未执行模型':'静态分析 · 未执行模型')),h('span',null,`${record.modules.length} ${t('个源码节点')} · ${record.edges.length} ${t('条依赖')}`),
-        h('span',null,current?.conditional?t('条件路径 · 执行情况待实测'):current?.functionalSite?t('通过函数引用参数'):m?.external?`${t('外部声明')} · ${m.external}`:t('需要重绘时，在会话输入 /dlstudio-model-graph 和具体需求。'))))
+      div('static-status',h('span',null,t(detail&&debug?.current?'源码结构 · 已标注本次实测':topic?'会话图解 · 非实测':'源码分析 · 非实测')),h('span',null,`${record.modules.length} ${t('个源码节点')} · ${record.edges.length} ${t('条依赖')}`),
+        h('span',null,debug?.active?t('只在模块的实际输入和输出处暂停。'):detail&&debug?.current?t('带实测标记的端口来自本次调试。'):current?.conditional?t('条件路径 · 执行情况待实测'):current?.functionalSite?t('通过函数引用参数'):m?.external?`${t('外部声明')} · ${m.external}`:t('需要重绘时，在会话输入 /dlstudio-model-graph 和具体需求。'))))
   }
 
-  function ProjectModels({visible,setReference,onRecord,onForward,diagnose,forwardBusy,onPending}) {
+  function MethodPicker({graph,disabled,program,ai,existing,armed}){
+    const option=(icon,title,copy,action,fn)=>h('button',{type:'button',className:'dls-method',onClick:fn,disabled,'aria-label':title},
+      h('svg',{width:40,height:40,viewBox:'0 0 40 40',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinejoin:'round',strokeLinecap:'round','aria-hidden':true},
+        h('path',{d:icon})),h('strong',null,t(title)),h('span',null,t(copy)),h('em',null,t(action),'　→'))
+    return div('method-picker',h('small',null,t('模型结构分析')),h('h2',null,t('选择分析方式')),
+      h('p',null,t('当前入口'), '　',h('code',null,graph.name)),
+      div('method-options',
+        option('M5 5h12v9H5zM5 26h12v9H5zM23 15h12v10H23zM11 14v6h12M11 26v-6',
+          '程序直出','本地解析源码与配置，直接查看结构、推荐形状和数据流。无需发送消息。','查看程序分析',program),
+        option('M6 7h22v7M6 7v21h5v6l8-6h6M29 13l2.8 7.2L39 23l-7.2 2.8L29 33l-2.8-7.2L19 23l7.2-2.8zM12 14h8M12 20h3',
+          'AI + Skill','将分析提示词填入当前对话。可修改或直接发送，图解会回到这里。','准备可编辑草稿',ai)),
+      div('method-footer',h('span',null,t(armed?'已预约本次前向。分析完成且预检仍有效时运行一次。':'两种方式都能用小尺寸合成输入核实结构。仅在你授权后运行。')),
+        graph.drawing&&btn('查看已有会话图解',existing,{disabled})))
+  }
+
+  function RunStatus({record,measured,switchTo}){
+    const info=React.useMemo(()=>studioRunSummary(record),[record])
+    return h('div',{className:'dls-result-line'},
+      div('tabs',btn('本次实测',()=>switchTo(true),{'aria-pressed':measured}),btn('原分析',()=>switchTo(false),{'aria-pressed':!measured})),
+      h('strong',{className:info.complete?'dls-good':'dls-alert'},t(info.complete?'前向完成':record.status==='failed'?'前向失败':'采集不完整')),
+      h('code',{title:record.runId},record.runId.slice(0,8)),
+      h('code',{className:'dls-sample-shapes'},info.input||t('输入未采集'),' → ',info.output||t('输出未采集')),
+      h('details',null,h('summary',null,`${info.modules} 个模块 · ${info.calls} 次调用`),
+        h('p',null,`本次输入中额外复用 ${info.reused} 次。只按调用和张量身份连线，未经过或未采集的分支请对照原分析。`),
+        info.unobserved.length>0&&h('p',null,`本次未覆盖或未采集的已注册模块（${info.unobserved.length}）　${info.unobserved.slice(0,40).join('、')}${info.unobserved.length>40?'…':''}`),
+        (record.warnings||[]).slice(0,6).map((msg,i)=>h('p',{key:i},msg))),
+      record.error&&h('span',{role:'alert'},record.error))
+  }
+
+  function ProjectModels({visible,modelPane,setReference,onRecord,renderMeasured,diagnose,forwardBusy,onPending}) {
     const [catalog,models]=state(null),[view,publish]=state(null),[loading,wait]=state(''),[error,report]=state('')
     const [python,interpreter]=state(''),[choice,choose]=state(api.binding.model || '')
     const [manual,advanced]=state(false)
-    const [shapes,fill]=state([]),[observed,latest]=state(null)
+    const [shapes,fill]=state([]),[observed,latest]=state(null),[measured,showMeasured]=state(false)
+    const [round,change]=state(()=>studioAnalysisRound()),[armed,onArmed]=state(false)
+    const [draft,setDraft]=state(''),[draftError,failDraft]=state('')
     const [topic,onTopic]=state(0),[incoming,queue]=state(null),[notice,announce]=state('')
     const [dirty,onDirty]=state(false)
-    const handled=ref(''),checkRef=ref(null)
-    const token=ref(0),started=ref(false)
-    const start=async (requested,scan,preferDrawing=false)=>{
-      if(forwardBusy)return
+    const handled=ref(''),checkRef=ref(null),prefs=ref(null),writing=ref(false),adopting=ref(null)
+    const token=ref(0),started=ref(false),foreground=ref(false)
+    const choosing=round.phase==='choice',waiting=round.phase==='waiting',graph=view?.graph
+    const showingRun=!!(measured&&observed&&!choosing&&!waiting)
+    const invalidate=React.useCallback(()=>{latest(null);showMeasured(false)},[])
+    const enabled=!!graph&&!choosing&&!waiting&&!!graph.nodes[0]?.signature?.entry
+    const debug=useStudioDebug(React,api,graph,enabled,visible&&modelPane,!!loading||forwardBusy||armed||!!incoming,onPending,
+      ()=>{invalidate();setReference(null);onDirty(true)},record=>{latest(record);onDirty(false);showMeasured(false)})
+    const busy=!!loading||forwardBusy||debug.active||draft==='writing'
+    const clearResult=React.useCallback(()=>{invalidate();debug.dismiss()},[invalidate])
+    React.useLayoutEffect(()=>{
+      foreground.current=visible
+      return ()=>{foreground.current=false}
+    },[visible])
+    function reset(next){
+      change(next);onArmed(false);setDraft('');failDraft('');announce('');setReference(null)
+      writing.current=false;adopting.current=null
+    }
+    const start=async (requested,scan,intent='resume')=>{
+      if(forwardBusy||writing.current)return
       const ticket=++token.current
-      fill([]);latest(null);queue(null);onDirty(false);announce('')
+      reset(studioAnalysisRound());fill([]);invalidate();queue(null);onDirty(false)
       const alive=()=>ticket===token.current
       setReference(null);publish(null);onRecord(null);report('');wait(t('正在扫描 Python 源码…'))
       try {
         const list=scan?await api.scan(python.trim()):catalog
         if(!alive())return
         models(list)
-        if(preferDrawing || !handled.current)handled.current=list.drawing?.id||''
-        const id=studioDrawingTarget(list,requested,preferDrawing)
+        let storage
+        try{storage=globalThis.localStorage}catch{}
+        prefs.current=studioAnalysisPreferences(storage,api.context().sessionId,list.projectId)
+        const saved=intent==='resume'?prefs.current.load():null
+        const prefer=intent==='incoming'||(intent==='resume'&&!requested&&(!saved||list.drawing&&list.drawing.id!==saved.displayId))
+        handled.current=list.drawing?.id||''
+        const id=studioDrawingTarget(list,requested||saved?.model,prefer)
         choose(id||'')
         if(!id)return
-        wait(t('正在生成模型结构…'))
+        wait(t('正在核对入口和输入约束…'))
         const next=await api.structure(id,python.trim())
         if(!alive())return
-        const drawing=next.graph.drawing
-        if(drawing){
-          handled.current=drawing.id
-          if(drawing.shapes?.length)fill(drawing.shapes)
+        const g=next.graph,drawing=g.drawing
+        let message=g.drawingNotice||list.drawingNotice||''
+        const restore=studioAnalysisResume(saved,g,intent),mode=restore.round.mode
+        if(drawing)handled.current=drawing.id
+        if(mode==='ai'&&drawing?.shapes?.length)fill(drawing.shapes)
+        if(mode==='ai'&&!drawing&&!message)message='尚无匹配的会话图解，当前显示源码预览。可以重新准备提示词。'
+        if(restore.restoreId){
+          try{
+            const record=await api.restoreMeasured(g,restore.restoreId)
+            if(!alive())return
+            latest(record);showMeasured(restore.measured)
+          }catch{message='上次实测记录无法核实，已保留原分析。'}
         }
-        onTopic(drawing?.topics?.length?1:0)
-        announce(next.graph.drawingNotice||list.drawingNotice||'')
-        publish(next);onRecord(next.record);advanced(false)
+        if(!alive())return
+        change(restore.round);onTopic(restore.topic);announce(message)
+        publish(next);advanced(false)
       } catch(e) { if(alive()){report(textOf(e));advanced(true)} }
       finally {if(alive())wait('')}
+    }
+    effect(()=>{
+      if(!view||choosing||loading)return
+      prefs.current?.save({mode:round.mode,model:graph.id,revision:graph.revision,displayId:graph.drawing?.id,
+        topic,runId:observed?.runId,measured:showingRun})
+    },[view,round.mode,choosing,loading,topic,observed,showingRun])
+    effect(()=>{onRecord(showingRun?observed:view?.record||null)},[view,observed,showingRun,onRecord])
+    function switchMode(){
+      if(busy)return
+      prefs.current?.reset()
+      token.current++;reset(studioAnalysisRound());onDirty(false);onTopic(0);fill([])
+    }
+    function useProgram(){
+      if(busy||!choosing||incoming)return
+      onTopic(0);announce('');setDraft('');failDraft('');showMeasured(false)
+      change({...round,mode:'program',phase:'ready'})
+    }
+    function useExisting(){
+      if(busy||!graph?.drawing)return
+      token.current++;reset(studioAnalysisRound('idle','ai'));onDirty(false);showMeasured(false)
+      fill(graph.drawing.shapes||[]);onTopic(graph.drawing.topics.length?1:0)
+    }
+    async function prepareDraft(append=false){
+      if(!visible||!modelPane||!graph||busy||writing.current||incoming||(!choosing&&!waiting))return
+      const now=token.current,requestId=round.requestId
+      const valid=()=>foreground.current&&api.modelPaneActive?.()&&now===token.current&&writing.current===requestId
+      writing.current=requestId;setDraft('writing');failDraft('');announce('')
+      try{
+        const result=await api.prepareGraphDraft({graph,requestId,append,valid})
+        if(!valid())return
+        if(result.status==='occupied'){setDraft('occupied');return}
+        if(!['applied','existing'].includes(result.status))throw Error('草稿未就绪，请重试。')
+        setDraft(result.status);onTopic(0);showMeasured(false)
+        change({...round,mode:'ai',phase:'waiting'})
+        api.revealConversation?.()
+      }catch(e){if(valid()){setDraft('error');failDraft(textOf(e))}}
+      finally{if(writing.current===requestId){writing.current=false;setDraft(v=>v==='writing'?'':v)}}
+    }
+    async function adopt(hint){
+      if(adopting.current||!studioAnalysisMatch(round,graph,hint))return
+      const key=++token.current
+      adopting.current=key
+      try{
+        const drawing=await api.readDrawing(graph,hint.id)
+        if(!foreground.current||key!==token.current||drawing.id!==hint.id)return
+        const result=studioAnalysisView(view,round,drawing)
+        handled.current=hint.id;queue(null);setDraft('');failDraft('');announce('');invalidate();setReference(null)
+        if(!armed&&!dirty&&drawing.shapes?.length)fill(drawing.shapes)
+        publish(result.view);change(result.round);onTopic(drawing.topics.length?1:0)
+      }catch(e){if(key===token.current){queue(null);announce(textOf(e))}}
+      finally{if(adopting.current===key)adopting.current=null}
     }
     checkRef.current=async()=>{
       if(!visible||!started.current)return
@@ -3463,49 +4707,79 @@ function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) {
     effect(()=>{
       if(!visible)return
       const unsubscribe=api.watchDrawing(()=>checkRef.current?.())
-      if(!started.current){started.current=true;start(choice,true,!choice)}
+      if(!started.current){started.current=true;start(choice,true)}
       else checkRef.current()
       return unsubscribe
     },[visible])
     effect(()=>{
-      if(!incoming||!visible||forwardBusy||loading||dirty)return
+      if(!incoming||!visible||!modelPane||busy||!graph)return
       if(incoming.id===handled.current){queue(null);return}
-      start(incoming.model,true,true)
-    },[incoming,visible,forwardBusy,loading,dirty])
-    effect(()=>()=>{started.current=false;token.current++},[])
+      if(studioAnalysisMatch(round,graph,incoming)){adopt(incoming);return}
+      let stale=false
+      if(!waiting&&!dirty&&!armed&&!choosing&&incoming.model===graph.id&&incoming.revision===graph.revision){
+        const key=++token.current
+        api.readDrawing(graph,incoming.id).then(drawing=>{
+          if(stale||key!==token.current||!foreground.current)return
+          handled.current=drawing.id;queue(null);reset(studioAnalysisRound('idle','ai'))
+          const updated={...graph,drawing,drawingNotice:''}
+          publish({...view,graph:updated,ix:{...view.ix,graph:updated}})
+          showMeasured(false);onTopic(drawing.topics.length?1:0);fill(drawing.shapes)
+        }).catch(e=>{if(!stale&&key===token.current){queue(null);announce(textOf(e))}})
+      }else if(!waiting&&!dirty&&!armed&&!choosing)start(incoming.model,true,'incoming')
+      return ()=>{stale=true}
+    },[incoming,visible,modelPane,busy,dirty,round,graph,armed])
+    effect(()=>()=>{started.current=false;token.current++;writing.current=false},[])
     const warnings=[...new Set([...(catalog?.warnings||[]),...(view?.graph?.warnings||[])])]
-    return h('section',{className:'dls-project-models',hidden:!visible},
+    const matched=studioAnalysisMatch(round,graph,incoming)
+    const run=showingRun&&observed.status!=='failed'?observed.runId:null
+    const showResult=value=>{setReference(null);showMeasured(value)}
+    const handoff=draft==='writing'?note('正在准备原生对话草稿…'):
+      draft==='occupied'?div('draft-alert',t('当前对话已有草稿或附件。保留原内容并追加分析提示词？'),
+        btn('保留并追加',()=>prepareDraft(true),{disabled:busy}),btn('取消',()=>setDraft(''))):
+      draftError?div('draft-alert',h('span',{role:'alert'},draftError),btn('重试准备草稿',()=>prepareDraft(),{disabled:busy})):null
+    return h('section',{className:'dls-project-models',hidden:!visible,
+      onKeyDownCapture:e=>{if(visible&&modelPane&&enabled)studioDebugKey(e,debug)}},
       div('project-options',
         h('strong',null,t('源码模型')),view?.graph.nodes[0].framework&&note(view.graph.nodes[0].framework),
-        !!catalog?.models?.length && h('select',{'aria-label':t('选择模型入口'),value:choice,disabled:!!loading||forwardBusy,
-          onChange:e=>start(e.target.value,false)},catalog.models.map(x=>h('option',{key:x.id,value:x.id},`${x.name}   ·   ${x.file}  L${x.line}`))),
+        !!catalog?.models?.length && h('select',{'aria-label':t('选择模型入口'),value:choice,disabled:busy,
+          onChange:e=>start(e.target.value,false,round.mode==='program'?'program':'choose')},catalog.models.map(x=>h('option',{key:x.id,value:x.id},`${x.name}   ·   ${x.file}  L${x.line}`))),
         catalog && note(`${catalog.models.length} 个候选 · ${catalog.scanned} 个文件`),
-        btn('重新分析',()=>start(choice,true),{disabled:!!loading||forwardBusy}),
-        btn('解析设置',()=>advanced(!manual),{'aria-expanded':manual,disabled:forwardBusy}),
-        view&&h(DiagramExport,{key:JSON.stringify([view.graph.revision,view.graph.drawing?.id,shapes,topic]),graph:view.graph,shapes,initialTopic:topic,disabled:forwardBusy||!!incoming})),
-      incoming && dirty && div('drawing-notice',t('会话图解已更新。当前输入尚未保存。'),
-        btn('载入新图解',()=>start(incoming.model,true,true),{disabled:forwardBusy||!!loading})),
+        view&&!choosing&&btn('切换分析方式',switchMode,{disabled:busy}),
+        !waiting&&btn(choosing?'重新扫描':'重新分析',()=>start(choice,true,round.mode==='program'?'program':'choose'),{disabled:busy}),
+        btn('解析设置',()=>advanced(!manual),{'aria-expanded':manual,disabled:busy||armed}),
+        view&&!choosing&&!waiting&&h(DiagramExport,{key:JSON.stringify([graph.revision,graph.drawing?.id,shapes,topic,run]),graph,shapes,runId:run,initialTopic:topic,disabled:busy||!!incoming||showingRun&&!run})),
+      incoming&&!matched && div('drawing-notice',t('收到另一份图解。载入会放弃当前编辑和本次预约。'),
+        btn('载入新图解',()=>start(incoming.model,true,'incoming'),{disabled:busy}),btn('保留当前',()=>{handled.current=incoming.id;queue(null)},{disabled:busy})),
       notice && h('div',{className:'dls-drawing-notice',role:'status'},notice),
       h('section',{className:'dls-analysis-settings',hidden:!manual,'aria-label':t('本地解析设置')},
         div('project-options',h('label',null,t('静态分析解释器（自动查找失败时填写）'),
-          h('input',{type:'text',value:python,placeholder:t('项目外的 Python 解释器'),onChange:e=>interpreter(e.target.value),disabled:!!loading||forwardBusy})),
+          h('input',{type:'text',value:python,placeholder:t('项目外的 Python 解释器'),onChange:e=>interpreter(e.target.value),disabled:busy||armed})),
           note('默认只读分析源码，不执行项目。更换解释器后点“重新分析”。')),
-        view&&observed&&h(DiagramExport,{key:observed,graph:view.graph,runId:observed,disabled:forwardBusy}),
         h('p',null,t('需要补画或复核时，在会话中输入 '),h('code',null,'/dlstudio-model-graph'),t('，再说明希望展开的模块和输入。'))),
-      view && h(api.panelBoundary,{key:`inputs-${view.graph.revision}`},h(Forward,{graph:view.graph,visible,python,onShapes:fill,onDirty,
-        suppliedShapes:view.graph.drawing?.shapes,displayId:view.graph.drawing?.id,
-        onInvalidate:latest,onPending,onRecord:record=>{if(record.status!=='failed')latest(record.runId);onForward(record,view.graph)}})),
+      view&&waiting&&div('ai-wait',h('strong',null,t('AI + Skill')),
+        h('span',{role:'status'},t('提示词已放入对话栏。请修改或直接发送，收到匹配的图解后自动更新。当前为源码预览。')),
+        btn('重新准备草稿',()=>prepareDraft(),{disabled:busy||armed||!!incoming}),btn('取消等待',switchMode,{disabled:busy})),
+      view&&!choosing&&!waiting&&observed&&h(RunStatus,{record:observed,measured:showingRun,switchTo:showResult}),
+      view&&h('div',{className:choosing?'dls-method-home':'dls-analysis-flow'},
+        choosing&&h(MethodPicker,{graph,armed,disabled:busy||!!incoming,program:useProgram,ai:()=>prepareDraft(),existing:useExisting}),
+        (choosing||waiting)&&handoff,
+        h('div',{className:'dls-prepare-run',hidden:showingRun},h(api.panelBoundary,{key:`inputs-${graph.revision}-${round.requestId}`},
+          h(Forward,{graph,debug:enabled?debug:null,visible:visible&&!showingRun,modelPane,python,onShapes:fill,onDirty,analysis:round,onArmed,
+            suppliedShapes:round.mode==='ai'&&!waiting?graph.drawing?.shapes:undefined,displayId:graph.drawing?.id,
+            onInvalidate:clearResult,onPending,onRecord:record=>{latest(record);onDirty(false);showResult(true)}})))),
       warnings.length>0 && h('details',{className:'dls-scan-warnings'},h('summary',null,`${t('分析范围与提示')} · ${warnings.length}`),
         warnings.slice(0,25).map((msg,i)=>h('p',{key:i},msg))),
       loading && div('scan-result',h('progress',{'aria-label':loading}),h('strong',null,loading),note('只读分析，不加载模型或权重。')),
       !loading&&!view && div('scan-result',h('strong',null,error || t('未找到可识别的模型定义')),
         note(error?'检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。':'请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。'),
         div('tools',btn('切换工作区',api.goHome),btn('打开诊断',diagnose))),
-      view && h(SourceGraph,{key:`graph-${view.graph.drawing?.id||view.graph.revision}`,view,visible,setReference,shapes,topic,onTopic}))
+      view&&!choosing&&h('div',{hidden:showingRun,className:'dls-result-view'},h(SourceGraph,{key:`graph-${graph.drawing?.id||graph.revision}`,view,visible:visible&&!showingRun,setReference,shapes,topic,onTopic,debug:enabled?debug:null})),
+      showingRun&&h(api.panelBoundary,{key:observed.runId},renderMeasured(observed)))
   }
 
   return {ProjectModels,DiagramExport}
 }
+
 
 
 const forwardShape = dims => dims ? `[${dims.map(n=>n??'?').join(', ')}]` : ''
@@ -3541,7 +4815,8 @@ function studioForwardRows(ports,suppliedShapes){
 function studioForwardEdit(ports,rows,i,patch){
   const next=rows.map((row,j)=>i===j?{...row,...patch}:row)
   if('shape' in patch)Object.assign(next[i],{suggestedShape:null,supplied:false,edited:true})
-  if('dtype' in patch)next[i].suggestedDtype=null
+  if('fill' in patch)next[i].fillEdited=true
+  if('dtype' in patch || 'suggestedDtype' in patch)Object.assign(next[i],{suggestedDtype:null,dtypeEdited:true})
   for(const [j,port] of ports.entries()){
     if(port.whenNone && !next[j].edited && !next[j].supplied && studioPortShape(port,rows)!==studioPortShape(port,next))
       next[j]={...next[j],...forwardTemplate(port,next,j)}
@@ -3562,7 +4837,59 @@ function studioForwardSummary(port,row,concrete,t=s=>s){
 }
 function studioForwardGate(preview,trust){
   return preview?.allowed===true && typeof preview.ticket==='string' && !!preview.ticket &&
-    (preview.partial===false || (preview.partial===true && trust===true))
+    (preview.expires===undefined || preview.expires>Date.now()) && (preview.partial===false || (preview.partial===true && trust===true))
+}
+const debugReady=analysis=>analysis?.phase==='ready' || analysis?.phase==='idle'
+function studioDebugGate({debug,analysis,permit,preview,trust,scope,live}){
+  return debug?.status==='idle' && !debug.active && !debug.pending && debugReady(analysis) &&
+    !permit && !live?.armed && studioForwardGate(preview,trust) && preview.expires>Date.now() &&
+    preview.scope===scope && live?.ticket===preview.ticket
+}
+function studioConsumeDebugTicket(state,live,manual){
+  if(manual!==true || !studioDebugGate({...state,live:live.current}))return null
+  live.current=null
+  return {ticket:state.preview.ticket,trustPartial:state.preview.partial && state.trust}
+}
+function studioDebugPoints({breakpoints,hit}){
+  return breakpoints.map(point=>({...point,hit:hit.some(item=>item.path===point.path && item.kind===point.kind && item.occurrence===point.occurrence)}))
+}
+const studioDebugControls=studioStepAvailability
+function studioDebugTensors(event){
+  return event.tensors.map(item=>[item.path,forwardShape(item.shape),item.dtype,item.device].filter(Boolean).join('  '))
+}
+function studioSmallRows(ports,draft,bindings=''){
+  const shapes=studioSmallShapes(ports,draft,bindings)
+  return draft.map((row,i)=>{
+    if(row.kind!=='tensor')return row
+    const port=ports[i], dims=shapes[i], template=studioPortShape(port,draft)
+    const next={...row}
+    if(!row.fillEdited){
+      const sdpa=/scaled_dot_product_attention/.test(port.recommendation || port.evidence || '')
+      next.fill=row.dtype==='bool' && sdpa?'ones':row.dtype.includes('float') && !/mask/i.test(port.name) && !sdpa?'small':'zeros'
+    }
+    if(!row.dtypeEdited && !port.dtype)next.suggestedDtype=row.dtype
+    if(row.supplied && !template && !row.edited)next.suggestedShape=row.shape
+    if(!row.edited && !row.supplied && dims){
+      next.shape=forwardShape(dims)
+      next.suggestedShape=!template || template.some(forwardUnknown)?next.shape:null
+    }
+    return next
+  })
+}
+function studioForwardDecision(permit,analysis,visible,scope,now){
+  if(!permit)return 'none'
+  if(!visible || !analysis || !/^[a-f0-9]{32}$/.test(permit.requestId) || permit.requestId!==analysis.requestId ||
+    !(permit.expires>now) || permit.scope!==scope || (permit.mode && permit.mode!==analysis.mode))return 'revoke'
+  if((analysis.phase==='choice' && !analysis.mode) || (analysis.phase==='waiting' && analysis.mode==='ai'))return 'wait'
+  if(analysis.phase!=='ready' || (analysis.shapes?.length && JSON.stringify(analysis.shapes)!==permit.shapes))return 'revoke'
+  if(analysis.mode==='ai' && typeof analysis.displayId==='string' && analysis.displayId)return 'consume'
+  if(analysis.mode==='program' && analysis.displayId==='')return 'consume'
+  return 'revoke'
+}
+function studioForwardTransition(permit,analysis,visible,scope,now=Date.now()){
+  const action=studioForwardDecision(permit,analysis,visible,scope,now)
+  const next=action==='wait'?(analysis.mode && !permit.mode?{...permit,mode:analysis.mode}:permit):null
+  return {action,next}
 }
 function createForward(React,api){
   const {createElement:h,useEffect,useMemo,useRef,useState}=React
@@ -3574,59 +4901,230 @@ function createForward(React,api){
     ...options.map(([key,text])=>h('option',{key,value:key},t(text)))))
   const formatSource=s=>s?.file?`${s.file} · L${s.line}`:typeof s==='string'?s:''
   const showError=e=>String(e?.message || e)
+  let trustedPython=null
 
-  function Editor({graph,visible,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes}){
+  const boundary=point=>`${point.path || t('根模块')} · ${t(point.kind==='enter'?'输入前':'输出后')} · ${point.occurrence?`${t('第')} ${point.occurrence} ${t('次')}`:t('每次')}`
+  const reasons={entry:'根输入',breakpoint:'断点命中',step:'单步'}
+  const eventTitle=event=>`#${event.seq}  ${boundary(event)} · ${t('深度')} ${event.depth}${event.reason?` · ${t(reasons[event.reason])}`:''}`
+  const debugLimit='累计运行上限 120 秒，不计暂停。每次暂停最多 5 分钟，期间仍占用进程和内存。离开模型页会结束调试，控制页面断连 30 秒后自动停止。'
+  function Points({debug,editing=false,disabled=false}){
+    const points=studioDebugPoints(debug)
+    return h('div',{className:'dls-forward-points'},points.map((point,i)=>{
+      const label=boundary(point)
+      return h('div',{key:label},h('code',null,label),editing?
+        button('删除',()=>debug.setBreakpoints(debug.breakpoints.filter((_,j)=>j!==i)),{disabled,'aria-label':`${t('删除断点')} ${label}`}):
+        h('strong',null,t(point.hit?'已命中':debug.active?'未命中':'本次未命中')))
+    }))
+  }
+  function Tensors({event}){
+    return h('div',{className:'dls-forward-tensors'},event.tensors.length?
+      studioDebugTensors(event).map((text,i)=>h('code',{key:i},text)):note(t('此边界未记录到张量')))
+  }
+  function RecentEvent({event}){
+    const [open,expand]=useState(false)
+    return h('details',{onToggle:e=>expand(e.currentTarget.open)},h('summary',null,eventTitle(event)),open && h(Tensors,{event}))
+  }
+  function DebugPanel({debug}){
+    const {current,events,status,active,expires,breakpoints}=debug
+    const {paused}=studioDebugControls(debug)
+    const body=useRef(null)
+    useEffect(()=>{if(paused && body.current)body.current.scrollTop=0},[paused,current?.seq])
+    const states={starting:'正在启动',running:'运行中',paused:paused?'已暂停':'等待暂停回执',stopping:'正在停止',completed:'已完成',failed:'调试失败',stopped:'已停止'}
+    const misses=studioDebugPoints(debug).filter(point=>!point.hit).length
+    return h('section',{className:'dls-forward dls-forward-debug'},
+      h('div',{className:'dls-forward-controls'},
+        h('strong',{role:'status'},t('前向调试'),' · ',t(debug.pending&&status==='running'?'正在发送指令':states[status])),
+        active?(!paused || debug.pending) && h('progress',{'aria-label':t(debug.pending?'正在发送控制命令':states[status])}):
+          button('收起调试结果',()=>debug.dismiss()),
+        active && note(paused?`${t('仍占用进程和内存 · 暂停最多 5 分钟')}${expires?` · ${t('截止')} ${new Date(expires).toLocaleTimeString()}`:''}`:t('运行上限 120 秒，不计暂停')),
+        active && note(t('离开模型页会停止调试'))),
+      h('div',{className:'dls-forward-debug-body',ref:body},
+        debug.error && h('p',{role:'alert'},debug.error),
+        debug.skipped>0 && note(`${t('高频事件已合并')} ${debug.skipped} · ${t('完整调用请在运行后查看本次实测')}`),
+        current && h('div',{key:current.seq},h('strong',null,t(paused?'当前实测':'最近实测'),' · ',eventTitle(current)),h(Tensors,{event:current})),
+        !!breakpoints.length && h('details',null,h('summary',null,`${t('断点')} ${breakpoints.length} · ${t('未命中')} ${misses}`),h(Points,{debug})),
+        !active && misses>0 && note(t('未命中可能因未调用该模块、调用次数不足或路径绕过模块钩子。')),
+        !!events.length && h('details',null,h('summary',null,`${t('最近事件')} · ${events.length}`),
+          [...events].sort((a,b)=>b.seq-a.seq).map(event=>h(RecentEvent,{key:event.seq,event})))))
+  }
+
+  function Editor({graph,visible,modelPane=true,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes,analysis,onArmed,debug}){
     const {entry,inputs:ports}=signature
-    const [rows,setRows]=useState(()=>studioForwardRows(ports,suppliedShapes))
-    // 会话形状已通过静态校验。缺少运行参数或超过合成预算时仍可用于图解。
-    const [initialShapes,retain]=useState(()=>suppliedShapes || [])
+    const early=analysis?.phase==='choice' || analysis?.phase==='waiting', ready=analysis?.phase==='ready'
+    const {sessionId,workspace}=api.context()
+    const project=sessionId && workspace && JSON.stringify([sessionId,workspace])
+    const reused=project && trustedPython?.project===project?trustedPython.path:''
+    const [draft,setRows]=useState(()=>studioForwardRows(ports,suppliedShapes))
+    const [small,setSmall]=useState(!!analysis),[adopted,adopt]=useState(false)
     const [params,setParams]=useState(()=>Object.fromEntries((entry.required||[]).map(k=>[k,''])))
-    const [bindings,setBindings]=useState(''),[path,setPath]=useState(python || '')
+    const [bindings,setBindings]=useState(''),[path,setPath]=useState(reused || python || '')
     const [open,expand]=useState(false),[preview,show]=useState(null),[trust,accept]=useState(false)
     const [pending,wait]=useState(''),[error,report]=useState(''),[status,say]=useState('')
-    const request=useRef(null),resultPanel=useRef(null)
+    const request=useRef(null),resultPanel=useRef(null),live=useRef(null),touched=useRef(false)
+    const interpreterBox=useRef(null),setupBox=useRef(null),handledCheck=useRef(0),handledOpen=useRef(0)
+    const [permit,arm]=useState(null)
+    const [debugMode,setDebugMode]=useState(false)
+    const canDebug=debugReady(analysis) && !!debug && !debug.locked && !debug.active && !debug.pending && !permit && !pending
+    const debugging=debugMode && debugReady(analysis) && !!debug && !permit
+    const rows=useMemo(()=>small?studioSmallRows(ports,draft,bindings):draft,[ports,draft,bindings,small])
     const validPath=/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(path.trim()) && !/[\x00-\x1f]/.test(path)
     const resolved=useMemo(()=>{
-      try{return resolveStudioDraft(signature,rows,bindings,params)}catch(e){return {error:showError(e)}}
+      try{
+        const conflict=signature.warnings?.find(text=>text.includes('静态维度约束冲突'))
+        if(conflict)return {error:conflict}
+        return resolveStudioDraft(signature,rows,bindings,params)
+      }catch(e){return {error:showError(e)}}
     },[signature,rows,bindings,params])
-    const shapes=JSON.stringify(resolved.inputs?.map(row=>row.shape??null) || initialShapes)
+    const inputShapes=resolved.inputs?.map(row=>row.shape??null)
+    const shapes=JSON.stringify(((adopted || !small) && inputShapes) || suppliedShapes || [])
+    const scope=JSON.stringify([project,graph.id,graph.revision,path.trim(),resolved])
     useEffect(()=>{onShapes(previous=>JSON.stringify(previous)===shapes?previous:JSON.parse(shapes))},[shapes,onShapes])
-    useEffect(()=>()=>{request.current=null;onPending(false)},[onPending])
+    const supplied=JSON.stringify(suppliedShapes || [])
     useEffect(()=>{
-      if(!visible){
-        show(null);accept(false)
-        if(request.current && !request.current.run)request.current.ignore=true
+      if(!ready)return
+      if(!live.current)say('')
+      if(!touched.current && !live.current)setRows(studioForwardRows(ports,JSON.parse(supplied)))
+    },[ready,supplied])
+    function revoke(ticket){if(ticket)api.quickRevoke(ticket).catch(()=>{})}
+    function release(){
+      const prior=live.current
+      live.current=null
+      revoke(prior?.ticket)
+      if(prior?.armed)onArmed?.(false)
+    }
+    function leave(){
+      const token=request.current
+      if(token?.action==='after')revoke(token.ticket)
+      if(token && !token.run)token.ignore=true
+      reset()
+    }
+    useEffect(()=>{
+      const hide=()=>{if(document.hidden)leave()}
+      document.addEventListener('visibilitychange',hide)
+      window.addEventListener('pagehide',leave)
+      return ()=>{
+        window.removeEventListener('pagehide',leave)
+        document.removeEventListener('visibilitychange',hide)
+        if(request.current?.action==='after')revoke(request.current.ticket)
+        request.current=null;release();onPending(false)
       }
-    },[visible])
+    },[onPending])
+    useEffect(()=>{if(!visible)leave()},[visible])
+    useEffect(()=>{
+      if(!preview?.ticket)return
+      const expire=()=>{
+        if(live.current?.ticket!==preview.ticket)return
+        const prior=live.current.armed
+        reset();report(t(prior?'预约已过期，本次不会自动运行。请重新预检。':'预检已过期，请重新预检。'))
+      }
+      const timer=setTimeout(expire,Math.max(0,preview.expires-Date.now()))
+      return ()=>clearTimeout(timer)
+    },[preview])
+    useEffect(()=>{
+      if(!visible || !live.current || request.current)return
+      const {action,next}=studioForwardTransition(permit,analysis,!document.hidden,scope)
+      const mismatch=ready && analysis.shapes?.length && JSON.stringify(analysis.shapes)!==JSON.stringify(inputShapes)
+      if(action==='revoke' || preview?.scope!==scope || (preview?.early && ((!early && !ready) || mismatch))){
+        if(mismatch)adopt(false)
+        reset();report(t(mismatch?'会话形状与预检不符。已保留填写的输入，请核对后重新预检。':'本轮分析或输入已变化，预检已失效。请重新预检。'))
+      }else if(action==='consume'){
+        if(modelPane&&api.modelPaneActive?.())submit('after')
+      }
+      else if(next!==permit)arm(next)
+    },[visible,modelPane,permit,analysis,scope,preview,pending,early,ready])
     useEffect(()=>{if(visible && (preview || error))resultPanel.current?.scrollIntoView({block:'nearest'})},[preview,error,visible])
-    function reset(){show(null);accept(false);report('');say('')}
+    function reset(){release();arm(null);show(null);accept(false);report('');say('')}
+    function switchDebug(next){
+      if(!canDebug || request.current || live.current?.armed)return
+      if(debug.status!=='idle')debug.dismiss()
+      if(next)debug.enterDetail()
+      setDebugMode(next);expand(true);accept(false);say('')
+    }
+    useEffect(()=>{
+      if(debug?.openToken>0 && visible && modelPane){
+        if(!debugging)switchDebug(true)
+        else expand(true)
+      }
+    },[debug?.openToken])
+    // Adding a breakpoint only prepares the editor. The two launch buttons
+    // can also request a read-only preflight, never a forward or a trust grant.
+    useEffect(()=>{
+      if(!debugging||!open||!visible||!modelPane||debug.openToken===handledOpen.current)return
+      handledOpen.current=debug.openToken
+      if(debug.preflightToken===handledCheck.current){
+        if(setupBox.current)setupBox.current.parentElement.scrollTop=0
+        return
+      }
+      handledCheck.current=debug.preflightToken
+      if(preview?.ticket){resultPanel.current?.scrollIntoView({block:'nearest'});return}
+      if(resolved.error){setupBox.current?.scrollIntoView({block:'start'});return}
+      if(!validPath){interpreterBox.current?.focus();return}
+      if(!pending&&!request.current&&!debug.locked)submit('preview')
+    },[debugging,open,visible,modelPane,debug?.openToken,debug?.preflightToken])
+    const debugState={debug,analysis,permit,preview,trust,scope}
+    async function startDebug(event){
+      if(!debugging || debug.locked || !visible || !modelPane || document.hidden || request.current || resolved.error || !validPath)return
+      const confirmation=studioConsumeDebugTicket(debugState,live,event.isTrusted)
+      if(!confirmation)return
+      const token=request.current={run:true,action:'debug'}
+      reset();expand(false);setDebugMode(false)
+      try{await debug.start(confirmation.ticket,confirmation.trustPartial)}
+      catch(e){if(request.current===token)report(showError(e))}
+      finally{if(request.current===token)request.current=null}
+    }
     function change(set,value){reset();onInvalidate(null);onDirty?.(true);set(value)}
     function edit(i,patch){
-      if('kind' in patch || 'shape' in patch)retain([])
-      change(setRows,studioForwardEdit(ports,rows,i,patch))
+      touched.current=true
+      if('suggestedShape' in patch)Object.assign(patch,{shape:rows[i].shape,edited:true})
+      change(setRows,studioForwardEdit(ports,draft,i,patch))
     }
-    async function submit(run){
-      if(!visible || request.current || resolved.error || !validPath || (run && !studioForwardGate(preview,trust)))return
-      const token=request.current={run}
-      onPending(true);onInvalidate(null);reset();wait(run?'正在执行一次前向…':'正在预检…')
+    function skip(){reset();adopt(false);expand(false);setDebugMode(false);say('已跳过一次前向')}
+    async function submit(action){
+      if(!visible || !modelPane || document.hidden || request.current || resolved.error || !validPath)return
+      const run=action==='run' || action==='after'
+      if(action!=='preview' && (!studioForwardGate(preview,trust) || preview.scope!==scope || live.current?.ticket!==preview.ticket))return
+      if(action==='after' && (!live.current.armed || studioForwardTransition(permit,analysis,visible,scope).action!=='consume'))return
+      if(action==='arm' && (!early || !(preview.expires>Date.now()) || !/^[a-f0-9]{32}$/.test(analysis.requestId)))return
+      if(action==='run' && (early || permit))return
+      const token=request.current={run,action,ticket:preview?.ticket}
+      expand(true)
+      onPending(true);onInvalidate(null);onDirty?.(true);touched.current=true;adopt(true)
+      if(run){live.current=null;onArmed?.(false)}
+      if(action!=='arm')reset()
+      wait(run?'正在执行一次前向…':action==='arm'?'正在预约…':'正在预检…')
       try{
-        if(!run){
+        if(action==='preview'){
           const result=await api.quickPreview({model:graph.id,revision:graph.revision,python:path.trim(),inputs:resolved.inputs,params:resolved.params})
-          if(request.current===token && !token.ignore && !token.cancelling)show(result)
+          if(request.current!==token || token.ignore || token.cancelling){revoke(result.ticket);return}
+          if(result.allowed && result.ticket && project)trustedPython={project,path:path.trim()}
+          live.current=result.ticket?{ticket:result.ticket}:null
+          show({...result,scope,early})
           return
         }
-        const record=await api.quickRun(preview.ticket,preview.partial && trust)
-        if(request.current!==token||token.cancelling)return
+        if(action==='arm'){
+          const result=await api.quickArm(preview.ticket,analysis.requestId,preview.partial && trust)
+          if(request.current!==token || token.ignore || token.cancelling || live.current?.ticket!==preview.ticket){revoke(preview.ticket);return}
+          if(result.armed!==true || !(result.expires>Date.now()))throw new Error(t('预约无效，请重新预检。'))
+          live.current.armed=true
+          arm({scope,shapes:JSON.stringify(inputShapes),requestId:analysis.requestId,mode:analysis.mode,expires:result.expires})
+          show({...preview,expires:result.expires});onArmed?.(true);expand(false);say('已预约分析完成后运行一次')
+          return
+        }
+        const record=action==='after'?await api.quickRunAfter(preview.ticket,analysis.requestId,analysis.mode,analysis.displayId):
+          await api.quickRun(preview.ticket,preview.partial && trust)
+        if(request.current!==token)return
+        if(token.cancelling){say('已取消');return}
         if(record.status==='completed')say('前向完成')
         else report(record.error || t('前向未完成，请查看调用记录并修正输入'))
         if(record.status==='completed' || record.events?.length)onRecord(record)
-      }catch(e){if(request.current===token){if(token.cancelling)say('已取消');else report(showError(e))}}
+      }catch(e){if(request.current===token){reset();if(token.cancelling || token.ignore)say('已取消');else report(showError(e))}}
       finally{if(request.current===token){request.current=null;wait('');onPending(false)}}
     }
     async function cancel(){
       const token=request.current
       if(!token || token.cancelling)return
       token.cancelling=true;wait('正在取消…')
+      if(token.action==='arm'){reset();say('已撤回预约');return}
       try{
         const result=await api.cancel()
         if(request.current===token && !result?.cancellationRequested){token.cancelling=false;wait('正在核对结果…')}
@@ -3635,6 +5133,7 @@ function createForward(React,api){
     function portEditor(port,i){
       const row=rows[i], kinds=forwardKinds(port), dims=studioPortShape(port,rows)
       const constraints=Object.entries(port.divisible || {}).map(([axis,n])=>`第 ${Number(axis)+1} 轴须能被 ${n} 整除`)
+      for(const [axis,n] of Object.entries(port.minimum||{}))constraints.push(`第 ${Number(axis)+1} 轴至少为 ${n}`)
       const tensor=kinds.includes('tensor'), pendingAdvice=row.suggestedShape || row.suggestedDtype
       const source=[formatSource(port.source),Array.isArray(port.evidence)?port.evidence.join(' · '):port.evidence,port.recommendation].filter(Boolean).join(' · ')
       const suggestion=tensor && forwardTemplate(port,rows,i).suggestedShape
@@ -3647,43 +5146,74 @@ function createForward(React,api){
           port.whenNone && note(`${port.whenNone.param}=None 时 ${forwardShape(port.whenNone.shape)}`),
           constraints.length>0 && note(constraints.join(' · '))),
         source && note(source),
-        h('div',null,kinds.length>1 && select('类型',row.kind,kinds.map(k=>[k,forwardTypes[k]]),kind=>edit(i,{kind,value:kind==='bool'?false:''})),
+        h('div',null,kinds.length>1 && select('类型',row.kind,kinds.map(k=>[k,forwardTypes[k]]),kind=>edit(i,{kind,value:''})),
           row.kind==='none' && tensor && button(`${t('启用张量')} ${row.dtype} ${row.shape}`,()=>edit(i,{kind:'tensor'})),
           row.kind==='tensor' && field('形状',row.shape,shape=>edit(i,{shape}),{className:'dls-forward-shape',placeholder:t('请填写各轴尺寸'),maxLength:512}),
-          row.kind==='tensor' && select('数据类型',row.dtype,Object.keys(studioDtypes).map(k=>[k,k]),dtype=>edit(i,{dtype,fill:row.fill==='randn' && !dtype.includes('float')?'zeros':row.fill})),
-          row.kind==='tensor' && select('填充',row.fill,[['zeros','全零'],['ones','全一'],...(row.dtype.includes('float')?[['randn','标准正态']]:[])],fill=>edit(i,{fill})),
+          row.kind==='tensor' && select('数据类型',row.dtype,Object.keys(studioDtypes).map(k=>[k,k]),dtype=>edit(i,{dtype,fill:['randn','small'].includes(row.fill) && !dtype.includes('float')?'zeros':row.fill})),
+          row.kind==='tensor' && select('填充',row.fill,[['zeros','全零'],['ones','全一'],...(row.dtype.includes('float')?[['small','小随机数 0.01～0.1'],['randn','标准正态']]:[])],fill=>edit(i,{fill})),
           row.kind==='tensor' && pendingAdvice && button(row.suggestedShape?(row.suggestedDtype?'确认形状和数据类型建议':'确认形状建议'):'确认数据类型建议',()=>edit(i,{suggestedShape:null,suggestedDtype:null})),
           row.kind==='bool' && select('布尔值',String(row.value),[['','请选择'],['true','True'],['false','False']],v=>edit(i,{value:v===''?'':v==='true'})),
           row.kind==='scalar' && field('数值',row.value,value=>edit(i,{value})),
           row.kind==='tensor' && Array.isArray(port.example) && button(`使用示例 ${forwardShape(port.example)}`,()=>edit(i,{shape:forwardShape(port.example)}))))
     }
     const summary=rows.map((row,i)=>h('code',{key:row.name,title:[ports[i].recommendation,ports[i].evidence,formatSource(ports[i].source)].filter(Boolean).join(' · ')},
-      studioForwardSummary(ports[i],row,resolved.inputs?.[i]?.shape,t)))
-    return h('section',{className:'dls-forward'},
-      h('button',{type:'button',className:'dls-forward-line','aria-expanded':open,disabled:!!pending,onClick:()=>expand(!open)},
-        h('strong',null,t('入口输入')),h('span',{className:'dls-forward-summary'},summary.length?summary:t('未解析输入')),
-        h('span',null,t(pending || (open?'收起':status || (error?'查看错误':preview?'查看预检':'填写并预检'))),open?' ▴':' ▾')),
+      studioForwardSummary(ports[i],row,resolved.inputs?.[i]?.shape,t),row.kind==='tensor' && ` · ${{small:'0.01～0.1',randn:'标准正态',zeros:'全零',ones:'全一'}[row.fill]}`))
+    const estimate=inputShapes?`${studioInputBytes(resolved.inputs).toLocaleString()} ${t('字节')}`:''
+    const missing=resolved.error || (!validPath && t('请填写项目外 Python 解释器的绝对路径。'))
+    const interpreterField=()=>h('div',null,field('项目外 PyTorch 解释器',path,v=>change(setPath,v),{ref:interpreterBox,placeholder:t('Python 可执行文件的绝对路径'),className:'dls-forward-path'}),
+      reused && (path===reused?note(t('本会话在此项目中已通过预检')):button('复用上次解释器',()=>change(setPath,reused))))
+    const preflight=()=>button(small?'预检小尺寸输入':'预检输入',()=>submit('preview'),{disabled:!!missing})
+    const withdraw=()=>button('撤回预约',()=>{reset();say('已撤回预约')})
+    if(debug && (debug.active || debug.status!=='idle'))return h(DebugPanel,{debug})
+    return h('section',{className:'dls-forward','data-preparing':debugging&&open},
+      h('div',{className:'dls-forward-head'},
+        h('button',{type:'button',className:'dls-forward-line','aria-expanded':open,disabled:!!pending,onClick:()=>expand(!open)},
+          h('strong',null,t(debugging?'前向调试':early?'提前设置一次前向':ready?'一次前向':'入口输入')),
+          h('span',{className:'dls-forward-summary'},summary.length?summary:t('未解析输入'),estimate && note(estimate)),
+          h('span',null,t(pending || (open?'收起':status || (error?'查看错误':preview?'查看预检':'编辑输入'))),open?' ▴':' ▾')),
+        !open && permit && withdraw(),
+        pending && button('取消',cancel),
+        canDebug && button(debugging?'切回普通前向':'前向调试',()=>switchDebug(!debugging),{className:debugging?'':'dls-primary'}),
+        !open && ready && !debugging && !pending && !permit && !status && h('div',{className:'dls-forward-actions'},
+          missing || preview?button(missing?'补全输入':'查看预检',()=>expand(true)):preflight(),button('跳过',skip))),
+      !open && !status && (error || (ready&&missing)) && h('small',{className:'dls-forward-hint',role:'status'},error || missing),
       open && h('div',{className:'dls-forward-body'},
+        debugging && h('div',{className:'dls-forward-setup',ref:setupBox},
+          h('strong',{role:'status'},t('调试尚未启动'),' · ',t(debug.stopOnEntry?'先停在根模块输入，可从第一层步入':'启动后运行到第一个命中的断点')),
+          debug.breakpoints.length>0&&h(Points,{debug,editing:true,disabled:!!pending}),
+          h('span',null,t(missing||(!preview?'请预检输入，再确认启动。':'请核对下方预检结果。'))),
+          debug.breakpoints.length>0&&h('label',null,h('input',{type:'checkbox',checked:debug.stopOnEntry,disabled:!!pending,
+            onChange:e=>debug.preferEntry(e.target.checked)}),t('从入口单步，保留已设断点'))),
+        debugging && h('fieldset',{disabled:!!pending},interpreterField()),
         note([entry.name,entry.preset?.name,formatSource(entry),entry.reason].filter(Boolean).join(' · ')),
         ...(signature.warnings || []).map((text,i)=>h('p',{key:i},text)),
-        h('fieldset',{disabled:!!pending},...ports.map(portEditor),
-          h('div',null,field('维度绑定',bindings,value=>{retain([]);change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048}),note(t('可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。'))),
+        h('fieldset',{disabled:!!pending},
+          h('div',null,!small && button('建议小尺寸输入',()=>{adopt(false);change(setSmall,true)}),
+            small && note(t('批次优先取 1，序列参考 8，空间轴参考 32，按示例、共享维和整除要求调整。请核对窗口、步长、最小尺寸和掩码语义。')),
+            small && !adopted && !resolved.error && button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)})),
+          ...ports.map(portEditor),
+          h('div',null,field('维度绑定',bindings,value=>{touched.current=true;change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048}),note(t('可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。'))),
           ...Object.keys(params).map(key=>h('div',{key},field(key,params[key],v=>change(setParams,{...params,[key]:v}),{placeholder:t('构造参数，整数或 true / false')}))),
-          h('div',null,field('项目外 PyTorch 解释器',path,v=>change(setPath,v),{placeholder:t('Python 可执行文件的绝对路径'),className:'dls-forward-path'}))),
-        (resolved.error || !validPath) && note(resolved.error || t('请填写项目外 Python 解释器的绝对路径。')),
-        preview && h('div',{className:'dls-forward-preview',ref:resultPanel},h('strong',null,t('预检结果 · 尚未执行')),h('pre',null,preview.summary),
+          !debugging && interpreterField()),
+        estimate && note(`${t('预计合成输入')} ${estimate} · `),missing && note(missing),
+        preview && h('div',{className:'dls-forward-preview',ref:resultPanel},h('strong',null,t(permit?'已预约 · 分析完成后运行一次':'预检结果 · 尚未执行')),h('pre',null,preview.summary),
+          debugging && h('div',null,h('strong',null,t(debug.stopOnEntry?'确认后先停在根模块输入。':'确认后运行到所设断点。')),t(debugLimit)),
+          preview.ticket && note(`${t('有效至')} ${new Date(preview.expires).toLocaleTimeString()}`),
           preview.partial && h('p',null,t('仅部分保护。项目代码可能访问网络或读写文件。仅完全访问会话可对可信入口逐次确认。')),
           !preview.allowed && h('p',{role:'alert'},t('当前权限或保护条件不允许运行。')),
-          preview.partial && preview.allowed && h('label',null,h('input',{type:'checkbox',checked:trust,onChange:e=>accept(e.target.checked)}),t('我信任这个入口，愿意承担本次运行的网络和文件风险'))),
+          preview.partial && preview.allowed && h('label',null,h('input',{type:'checkbox',checked:trust,disabled:!!pending,onChange:e=>permit?reset():accept(e.target.checked && (!debugging || e.isTrusted))}),t('我信任这个入口，愿意承担本次运行的网络和文件风险'))),
         error && h('p',{role:'alert',ref:resultPanel},error),
-        h('div',{className:'dls-forward-actions'},pending?h('progress',{'aria-label':t(pending)}):button('预检输入',()=>submit(false),{disabled:!!resolved.error || !validPath}),
-          pending?button('取消',cancel):preview && button('确认运行一次前向',()=>submit(true),{className:'dls-primary',disabled:!studioForwardGate(preview,trust)}),
-          note(t(pending || status || 'CPU 单线程 · 种子 17 · 合成输入最多 64 MiB · 限时 120 秒')))))
+        h('div',{className:'dls-forward-actions'},pending?h('progress',{'aria-label':t(pending)}):permit?withdraw():preflight(),
+          !pending && !permit && preview && (debugging?button('确认启动一次前向调试',startDebug,{className:'dls-primary',disabled:debug.locked||!studioDebugGate({...debugState,live:live.current})}):
+            button(early?'分析完成后运行一次':'确认运行一次前向',()=>submit(early?'arm':'run'),{className:'dls-primary',disabled:!studioForwardGate(preview,trust)})),
+          !pending && !early && !debugging && button('跳过',skip),
+          note(t(pending || status || (debugging?(missing || (preview?.partial&&!trust?'核对项目后请手动确认信任，再启动调试。':debug.stopOnEntry?'从入口单步 · 等待确认':'运行到断点 · 等待确认')):'CPU 单线程 · 种子 17 · 限时 120 秒 · 64 MiB 仅限制合成输入，不含模型内存'))))))
   }
   return function Forward(props){
     const {graph,displayId}=props, signature=graph?.nodes?.[0]?.signature
-    if(!signature?.entry || !Array.isArray(signature.inputs))return h('div',{className:'dls-forward'},note(t('未解析到入口签名，请重新扫描或使用诊断配置。')))
-    return h(Editor,{...props,signature,key:JSON.stringify([graph.id,graph.revision,displayId])})
+    if(!signature?.entry || !Array.isArray(signature.inputs))return props.debug?.active?h(DebugPanel,{debug:props.debug}):
+      h('div',{className:'dls-forward'},note(t('未解析到入口签名，请重新扫描或使用诊断配置。')))
+    return h(Editor,{...props,signature,key:JSON.stringify([graph.id,graph.revision,props.analysis?.requestId || displayId])})
   }
 }
 
@@ -3909,7 +5439,7 @@ function createStudioColumns(React,api) {
     return 460
   }
   const button=(label,fn,options={})=>h('button',{type:'button',onClick:fn,...options},t(label))
-  return function StudioColumns({platform,main,preview,hasPreview,forwardBusy}) {
+  return function StudioColumns({platform,main,preview,hasPreview,forwardBusy,onModelPane}) {
     const {active,leave}=platform, session=binding.sessionId
     const [mobile,page]=state('model'),[chatWidth,size]=state(savedChatWidth)
     const [width,resize]=state(0)
@@ -3917,6 +5447,12 @@ function createStudioColumns(React,api) {
     const holder=ref(null),chat=ref(null),handle=ref(null)
     const dim=studioPaneWidths(width,chatWidth),mini=dim.compact
     const showModel=!mini||mobile==='model', showChat=!mini||mobile==='chat'
+    layout(()=>{
+      onModelPane(active&&showModel)
+      api.revealConversation=()=>{if(active&&mini)page('chat')}
+      api.modelPaneActive=()=>active&&showModel
+      return ()=>{delete api.revealConversation;delete api.modelPaneActive}
+    },[active,mini,showModel,onModelPane])
     layout(()=>{
       if(!active)return
       const measure=()=>resize(holder.current.getBoundingClientRect().width)
@@ -3946,7 +5482,7 @@ function createStudioColumns(React,api) {
         h('div',{className:'dls-platform-title',title:binding.workspace},h('strong',null,binding.title||t('深度学习工作台')),h('small',null,binding.workspace)),
         button('切换工作区',api.goHome,{disabled:forwardBusy}),
         mini && button('模型',()=>page('model'),{'aria-pressed':showModel}),
-        mini && button('对话',()=>page('chat'),{'aria-pressed':showChat})),
+        mini && button('对话',()=>page('chat'),{'aria-pressed':showChat,disabled:forwardBusy})),
       h('div',{className:'dls-platform-row'},
         h('div',{className:'dls-platform-model',hidden:!showModel},main),
         !mini&&divider(),
@@ -3978,7 +5514,7 @@ function studioOverviewView(graph, display, topic, scopeId, measuredFlow) {
     return {id,scopeId:parent && parent!==root ? parent.id : null}
   }
   const key=JSON.stringify([graph.id,graph.revision,current?.id,topics.indexOf(diagram),scope.id,!!measuredFlow])
-  function shapeFlow(shapes){return diagram ? null : measuredFlow || studioShapeFlow(graph,shapes)}
+  function shapeFlow(shapes){return diagram ? null : measuredFlow || studioDisplayFlow(graph,shapes)}
   function layout(flow,width,selectedId,boundary){
     return studioOverview(diagram || graph,diagram ? diagram.nodes[0].id : scope.id,flow,
       {topic:!!diagram,measured:!!measuredFlow,width,selectedId,
@@ -4229,14 +5765,24 @@ function studioBridge(ctx, binding, signal, translate) {
 
   async function open(runId) {
     if (!/^[a-f0-9]{32}$/.test(runId)) throw new Error('运行编号无效。')
-    const location = await command('open',{runId})
-    if (!/^\.dlstudio\/[a-f0-9]{64}\/[a-f0-9]{32}\/record\.json$/.test(location.path) || location.path.split('/')[2] !== runId) {
+    return readRecord(runId,await command('open',{runId}))
+  }
+
+  async function readRecord(runId,location) {
+    if (!/^\.dlstudio\/[a-f0-9]{64}\/[a-f0-9]{32}\/record\.json$/.test(location?.path) || location.path.split('/')[2] !== runId) {
       throw new Error('诊断记录不属于本次请求。')
     }
     const record = parse(await checkedRead(remote,session,location,signal,recordLimit))
     if (record.runId !== runId) throw new Error('记录与回执不一致。')
     verified.add(record)
     return record
+  }
+
+  async function runSynthetic(action,options){
+    if(!options.ticket)throw new Error('请先检查输入和执行范围。')
+    const receipt=await project(action,options)
+    if(receipt?.synthetic!==true)throw new Error('未收到本次合成前向回执。')
+    return open(receipt.runId)
   }
 
   const assertVerified = record => {
@@ -4247,16 +5793,38 @@ function studioBridge(ctx, binding, signal, translate) {
     context: () => ({connected, connectionError, sessionId:session, workspace:binding?.workspace || ''}),
     createProject: name=>project('createProject',{name}),
     quickPreview:options=>project('quickPreview',options),
-    async quickRun(ticket,trustPartial){
-      if(!ticket)throw new Error('请先检查输入和执行范围。')
-      const receipt=await project('quickRun',{ticket,trustPartial:trustPartial===true})
-      if(!receipt.synthetic)throw new Error('未收到本次合成前向回执。')
-      const record=await open(receipt.runId)
-      return record
+    quickRun:(ticket,trustPartial)=>runSynthetic('quickRun',{ticket,trustPartial:trustPartial===true}),
+    quickArm:(ticket,requestId,trustPartial)=>project('quickArm',{ticket,requestId,trustPartial:trustPartial===true}),
+    quickRevoke:ticket=>project('quickRevoke',{ticket}),
+    quickRunAfter:(ticket,requestId,mode,displayId)=>runSynthetic('quickRunAfter',{ticket,requestId,mode,displayId}),
+    async debugStart(graph,debugId,ticket,trustPartial,points,stopOnEntry=false){
+      const ids=new Map(graph.nodes.map(n=>[n.path,n.id]))
+      const breakpoints=points.map(({path,kind,occurrence})=>{
+        if(!ids.has(path))throw Error('断点模块已变化，请重新选择。')
+        return {moduleId:ids.get(path),kind,occurrence}
+      })
+      const result=await project('debugStart',{model:graph.id,revision:graph.revision,debugId,ticket,trustPartial:trustPartial===true,breakpoints,
+        ...(stopOnEntry===true?{stopOnEntry:true}:{})})
+      if(!result?.started||result.model!==graph.id||result.revision!==graph.revision)throw Error('调试启动回执不匹配。')
+    },
+    debugRead:(debugId,after)=>project('debugRead',{debugId,after}),
+    debugControl:(debugId,step,seq)=>project('debugControl',{debugId,step,seq}),
+    async restoreMeasured(graph,runId){
+      if(!/^[a-f0-9]{32}$/.test(runId))throw new Error('运行编号无效。')
+      return readRecord(runId,await project('restoreMeasured',{model:graph.id,revision:graph.revision,runId}))
     },
     experiments: async()=>dlsExperimentExcerpts(await project('experiments'),row=>checkedRead(remote,session,row,signal,256*1024),signal),
     watchDrawing:fn=>observeStudioDrawing(ctx,session,signal,fn),
-    canvasHint:async()=> (await project('canvasHint')).drawing,
+    canvasHint:async()=>(await project('canvasHint')).drawing,
+    async readDrawing(graph,displayId){
+      const {id:model,revision}=graph
+      const drawing=(await project('readDrawing',{model,revision,displayId}))?.drawing
+      if(!displayId||drawing?.id!==displayId||drawing.model!==model||drawing.revision!==revision||
+          !Array.isArray(drawing.notes)||!Array.isArray(drawing.topics)||!Array.isArray(drawing.shapes)){
+        throw new Error('会话图解与当前入口或版本不匹配，请重新检查。')
+      }
+      return drawing
+    },
     async exportGraph(graph,{shapes,runId,initialTopic=0}={}){
       const displayId=graph.drawing?.id||''
       const report=await project(runId?'exportMeasured':'exportCanvas',{model:graph.id,revision:graph.revision,
@@ -4274,11 +5842,11 @@ function studioBridge(ctx, binding, signal, translate) {
       sourceViews.add(record)
       return {ix,record,graph}
     },
-    async skillsAvailable(){
+    async skillsAvailable(name='algorithm-development'){
       signal.throwIfAborted()
       const result=await remote.skills.list({sessionId:session},signal)
       signal.throwIfAborted()
-      return result?.ok && result.value.skills.some(item=>item.name==='algorithm-development')
+      return result?.ok && result.value.skills.some(item=>item.name===name)
     },
     async loadFile(file) {
       if (!file || !file.size || file.size > recordLimit) throw new Error('请选择不超过 32 MiB 的诊断记录。')
@@ -4415,6 +5983,7 @@ function createWorkbench(React, api) {
       const c = calls.get(id)
       if (event.kind !== 'enter') c.end = i
       if (event.inputs) c.inputs = event.inputs
+      if (event.kind === 'enter' && Array.isArray(event.parameters)) c.parameters = studioParameterRows(event.parameters)
       if (event.outputs) c.outputs = event.outputs
       if (event.source) c.source = event.source
       if (event.error) c.error = event.error
@@ -4690,14 +6259,14 @@ function createWorkbench(React, api) {
         d.available?kv(d.axes.map((a,i)=>[`${i+1} ${a.name}`,a.labels?.join(' · ')||a.size])):hint(t('形状不符或没有对应证据，未应用标签。')))))
   }
 
-  function Review({ record: r, trusted, busy, execute, base, pin, shared, setShared, setReference, visible }) {
+  function Review({ record: r, trusted, busy, execute, base, pin, shared, setShared, setReference, visible, embedded=false }) {
     const ix = memo(() => indexRecord(r), [r])
     const overview=memo(()=>studioReplayOverview(r,ix),[r,ix])
     const [group,showGroup]=state(null),[entry,drill]=state(null)
     const [cursor, seek] = state(()=>r.status==='failed'&&ix.markers.length?ix.markers[0]:r.events.length?0:-1), [module, pick] = state(r.modules[0]?.id)
     const [fx, symbol] = state(null), [page, navigate] = state(overview?'简图':'详细数据流'), [graph, mode] = state('实际传递')
     const [inspector, inspect] = state('属性'), [pinned, fix] = state(null), [marks, mark] = state([])
-    const [left, sizeLeft] = state(206), [right, sizeRight] = state(286), [tree, toggleTree] = state(true), [detail, toggleDetail] = state(false)
+    const [left, sizeLeft] = state(206), [right, sizeRight] = state(286), [tree, toggleTree] = state(!embedded), [detail, toggleDetail] = state(false)
     const events = r.events, event = events[cursor], call = ix.calls.get(event?.callId), m = call?.m || ix.modules.get(module)
     const symbolic = graph === 'FX 符号', active = page === '依赖图' && symbolic ? fx : null
     const summary = memo(() => inspector === '会话引用' && !active && call ? api.summary(r, call.id) : null, [inspector, active, call, r])
@@ -4744,11 +6313,12 @@ function createWorkbench(React, api) {
         m.instances.length > 1 && h('select', { value: call?.id ?? '', 'aria-label': t('选择具体调用'), onChange: e => go(ix.calls.get(Number(e.target.value))?.first) },
           h('option', { value: '', disabled: true }, t('多次调用，请选择')), m.instances.map(c => h('option', { key: c.id, value: c.id }, `#${c.id} · ${t('次序')} ${c.occurrence}`))),
         btn('查看源码', () => switchPage('源码'))),
-      !call ? hint(t(m?.instances.length ? '请指定调用以查看张量。' : '没有可核实的调用事件。')) : div('group',
+      !call ? hint(t(m?.instances.length ? '请指定调用以查看张量。' : '本次记录未覆盖该模块。')) : div('group',
         div('tools', h('strong', null, `${t('调用')} #${call.id}`), btn(pinned === call ? '取消固定' : '固定调用', () => fix(pinned === call ? null : call)), pinned && btn('对照', () => navigate('对照'))),
         call.error && div('warn', call.error), call.end == null && hint(t('未记录退出事件')),
         ix.markers.includes(cursor) && div('warn',`${t('异常事件')} #${event.seq} · ${label(event.kind)} · ${t('仅表示已观测范围')}`),
         links('父调用', call.parent ? [call.parent] : []), links('已知上游', call.up), links('已知下游', call.down),
+        call.parameters?.length>0 && div('group',h('strong',null,t('实测参数')),archParameters(call).map((label,i)=>h('code',{key:i},label))),
         tensors('输入', call.inputs), tensors('输出', call.outputs), hint(t('显示整次调用的已有证据。推理未采集梯度。'))))
     }
     function panel() {
@@ -4834,6 +6404,7 @@ function createWorkbench(React, api) {
     const [opened, update] = state(null), [base, pin] = state(null), [history, list] = state(null)
     const [project,showProject]=state(connected && !['diagnostic','history'].includes(api.binding.mode))
     const [forwardBusy,onPending]=state(false)
+    const [modelPane,onModelPane]=state(false)
     const [sourceRecord,useRecord]=state(null)
     const [skill,draft]=state('正在准备技能草稿…')
     const [created,showCreated]=state(api.binding.created)
@@ -4926,8 +6497,10 @@ function createWorkbench(React, api) {
       notice && h('div', { role: 'status', className: notice.error ? 'dls-warn' : 'dls-ok' }, notice.text, btn('关闭', () => notify(null))),
       history && div('history', div('bar', h('strong', null, t('会话历史')), btn('关闭', () => list(null))), !history.length && hint(t('此会话还没有诊断记录。')),
         history.map(x => btn(`${x.createdAt} · ${x.synthetic?t('合成前向')+' · ':''}${label(x.status)} · ${x.runId}`, () => execute('正在读取记录', async () => open(await api.open(x.runId), false,x.synthetic)), { key: x.runId, disabled: !!busy||forwardBusy }))),
-      connected && h(api.panelBoundary,null,h(ProjectModels,{visible:project && !!platform?.active,setReference:changeReference,onRecord:useRecord,
-        forwardBusy,onPending,onForward:(record,graph)=>{notify(null);open(record,false,true,graph)},diagnose:()=>projectMode(false)})),
+      connected && h(api.panelBoundary,null,h(ProjectModels,{visible:project && !!platform?.active,modelPane,setReference:changeReference,onRecord:useRecord,
+        forwardBusy,onPending,diagnose:()=>projectMode(false),
+        renderMeasured:record=>h(Review,{key:record.runId,record,trusted:true,embedded:true,busy,execute,base,pin,shared,setShared,
+          setReference:changeReference,visible:project&&!!platform?.active})})),
       !project && setup && div('welcome', div('intro', h('small', null, t('本地推理诊断')), h('h2', null, t('从一次前向推理开始')), hint(t('检查模型层级、追踪张量传递，逐步回放已记录的调用。')),
         !connected && div('warn', connectionError || t('请在上方选择项目会话。未绑定时可导入记录并在本地回放。')),
         h('details',null,h('summary',null,t('快速开始与最小适配示例')),
@@ -4960,7 +6533,7 @@ function createWorkbench(React, api) {
     const doc=project?sourceRecord:r
     const hasPreview=!!(reference && doc && reference.runId===doc.runId && (project||!setup))
     const previewCard=h(ReferenceCard,{record:doc,reference,clear:()=>changeReference(null),trusted:project||!opened?.local,busy:!!busy,execute,current})
-    return h(StudioColumns,{platform,main,preview:previewCard,hasPreview,forwardBusy})
+    return h(StudioColumns,{platform,main,preview:previewCard,hasPreview,forwardBusy,onModelPane})
   }
 }
 
@@ -5053,6 +6626,6 @@ function studioClient(React, css, copies) {
   }
 }
 
-    return studioClient(require('react'),".dls-frame { display:flex; flex-direction:column; width:100%; height:100%; min-height:0; }\n.dls-session { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 14px; font-size:12px; color:var(--dsw-alias-label-secondary,GrayText); border-bottom:1px solid var(--dsw-alias-border-l1,ButtonBorder); }\n.dls-session select { min-width:128px; max-width:48%; padding:4px; color:var(--dsw-alias-label-primary,CanvasText); background:var(--dsw-alias-bg-layer-1,Canvas); border:1px solid var(--dsw-alias-border-l2,ButtonBorder);border-radius:5px; }\n.dls-session small { margin-left:auto; font-size:12px; }\n.dls-desktop {\n  --dls-bg: var(--dsw-alias-bg-base, Canvas);\n  --dls-surface: var(--dsw-alias-bg-layer-1, Canvas);\n  --dls-fill: var(--dsw-alias-bg-layer-2, ButtonFace);\n  --dls-ink: var(--dsw-alias-label-primary, CanvasText);\n  --dls-muted: var(--dsw-alias-label-secondary, GrayText);\n  --dls-line: var(--dsw-alias-border-l1, ButtonBorder);\n  --dls-stroke: var(--dsw-alias-border-l2, ButtonBorder);\n  --dls-brand: var(--dsw-alias-brand-primary, LinkText);\n  --dls-error: var(--dsw-alias-state-error-primary, MarkText);\n  --dls-success: var(--dsw-alias-state-success-primary, CanvasText);\n  --dls-accent: color-mix(in srgb, var(--dls-brand) 11%, var(--dls-surface));\n  --dls-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;\n  display:flex; flex:1 1 0; overflow:hidden; min-height:0; min-width:0;\n  color:var(--dls-ink); background:var(--dls-bg);\n  container: dls-layout / inline-size;\n}\n.dls-desktop:fullscreen { width:100vw; height:100vh; }\n.dls-desktop > .dls-root { flex:1 1 0; }\n.dls-model-stage {display:flex; flex:1; min-height:0; min-width:0; position:relative;overflow:hidden;}\n.dls-ai-dock {\n  display:flex;flex-direction:column;flex:0 0 clamp(320px,var(--dls-dock-width),43%);\n  min-width:0;min-height:0;overflow:hidden;background:var(--dls-surface);\n  border-left:1px solid var(--dls-line);\n}\n.dls-desktop > .dls-ai-dock[hidden] {display:none}\n.dls-ai-header {display:flex; align-items:center; justify-content:space-between; padding:14px 16px; font-size:14px;}\n.dls-ai-header small,.dls-ref-card small,.dls-ref-empty {font-size:12px;color:var(--dls-muted)}\n.dls-ref-empty {padding:0 16px 14px;border-bottom:1px solid var(--dls-line)}\n.dls-ref-card {margin:0 12px 10px;border:1px solid var(--dls-line);background:var(--dls-bg);border-radius:12px; padding:10px 12px;max-height:38%;overflow:auto;font-size:12px;flex-shrink:0;}\n.dls-ref-title,.dls-ref-tools {display:flex;align-items:center;gap:9px;}\n.dls-ref-title span {font:12px/1.55 var(--dls-mono);flex:1;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:var(--dls-muted)}\n.dls-ref-title strong {flex:none;color:var(--dls-brand)}\n.dls-ref-tools {justify-content:space-between;flex-wrap:wrap}\n.dls-ref-card > pre {max-height:5.1em; overflow:auto; margin:9px 0; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; font:12px/1.6 var(--dls-mono);}\n.dls-ref-card > pre.is-open {max-height:18em}\n.dls-ref-card button {color:inherit;cursor:pointer; background:transparent; padding:4px 6px; font:inherit; border:0;border-radius:6px}\n.dls-ref-card button:hover {background:var(--dls-fill)}\n.dls-ref-card button.dls-add-quote {color:var(--dls-brand);border:1px solid var(--dls-line);background:var(--dls-accent);font-weight:600;padding:6px 11px;}\n.dls-ref-card button:disabled {opacity:.52;cursor:default}\n.dls-dock-resize {padding:0;flex:none;width:5px;cursor:col-resize;touch-action:none;background:var(--dls-surface);border:0;border-left:1px solid var(--dls-line)}\n.dls-dock-resize:hover,.dls-dock-resize:focus-visible {background:var(--dls-brand)}\n@container dls-layout (max-width: 990px) {\n  .dls-ai-dock {flex-basis: min(42%,380px)}\n}\n@container dls-layout (max-width: 740px) {\n  .dls-desktop > .dls-root {flex:1 0 56%;width:100%;}\n  .dls-ai-dock {flex:1 1 44%;width:100%;border-left:0;border-top:1px solid var(--dls-line)}\n  .dls-dock-resize {display:none}\n}\n.dls-frame {container:dls-shell / inline-size;}\n@container dls-shell (max-width: 740px) { .dls-desktop {flex-direction:column;} }\n.dls-root {\n  container: studio / inline-size;\n  display: flex;\n  flex-direction: column;\n  width: 100%; height: 100%; min-height: 0; min-width: 0;\n  overflow: auto;\n  background: var(--dls-bg); color: var(--dls-ink);\n  font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;\n  accent-color: var(--dls-brand);\n}\n.dls-root *, .dls-root { box-sizing: border-box; }\n.dls-root [hidden] { display: none; }\n.dls-root :is(button, input, select) {\n  font: inherit; color: inherit; min-width: 0; min-height: 30px;\n  border: 1px solid var(--dls-line); border-radius: 7px;\n  background: var(--dls-surface); padding: 4px 10px;\n}\n.dls-root button, .dls-root summary { cursor: pointer; }\n.dls-root button:hover:enabled, .dls-root summary:hover { background: var(--dls-fill); }\n.dls-root button:disabled, .dls-root input:disabled { opacity: .48; cursor: default; }\n.dls-root :focus-visible { outline: 2px solid var(--dls-brand); outline-offset: -2px; }\n.dls-root button.dls-primary, .dls-root button[aria-pressed=true] {\n  background: var(--dls-accent); color: var(--dls-brand);\n  border-color: color-mix(in srgb, var(--dls-brand) 45%, transparent); font-weight: 600;\n}\n.dls-root button.dls-primary:hover:enabled { background: color-mix(in srgb, var(--dls-brand) 19%, var(--dls-surface)); }\n.dls-root :is(input:not([type=range]), select) { width: 100%; background: var(--dls-bg); border-color: var(--dls-stroke); }\n.dls-root .dls-tools input[type=search] { flex: 1 1 100px; }\n.dls-root .dls-tree > input[type=search] { flex: 0 0 32px; height: 32px; }\n.dls-root input[type=range] { flex: 1 1 100px; padding: 0; border: 0; cursor: pointer; }\n.dls-root progress { flex: 1; height: 6px; }\n.dls-root label { display: grid; gap: 5px; font-weight: 500; }\n.dls-root label input { font: 13px/1.6 var(--dls-mono); padding: 8px 11px; }\n.dls-root small, .dls-hint, .dls-root dt { color: var(--dls-muted); font-size: 12px; }\n.dls-root p, .dls-root dl, .dls-root pre, .dls-root h2 { margin: 0; }\n.dls-root :is(p, li, dd, code, summary, strong, pre, button) { overflow-wrap: anywhere; }\n.dls-root pre, .dls-root code { font: 12px/1.65 var(--dls-mono); }\n.dls-root pre { padding: 12px; background: var(--dls-bg); border: 1px solid var(--dls-line); border-radius: 8px; white-space: pre-wrap; overflow: auto; }\n.dls-root dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding-block: 4px; border-bottom: 1px solid var(--dls-line); }\n.dls-root dt { flex-shrink: 0; }\n.dls-root dd { margin: 0; text-align: right; font: 12px/1.6 var(--dls-mono); }\n.dls-tools, .dls-header, .dls-bar, .dls-tabs, .dls-identity, .dls-status, .dls-zoom { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.dls-header, .dls-bar, .dls-status, .dls-playback, .dls-root > .dls-tools { background: var(--dls-surface); border-bottom: 1px solid var(--dls-line); padding: 8px 14px; }\n.dls-header, .dls-bar { justify-content: space-between; }\n.dls-header { padding-block: 12px; }\n.dls-identity { gap: 12px; flex-wrap: nowrap; min-width: 0; }\n.dls-identity svg, .dls-intro > small { color: var(--dls-brand); }\n.dls-name { display: grid; min-width: 0; font-size: 15px; }\n.dls-name small, .dls-status span, .dls-row button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36cqw; }\n.dls-status { font-size: 12px; color: var(--dls-muted); gap: 6px 16px; }\n.dls-alert, .dls-root b { color: var(--dls-error); }\n.dls-good { color: var(--dls-success); }\n.dls-ok, .dls-warn { display: flex; align-items: center; gap: 12px; justify-content: space-between; overflow-wrap: anywhere; white-space: pre-wrap; padding: 10px 14px; background: var(--dls-accent); }\n.dls-warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, Mark) 12%, var(--dls-surface)); }\n.dls-root > :is(.dls-ok,.dls-warn), .dls-record > .dls-warn { max-height: 130px; overflow: auto; flex-shrink: 0; }\n.dls-root > :is(.dls-ok,.dls-warn) button { flex-shrink: 0; }\n.dls-history { display: grid; padding: 0 12px 12px; background: var(--dls-surface); gap: 4px; max-height: 35%; overflow: auto; flex: none; }\n.dls-history button { text-align: left; }\n.dls-welcome, .dls-canvas { background: radial-gradient(var(--dls-line) .9px, transparent 1px) 0 0 / 19px 19px, var(--dls-bg); }\n.dls-welcome { display: flex; overflow: auto; flex: 1 0 280px; padding: clamp(12px, 4cqw, 52px); }\n.dls-intro { width: min(100%, 640px); min-width: 0; margin: auto; padding: clamp(16px, 4cqw, 36px); border-radius: 16px; border: 1px solid var(--dls-line); background: var(--dls-surface); }\n.dls-intro > small { font-weight: 600; letter-spacing: .12em; }\n.dls-intro h2 { margin-block: 8px; font-size: 23px; font-weight: 600; }\n.dls-intro > .dls-group, .dls-intro > .dls-warn { border-top: 1px solid var(--dls-line); padding-top: 18px; margin-top: 18px; gap: 14px; }\n.dls-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }\n.dls-record, .dls-review, .dls-center, .dls-tree, .dls-inspector, .dls-plot, .dls-graph, .dls-trace {\n  display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1;\n}\n.dls-record { flex: 1 0 460px; }\n.dls-panes { display: flex; min-height: 0; flex: 1; overflow: auto; background: var(--dls-surface); }\n.dls-tree { flex: 0 0 min(var(--dls-left), 27%); padding: 10px; gap: 10px; }\n.dls-tree > .dls-tools { font-size: 12px; }\n.dls-tree > .dls-tools strong { margin-right: auto; }\n.dls-root .dls-tree button { font-size: 12px; padding: 3px 6px; border: 0; min-height: 26px; background: transparent; }\n.dls-row { display: flex; align-items: center; border-radius: 6px; }\n.dls-row[data-active=true], .dls-code span[data-active=true] { background: var(--dls-accent); color: var(--dls-brand); }\n.dls-row button:first-child, .dls-indent { flex: 0 0 22px; }\n.dls-row button:last-child { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 5px; font-family: var(--dls-mono); }\n.dls-root .dls-grip { flex: 0 0 5px; cursor: col-resize; border: 0; border-radius: 0; padding: 0; touch-action: none; background: linear-gradient(to right, transparent 2px, var(--dls-line) 2px 3px, transparent 3px); }\n.dls-root .dls-grip:hover:enabled { background: var(--dls-brand); }\n.dls-center { min-width: 276px; }\n.dls-center > .dls-scroll { padding: 14px; }\n.dls-inspector { flex: 0 0 min(var(--dls-right), 33%); padding: 10px 12px; gap: 10px; }\n.dls-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }\n.dls-tabs { gap: 2px; }\n.dls-tabs button { background: transparent; border-color: transparent; }\n.dls-scroll > .dls-tabs { margin-bottom: 12px; }\n.dls-plot > .dls-tools, .dls-graph > .dls-tools, .dls-trace > .dls-tools { padding: 8px 12px; }\n.dls-plot > .dls-hint, .dls-graph > .dls-hint { padding: 3px 12px; max-height: 60px; overflow: auto; }\n.dls-canvas { flex: 1; position: relative; min-height: 130px; overflow: hidden; border-block: 1px solid var(--dls-line); }\n.dls-canvas svg { position: absolute; inset: 0; touch-action: none; user-select: none; cursor: grab; }\n.dls-canvas svg:active { cursor: grabbing; }\n.dls-edge { fill: none; stroke: var(--dls-muted); stroke-width: 1.4; }\n.dls-edge[data-lit=true] { stroke: var(--dls-brand); stroke-width: 2.2; }\n.dls-node { cursor: pointer; }\n.dls-node rect { fill: var(--dls-surface); stroke: var(--dls-stroke); stroke-width: 1.5; }\n.dls-node text { fill: var(--dls-ink); font: 600 13px var(--dls-mono); }\n.dls-node text:last-child { fill: var(--dls-muted); font: 11px var(--dls-mono); }\n.dls-node:is(:hover, :focus-visible, [aria-pressed=true]) rect { fill: var(--dls-accent); stroke: var(--dls-brand); stroke-width: 2.4; }\n.dls-node[data-alert=true] rect { stroke: var(--dls-error); }\n.dls-zoom { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 100%; border: 1px solid var(--dls-line); border-radius: 10px; padding: 3px; background: var(--dls-surface); font-size: 12px; }\n.dls-zoom button { border: 0; }\n.dls-empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 20px; color: var(--dls-muted); pointer-events: none; }\n.dls-empty button { pointer-events: auto; margin-top: 10px; }\n.dls-trace .dls-scroll button { width: 100%; display: flex; text-align: left; align-items: baseline; gap: 10px; border: 0; border-bottom: 1px solid var(--dls-line); border-radius: 0; }\n.dls-trace button span { flex: 1; font-family: var(--dls-mono); }\n.dls-trace button small { min-width: 34px; }\n.dls-playback { display: grid; gap: 6px; border-top: 1px solid var(--dls-line); font-size: 12px; color: var(--dls-muted); }\n.dls-playback button, .dls-playback strong { color: var(--dls-ink); }\n.dls-tensor { border: 1px solid var(--dls-line); border-radius: 8px; padding: 9px; }\n.dls-tensor > summary { font: 12px/1.6 var(--dls-mono); }\n.dls-tensor > * + * { margin-top: 8px; }\n.dls-stats dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); column-gap: 10px; }\n.dls-code span { display: block; white-space: pre; min-width: max-content; }\n.dls-code small { display: inline-block; width: 5ch; margin-right: 2ch; text-align: right; }\n.dls-pair { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr)); }\n.dls-pair section { min-width: 0; }\n@container studio (max-width: 920px) {\n  .dls-header,.dls-bar {gap:6px}\n  .dls-header .dls-tools {gap:4px}\n  .dls-header .dls-tools button {font-size:12px;padding:3px 6px;}\n  .dls-header .dls-identity {display:none;}\n  .dls-status span:first-of-type {max-width:120px;}\n  .dls-tree {flex-basis:160px;}\n}\n@container studio (max-width: 640px) {\n  .dls-panes { display: grid; grid-template-columns: 1fr; align-content: start; }\n  .dls-root .dls-grip { display: none; }\n  .dls-tree { max-height: 220px; border-bottom: 1px solid var(--dls-line); }\n  .dls-center { min-height: 410px; min-width: 0; max-height: 600px; }\n  .dls-inspector { border-top: 1px solid var(--dls-line); max-height: 550px; }\n  .dls-root .dls-tabs button, .dls-playback button, .dls-bar button { padding-inline: 6px; }\n  .dls-header, .dls-bar, .dls-playback { padding: 6px; }\n  .dls-record { flex-basis: 650px; }\n  .dls-name small, .dls-status span, .dls-row button span { max-width: 68cqw; }\n}\n\n.dls-formula {\n  width: 100%; min-width: 0; padding: 12px;\n  background: var(--dls-surface); color: var(--dls-ink);\n  border: 1px dashed var(--dls-brand); border-radius: 10px;\n  font-size: 13px; line-height: 1.55; text-align: left; white-space: normal;\n  overflow-wrap: anywhere; user-select: text;\n}\n.dls-formula .dls-formula-heading {\n  display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  font-size: 14px;\n}\n.dls-formula .dls-formula-heading button {\n  flex: none; width: 30px; padding: 0; font-size: 18px; line-height: 1;\n}\n.dls-formula .dls-formula-source { color: var(--dls-brand); font-size: 12px; }\n.dls-formula .dls-formula-equations {\n  display: grid; grid-template-columns: minmax(max-content, 1fr); gap: 8px;\n  margin: 9px 0; padding: 12px 8px; overflow-x: auto;\n  background: var(--dls-accent); border-radius: 7px;\n}\n.dls-formula math {\n  font-family: 'Cambria Math', 'STIX Two Math', math;\n  font-size: 17px; text-transform: none; letter-spacing: normal;\n}\n.dls-formula p { color: var(--dls-muted); font-size: 12px; line-height: 1.65; }\n.dls-formula .dls-formula-params {\n  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; font-size: 12px;\n}\n.dls-formula .dls-formula-params span {\n  padding: 2px 6px; border-radius: 5px; background: var(--dls-fill);\n}\n\n.dls-arch {\n  --wire: color-mix(in srgb, var(--dls-ink) 72%, var(--dls-bg));\n  --arch-selected:#ffb51b; --arch-linked:#28def2; --arch-active-ink:#102034;\n  --arch-route:light-dark(#c43c00,#ff942e);\n  display:flex; flex:1; flex-direction:column; min-height:180px; min-width:0;\n  overflow:hidden; color:var(--dls-ink); background:var(--dls-surface);\n}\n.dls-arch .arch-tools, .dls-arch .arch-key {\n  display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:6px 10px;\n  font-size:12px; color:var(--dls-muted);\n}\n.dls-arch .arch-tools button { padding:3px 8px; min-height:27px; color:var(--dls-ink); font-size:12px; }\n.dls-arch .arch-tools button:first-child, .dls-arch .arch-tools button:nth-child(3) { font-size:16px; width:28px; padding:0; line-height:1; }\n.dls-arch .arch-tools span { min-width:39px; text-align:center; font-variant-numeric:tabular-nums; }\n.dls-arch .arch-static { color:var(--dls-brand); border:1px solid var(--dls-line); border-radius:6px; padding:3px 7px; font-weight:600; }\n.dls-arch .arch-tools .arch-location { font:12px var(--dls-mono); margin-left:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1; }\n.dls-arch .arch-flow { min-height:0; max-height:40%; overflow:auto; color:var(--dls-muted); font-size:12px; }\n.dls-arch .arch-actions, .dls-arch .arch-steps { display:flex; align-items:center; gap:6px; padding:0 10px 6px; }\n.dls-arch .arch-actions { flex-wrap:wrap; }\n.dls-arch .arch-table { margin:0 10px 6px; color:var(--dls-ink); }\n.dls-arch .arch-table table { width:100%; border-collapse:collapse; font-size:12px; }\n.dls-arch .arch-table :is(th,td) { padding:4px 6px; text-align:left; vertical-align:top; border-bottom:1px solid var(--dls-line); overflow-wrap:anywhere; }\n.dls-arch .arch-table thead th { position:sticky; top:0; background:var(--dls-surface); }\n.dls-arch .arch-table button { max-width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; }\n.dls-arch .arch-table span { color:var(--dls-muted); }\n.dls-arch .arch-table code { font:12px var(--dls-mono); }\n.dls-arch .arch-table [data-selected=true] { background:color-mix(in srgb,var(--dls-brand) 10%,transparent); }\n.dls-arch .arch-actions code { min-width:60px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--dls-brand); }\n.dls-arch .arch-flow :is(button,select) { min-height:27px; font-size:12px; padding:3px 8px; color:var(--dls-ink); }\n.dls-arch .arch-actions select { max-width:min(100%,250px); background:var(--dls-bg); border:1px solid var(--dls-line); border-radius:6px; }\n.dls-arch .arch-actions input.arch-shape-hint { width:166px; min-height:27px; padding:3px 8px; font-size:12px; }\n.dls-arch .arch-actions [aria-invalid=true] { border-color:var(--dls-error); }\n.dls-arch .arch-actions [role=alert] { color:var(--dls-error); }\n.dls-arch .arch-steps { overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin; }\n.dls-arch .arch-step { display:flex; align-items:center; gap:4px; flex:none; }\n.dls-arch .arch-step button:first-child { display:grid; gap:2px; text-align:left; max-width:310px; white-space:nowrap; }\n.dls-arch .arch-step :is(strong,span) { overflow:hidden; text-overflow:ellipsis; }\n.dls-arch .arch-step span { font:11px var(--dls-mono); }\n.dls-arch .arch-step [aria-current=step] { border-color:var(--dls-brand); color:var(--dls-brand); }\n.dls-arch .arch-gaps { padding:0 10px 6px; overflow:auto; overflow-wrap:anywhere; max-height:7em; }\n.dls-arch .arch-gaps summary { cursor:pointer; }\n.dls-arch .arch-card[data-related=false] > .arch-pick:not(:hover,:focus-visible,[aria-pressed=true]) { opacity:.62; }\n.dls-arch .arch-area {\n  position:relative; flex:1; min-height:0; overflow:hidden; border-block:1px solid var(--dls-line);\n  background:radial-gradient(color-mix(in srgb,var(--dls-ink) 10%,transparent) .8px,transparent 1px) 0 0 / 20px 20px,var(--dls-bg);\n}\n.dls-arch .arch-svg { position:absolute; inset:0; user-select:none; touch-action:none; cursor:grab; }\n.dls-arch .arch-svg:active { cursor:grabbing; }\n.dls-arch [data-tone=sky] { --paper:#d8ecff; --rim:#537da9; }\n.dls-arch [data-tone=peach] { --paper:#ffdfc4; --rim:#b37446; }\n.dls-arch [data-tone=mint] { --paper:#cef3e5; --rim:#458a7c; }\n.dls-arch [data-tone=gold] { --paper:#fff0b9; --rim:#ad8430; }\n.dls-arch [data-tone=lilac] { --paper:#e7e0ff; --rim:#8169b3; }\n.dls-arch [data-tone=rose] { --paper:#ffe0e8; --rim:#b65d7c; }\n.dls-arch .arch-pill { fill:#fff;fill-opacity:.74;stroke:var(--rim);stroke-opacity:.58;stroke-width:1; }\n.dls-arch .arch-svg .arch-count { font:700 13px var(--dls-mono); }\n.dls-arch .arch-echo {fill:var(--paper);opacity:.45;stroke:var(--rim);stroke-width:1.6;}\n.dls-arch .arch-svg .arch-op {font-size:16px;font-weight:650;}\n.dls-arch .arch-svg .arch-disclosure {font:600 23px var(--dls-mono);}\n.dls-arch .arch-svg .arch-note {fill:var(--dls-ink);font-size:12px;font-weight:500;}\n.dls-arch .arch-svg .arch-variable {fill:var(--dls-ink);font:italic 15px Georgia,serif;}\n.dls-arch .arch-wires .arch-link { stroke-dasharray:6 3; stroke-width:1.9; }\n.dls-arch .arch-attention-title:hover .arch-body {fill:#f1ecff;}\n.dls-arch .arch-link { stroke:var(--wire); fill:none; stroke-width:1.65; stroke-linejoin:round; }\n.dls-arch .arch-link[data-conditional=true] { stroke-dasharray:1 5; stroke-linecap:round; stroke-width:2.2; }\n.dls-arch .arch-head { fill:var(--wire); }\n.dls-arch .arch-link[data-lit=true] { stroke:var(--arch-route); stroke-width:3.8; stroke-linecap:round; }\n.dls-arch .arch-link[data-lit=true][data-conditional=true] { stroke-dasharray:2 6; }\n.dls-arch .arch-head[data-lit=true] { fill:var(--arch-route); }\n.dls-arch .arch-frame { fill:color-mix(in srgb,var(--paper) 9%,var(--dls-surface)); stroke:var(--rim); stroke-dasharray:5 4; stroke-width:1.7; }\n.dls-arch .arch-svg [role=button] { cursor:pointer; outline:none; }\n.dls-arch .arch-body, .dls-arch .arch-end rect { fill:var(--paper); stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-pick[data-alert=true] .arch-body { stroke:var(--dls-error); stroke-width:3; }\n.dls-arch .arch-pick[data-containing=true] .arch-body { stroke:var(--dls-brand); stroke-width:3; stroke-dasharray:7 3; }\n.dls-arch .arch-svg [role=button]:is(:hover,:focus-visible,[aria-pressed=true]) > rect {\n  stroke:var(--dls-brand); stroke-width:3; filter:drop-shadow(0 2px 4px color-mix(in srgb,var(--dls-brand) 30%,transparent));\n}\n.dls-arch .arch-svg [role=button]:focus-visible > rect { stroke-dasharray:6 3; }\n.dls-arch .arch-svg text { pointer-events:none; fill:#192940; font-size:13px; }\n.dls-arch .arch-svg .arch-title { font-size:17px; font-weight:680; letter-spacing:.05px; }\n.dls-arch .arch-svg .arch-caption { fill:#41526a; font:12px var(--dls-mono); }\n.dls-arch .arch-svg .arch-detail { fill:#31445e; font-size:12px; font-weight:600; }\n.dls-arch .arch-svg .arch-port-title { font-size:12px; font-weight:650; fill:#42536b; }\n.dls-arch .arch-svg .arch-shape { font:600 13px var(--dls-mono); }\n.dls-arch .arch-svg .arch-fn { font:italic 700 20px Georgia,serif; }\n.dls-arch .arch-ports circle { fill:white; stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-toggle rect { fill:#ffffffc9; stroke:var(--rim); stroke-width:1.2; }\n.dls-arch .arch-toggle path { fill:none; stroke:#192940; stroke-width:2; stroke-linecap:round; }\n/* A semantic fill replaces each category colour. Scope to the immediate\n   header, otherwise a selected container would tint every nested child. */\n.dls-arch [data-flow=linked] { --paper:var(--arch-linked); --rim:#006e83; }\n.dls-arch [data-flow=selected] { --paper:var(--arch-selected); --rim:#a53b00; }\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) > :is(.arch-body,rect:not([class])) {\n  fill:var(--paper); stroke:var(--rim); stroke-width:2.6; filter:none;\n}\n.dls-arch .arch-svg :is(.arch-card[data-flow=selected]>.arch-pick,.arch-end[data-flow=selected],.arch-part[data-flow=selected]) > :is(.arch-body,rect:not([class])) {\n  stroke-width:4; stroke:var(--rim); filter:drop-shadow(0 0 2px var(--arch-selected));\n}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-frame {stroke:var(--paper); stroke-width:3;}\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) text {fill:var(--arch-active-ink);}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-pick[data-alert=true] > .arch-body {stroke:var(--dls-error);stroke-width:4;stroke-dasharray:8 3;}\n.dls-arch .arch-svg [data-flow] > .arch-pick:focus-visible > .arch-body,\n.dls-arch .arch-svg [data-flow]:focus-visible > rect {stroke-dasharray:6 3;}\n.dls-arch .arch-swatch::before {content:'';display:inline-block;vertical-align:-1px;width:12px;height:10px;margin-right:5px;border:1px solid var(--rim);border-radius:3px;background:var(--paper);}\n.dls-arch .arch-key { gap:4px 14px; font-size:11px; }\n.dls-arch .arch-key span:last-child { margin-left:auto; }\n.dls-arch .arch-none { position:absolute; inset:0; display:grid; place-content:center; color:var(--dls-muted); pointer-events:none; }\n.dls-arch .arch-formula {\n  position:absolute; top:8px; right:8px; width:min(390px,100% - 16px); max-height:calc(100% - 16px);\n  overflow:auto; overscroll-behavior:contain; border:1px solid var(--dls-stroke); border-radius:12px;\n  background:var(--dls-surface); box-shadow:0 8px 32px #0002;\n}\n.dls-arch .arch-area { container: archviewport / inline-size; }\n@container archviewport (max-width:1150px) {\n  .dls-arch .arch-formula {width:min(330px,100% - 16px);max-height:45%;}\n}\n@container archviewport (max-width:670px) {\n  .dls-arch .arch-formula {width:calc(100% - 16px);top:auto;bottom:8px;max-height:38%;}\n}\n\n.dls-codeview {\n  display: flex; flex-direction: column; gap: 9px; min-width: 0;\n  color: var(--dls-ink); background: var(--dls-bg);\n}\n.dls-codeview-bar, .dls-codeview-related {\n  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;\n  color: var(--dls-muted); font-size: 12px;\n}\n.dls-codeview-bar code { color: var(--dls-ink); margin-right: auto; }\n.dls-codeview-bar small { font: 11px var(--dls-mono); color: var(--dls-success); }\n.dls-codeview-bar label { min-width: 0; }\n.dls-codeview [role=alert] { color: var(--dls-error); overflow-wrap: anywhere; }\n.dls-codeview-related { max-height: 82px; overflow: auto; flex: none; }\n.dls-codeview-editor { flex: 1 0 270px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }\n.dls-codeview-editor [role=status] { margin-left: auto; }\n.dls-codeview-viewport {\n  position: relative; display: flex; align-items: flex-start; flex: 1 1 0; min-height: 0;\n  overflow: auto; overscroll-behavior: contain; border-radius: 8px; border: 1px solid var(--dls-stroke);\n  --dls-code-height: 23px; --dls-code-surface: #121923;\n  --dls-code-target: color-mix(in srgb, var(--dls-brand) 19%, #1d2b40);\n  background: var(--dls-code-surface); color: #dce5f0; direction: ltr;\n  font: 13px/var(--dls-code-height) var(--dls-mono); font-variant-ligatures: none;\n}\n.dls-codeview-gutter {\n  position: sticky; left: 0; z-index: 1; flex: none; min-width: 5ch; padding-block: 8px;\n  background: #17212e; border-right: 1px solid #304156; user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button {\n  display: block; width: 100%; text-align: right; padding: 0 10px; min-height: 0;\n  height: var(--dls-code-height); white-space: nowrap; font: inherit; border: 0; border-radius: 0;\n  color: #97abc2; background: transparent; user-select: none; -webkit-user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button[data-target=true], .dls-codeview-text [data-target=true] { background: var(--dls-code-target); color: #fff; }\n.dls-codeview .dls-codeview-gutter button[data-target=true] { box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview .dls-codeview-gutter button:hover:enabled,\n.dls-codeview .dls-codeview-gutter button[aria-pressed=true] { color: #fff; background: #31577d; }\n.dls-codeview-text { flex: none; width: max-content; min-width: calc(100% - 5ch); padding-block: 8px; }\n.dls-codeview-text, .dls-codeview-text * {\n  -webkit-user-select: text !important; user-select: text !important; cursor: text;\n  white-space: pre; tab-size: 4;\n}\n.dls-codeview-text [data-line] { height: var(--dls-code-height); padding-inline: 14px 28px; }\n.dls-codeview-text [data-selected=true] { background: #203d5c; box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview-text ::selection { color: #fff; background: #315d90; }\n.dls-codeview-text [data-token=keyword] { color: #d4a6ff; font-weight: 600; }\n.dls-codeview-text [data-token=comment] { color: #91a6b7; font-style: italic; }\n.dls-codeview-text [data-token=string] { color: #a9daa0; }\n.dls-codeview-text [data-token=definition] { color: #83ccff; font-weight: 600; }\n.dls-codeview-text [data-token=call] { color: #94c8ff; }\n.dls-codeview-text [data-token=decorator], .dls-codeview-text [data-token=builtin] { color: #ffd68f; }\n.dls-codeview-text [data-token=constant], .dls-codeview-text [data-token=number] { color: #ffb792; }\n.dls-codeview-text [data-token=receiver] { color: #f699bc; }\n.dls-codeview-text [data-token=type], .dls-codeview-text [data-token=operator] { color: #84dcd5; }\n\n.dls-ws-home {\n  --ws-base:var(--dsw-alias-bg-base,Canvas);\n  --ws-panel:var(--dsw-alias-bg-layer-1,Canvas);\n  --ws-fill:var(--dsw-alias-bg-layer-2,ButtonFace);\n  --ws-ink:var(--dsw-alias-label-primary,CanvasText);\n  --ws-muted:var(--dsw-alias-label-secondary,GrayText);\n  --ws-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --ws-stroke:var(--dsw-alias-border-l2,ButtonBorder);\n  --ws-brand:var(--dsw-alias-brand-primary,LinkText);\n  --ws-wash:color-mix(in srgb,var(--ws-brand) 8%,var(--ws-panel));\n  container:dls-ws / inline-size;\n  flex:1;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;\n  font-size:14px;line-height:1.6;color:var(--ws-ink);background:var(--ws-base);\n}\n.dls-ws-home * {box-sizing:border-box;min-width:0}\n.dls-ws-content {max-width:1040px;margin:auto;padding:clamp(16px,4.5cqi,54px);display:grid;gap:20px}\n.dls-ws-home :is(h1,h2,p) {margin:0}\n.dls-ws-home h1 {font-size:clamp(23px,3.5cqi,31px);line-height:1.3;font-weight:650;letter-spacing:.02em}\n.dls-ws-home h2 {font-size:17px;font-weight:600}\n.dls-ws-home p {color:var(--ws-muted);line-height:1.8;font-size:14px}\n.dls-ws-home small,.dls-ws-home code {font-size:12px;color:var(--ws-muted)}\n.dls-ws-home code {font-family:ui-monospace,'Cascadia Code',Consolas,monospace;display:block;overflow-wrap:anywhere;user-select:text}\n.dls-ws-home svg {flex:none;color:var(--ws-brand)}\n.dls-ws-line,.dls-ws-heading,.dls-ws-actions,.dls-ws-options,.dls-ws-status {display:flex;align-items:center;gap:12px;flex-wrap:wrap}\n.dls-ws-line {justify-content:space-between}\n.dls-ws-heading {font-size:16px;font-weight:600;gap:9px}\n.dls-ws-card {background:var(--ws-panel);border:1px solid var(--ws-edge);border-radius:16px;box-shadow:0 4px 16px color-mix(in srgb,var(--ws-ink) 4%,transparent);overflow:hidden}\n.dls-ws-hero,.dls-ws-form {display:grid;gap:14px;padding:clamp(18px,4cqi,40px)}\n.dls-ws-hero {background:radial-gradient(ellipse at 100% 0%,color-mix(in srgb,var(--ws-brand) 13%,transparent),transparent 68%),var(--ws-panel)}\n.dls-ws-hero p {max-width:54em;text-wrap:pretty}\n.dls-ws-actions {margin-top:6px}\n.dls-ws-home :is(button,input,select) {font:inherit;line-height:1.5;color:inherit;border-radius:9px;border:1px solid var(--ws-stroke);background:var(--ws-panel);padding:8px 12px;max-width:100%}\n.dls-ws-home :is(button,select) {cursor:pointer}\n.dls-ws-home :is(button,input,select):disabled {cursor:default;opacity:.55}\n.dls-ws-home :is(button,input,select):focus-visible {outline:2px solid var(--ws-brand);outline-offset:-2px}\n.dls-ws-home button {display:flex;align-items:center;gap:8px;justify-content:center}\n.dls-ws-home button:hover:enabled {background:var(--ws-wash);border-color:var(--ws-brand)}\n.dls-ws-home .dls-ws-primary {color:var(--ws-base);border-color:var(--ws-ink);background:var(--ws-ink);padding-inline:18px;font-weight:600}\n.dls-ws-home .dls-ws-primary svg {color:inherit}\n.dls-ws-home .dls-ws-primary:hover:enabled {background:color-mix(in srgb,var(--ws-ink) 88%,var(--ws-base));color:var(--ws-base)}\n.dls-ws-home .dls-ws-quiet {font-size:13px;color:var(--ws-brand);border-color:transparent;padding:5px 7px;background:transparent}\n.dls-ws-home .dls-ws-link {flex:1;text-align:left;gap:14px;padding:12px;border:0;background:transparent}\n.dls-ws-link span {flex:1;display:grid;gap:3px}\n.dls-ws-link :is(strong,code) {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}\n.dls-ws-home .dls-ws-current {margin-top:10px;border:1px solid var(--ws-edge);background:var(--ws-base);padding:14px 16px}\n.dls-ws-current small {color:var(--ws-brand);flex:none;font-weight:600}\n.dls-ws-search {position:relative;width:min(100%,310px)}\n.dls-ws-search svg {position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--ws-muted)}\n.dls-ws-search input {width:100%;padding-left:36px;font-size:13px}\n.dls-ws-row {display:flex;align-items:center;gap:12px;padding:7px 14px 7px 7px}\n.dls-ws-row + .dls-ws-row {border-top:1px solid var(--ws-edge)}\n.dls-ws-options {max-width:45%;flex-wrap:nowrap;gap:5px}\n.dls-ws-options select {max-width:230px;font-size:12px;padding:6px;background:var(--ws-base);text-overflow:ellipsis}\n.dls-ws-options button {flex:none}\n.dls-ws-empty {text-align:center;padding:38px 16px}\n.dls-ws-form label {font-weight:600;display:grid;gap:7px}\n.dls-ws-form input {font-weight:400;width:100%}\n.dls-ws-preview {display:grid;gap:9px;background:var(--ws-wash);padding:18px;border-radius:12px}\n.dls-ws-preview code {font-size:14px;color:var(--ws-ink)}\n.dls-ws-status {font-size:13px;color:var(--ws-muted)}\n.dls-ws-status progress {accent-color:var(--ws-brand);width:110px;height:6px}\n.dls-ws-error,.dls-ws-form [role=alert] {color:var(--dsw-alias-state-error-primary,MarkText);overflow-wrap:anywhere;user-select:text}\n@container dls-ws (max-width:640px) {\n  .dls-ws-content {gap:14px}\n  .dls-ws-row {display:grid;gap:0;padding:6px}\n  .dls-ws-options {padding:0 10px 8px 10px;max-width:100%;justify-content:space-between}\n  .dls-ws-options select {flex:1}\n  .dls-ws-home .dls-ws-current {flex-wrap:wrap;gap:6px}\n  .dls-ws-current small {width:100%}\n  .dls-ws-current code {white-space:normal}\n}\n@container dls-ws (max-width:450px) {\n  .dls-ws-search,.dls-ws-actions button {width:100%}\n  .dls-ws-hero,.dls-ws-form {gap:10px}\n  .dls-ws-line {gap:8px}\n}\n\n.dls-current-project:not([hidden]) {display:flex;flex:1;min-height:0;min-width:0;overflow:hidden;}\n.dls-project-models {display:flex;flex:1 0 380px;flex-direction:column;min-width:0;min-height:0;}\n.dls-project-options,.dls-static-status {display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;}\n.dls-project-options,.dls-static-status {padding:10px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-project-options select {flex:1 1 220px;max-width:740px;font-family:var(--dls-mono);text-overflow:ellipsis;}\n.dls-project-options label {flex:1;}\n.dls-project-options small {margin-right:auto;}\n.dls-static-status {border-top:1px solid var(--dls-line);color:var(--dls-muted);gap:6px 16px;}\n.dls-static-status span:first-child {color:var(--dls-ink);font-weight:600;}\n.dls-static-status span:last-child {margin-left:auto;}\n.dls-position {text-overflow:ellipsis;overflow:hidden;white-space:nowrap;max-width:42%;direction:rtl;}\n.dls-scan-warnings {padding:6px 14px;flex:none;max-height:120px;overflow:auto;color:var(--dls-muted);font-size:12px;}\n.dls-scan-warnings p {line-height:1.8;}\n.dls-scan-result {margin:auto;display:flex;flex-direction:column;align-items:center;gap:14px;max-width:min(500px,94%);padding:18px;text-align:center;}\n.dls-scan-result strong {font-size:17px;}\n.dls-scan-result progress {flex:none;width:130px;}\n.dls-analysis-settings {flex:none;min-height:0;max-height:36%;overflow:auto;overscroll-behavior:contain;padding:4px 14px 12px;font-size:12px;background:var(--dls-surface);border-bottom:1px solid var(--dls-stroke);}\n.dls-analysis-settings .dls-project-options {padding:8px 0;}\n.dls-diagram-export {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;}\n.dls-diagram-export code {white-space:normal;overflow-wrap:anywhere;user-select:text;}\n.dls-diagram-export [role=alert] {color:var(--dls-error);}\n.dls-project-options>.dls-diagram-export {margin:0;max-width:100%;}\n.dls-project-options>.dls-diagram-export>button:first-child {color:var(--dls-brand);background:var(--dls-accent);}\n.dls-drawing-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 14px;font-size:12px;color:var(--dls-ink);background:var(--dls-accent);}\n.dls-measured {display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;padding:6px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-measured .dls-diagram-export {margin:0;}\n.dls-measured>code {overflow-wrap:anywhere;}\n.dls-analysis-settings p {margin:8px 0 0;color:var(--dls-muted);}\n.dls-analysis-settings p code {user-select:text;color:var(--dls-ink);}\n.dls-project-nav {background:var(--dls-surface);display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 14px;border-bottom:1px solid var(--dls-line);}\n.dls-project-nav .dls-divider {height:20px;border-left:1px solid var(--dls-stroke);margin-inline:4px;}\n.dls-project-nav button {font-size:12px;}\n.dls-project-nav button:not([aria-pressed=true]) {border-color:transparent;}\n.dls-desktop .dls-project-created {padding:10px 14px;background:var(--dls-accent);line-height:1.65;font-size:12px;}\n.dls-project-created button {margin-inline:6px;}\n\n.dls-forward {flex:none;min-width:0;max-height:52%;display:flex;flex-direction:column;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}\n.dls-root .dls-forward-line {flex:none;display:flex;align-items:center;gap:12px;text-align:left;border:0;border-radius:0;padding:7px 14px;}\n.dls-forward-line strong,.dls-forward-line span:last-child {flex:none;color:var(--dls-brand);}\n.dls-forward code,.dls-forward pre,.dls-forward input {font-family:var(--dls-mono);}\n.dls-forward-summary {min-width:0;flex:1;display:flex;flex-wrap:wrap;gap:2px 14px;white-space:normal;max-height:7em;overflow:auto;overscroll-behavior:contain;}\n.dls-forward-summary code {min-width:0;overflow-wrap:anywhere;white-space:normal;font-size:12px;}\n.dls-forward-line[aria-expanded=true] .dls-forward-summary {max-height:3.4em;}\n@container studio (max-width: 560px) {\n  .dls-root .dls-forward-line {flex-wrap:wrap;justify-content:space-between;gap:4px 8px;padding:5px 10px;}\n  .dls-forward-summary {order:1;flex-basis:100%;max-height:8.5em;}\n  .dls-forward-line[aria-expanded=true] .dls-forward-summary {display:none;}\n}\n.dls-forward-body {overflow:auto;overscroll-behavior:contain;padding:0 14px 10px;}\n.dls-forward small {font-size:12px;color:var(--dls-muted);}\n.dls-forward fieldset {padding:0;min-width:0;margin:0;border:0;}\n.dls-forward-port {border-top:1px solid var(--dls-line);margin:6px 0;padding-top:2px;}\n.dls-forward-port>div,.dls-forward fieldset>div:not(.dls-forward-port),.dls-forward-actions,.dls-forward label {display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;margin:5px 0;}\n.dls-forward label {margin:0;gap:6px;min-width:0;}\n.dls-forward label:has(input:not([type=checkbox])) {flex:1 1 210px;}\n.dls-root .dls-forward label :is(input:not([type=checkbox]),select) {flex:1;min-width:7em;width:auto;padding:3px 6px;}\n.dls-root .dls-forward input[type=checkbox] {width:16px;min-height:16px;margin:0;}\n.dls-forward-preview {border-radius:7px;padding:8px 12px;background:var(--dls-fill);margin-block:8px;}\n.dls-forward-preview pre {white-space:pre-wrap;user-select:text;word-break:break-word;font-size:12px;margin:5px 0;}\n.dls-forward p {margin:5px 0;}\n.dls-forward [role=alert],.dls-forward-preview p {color:var(--dls-error);}\n.dls-forward-actions progress {max-width:110px;}\n\n/* dls-experiment-start */\n.dls-exp-page {display:flex;flex:1;height:100%;min-width:0;min-height:0;overflow:hidden;}\n.dls-experiments {\n  --exp-bg:var(--dsw-alias-bg-base,Canvas);\n  --exp-surface:var(--dsw-alias-bg-layer-1,Canvas);\n  --exp-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --exp-muted:var(--dsw-alias-label-secondary,GrayText);\n  --exp-brand:var(--dsw-alias-brand-primary,LinkText);\n  --exp-wash:color-mix(in srgb,var(--exp-brand) 7%,var(--exp-surface));\n  flex:1;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;\n  background:var(--exp-bg);color:var(--dsw-alias-label-primary,CanvasText);\n  padding:0 12px 16px;font-size:13px;line-height:1.6;overflow-wrap:anywhere;\n}\n.dls-experiments * {box-sizing:border-box;min-width:0}\n.dls-experiments button,.dls-experiments input {font:inherit;color:inherit;border:1px solid var(--exp-edge);background:var(--exp-surface);border-radius:7px;padding:5px 10px}\n.dls-experiments button {cursor:pointer;text-align:left;white-space:normal;height:auto;overflow-wrap:anywhere;max-width:100%}\n.dls-experiments button:hover {color:var(--exp-brand);background:var(--exp-wash)}\n.dls-experiments :is(input,button):focus-visible {outline:2px solid var(--exp-brand);outline-offset:1px}\n.dls-experiments .dls-exp-tools {display:flex;gap:7px;position:sticky;top:0;z-index:1;padding:12px 0 8px;background:var(--exp-bg)}\n.dls-experiments input {flex:1}\n.dls-experiments h3 {display:flex;align-items:center;gap:7px;font-size:13px;margin:6px 0 8px}\n.dls-experiments h3 span {color:var(--exp-brand);background:var(--exp-wash);padding:0 7px;border-radius:20px;font-size:12px;font-variant-numeric:tabular-nums}\n.dls-experiments article {padding:11px 13px;margin-bottom:10px;border:1px solid var(--exp-edge);border-radius:11px;background:var(--exp-surface)}\n.dls-experiments article button {display:block;border:none;padding:0;background:transparent;border-radius:3px}\n.dls-experiments article button:hover {text-decoration:underline;text-underline-offset:3px}\n.dls-experiments .dls-exp-title {font-size:14px;font-weight:600;line-height:1.5}\n.dls-experiments .dls-exp-topic,.dls-experiments .dls-exp-path,.dls-experiments p {font-size:12px;color:var(--exp-muted)}\n.dls-experiments .dls-exp-path {margin-top:8px}\n.dls-experiments .dls-exp-quote {border-inline-start:2px solid var(--exp-edge);padding-inline-start:9px;margin-top:9px}\n.dls-experiments .dls-exp-quote[data-kind=conclusion] {border-color:var(--exp-brand)}\n.dls-experiments .dls-exp-line {color:var(--exp-brand);font-size:12px;font-weight:500;margin-bottom:2px}\n.dls-experiments .dls-exp-related {display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}\n.dls-experiments .dls-exp-link {color:var(--exp-brand);font-size:12px;padding:3px 8px;border-radius:6px;background:var(--exp-wash)}\n/* dls-experiment-end */\n\n/* Anchor the studio to the existing centre track. Slot wrappers may be\n   inserted between the mount and overlay, so grid inheritance is unreliable. */\nbody:has(.dls-platform-mount:not([hidden])) [data-sidebar-right-open][data-sidebar-right-panel=\"push\"] {anchor-name:--dls-push-panel;}\nbody:has(.dls-platform-mount:not([hidden])) [data-rightbar-col] {anchor-name:--dls-right-track;}\n[data-shell-overlay]:has(.dls-platform-mount:not([hidden])) {z-index:auto;}\n.dls-platform-mount {\n  position:fixed;--dls-native-left:280px;\n  top:var(--dsh-frame-chrome-top,0px);bottom:0;\n  left:var(--dsh-windows-sidebar-width,var(--dls-native-left));\n  right:anchor(--dls-push-panel left,anchor(--dls-right-track left,0px));\n  display:flex;\n  z-index:8;pointer-events:none!important;\n}\n[data-sidebar-collapsed] .dls-platform-mount {--dls-native-left:56px;}\nhtml[data-platform=darwin] [data-sidebar-collapsed] .dls-platform-mount,\n[data-sidebar-drawer] .dls-platform-mount {--dls-native-left:0px;}\n.dls-platform-mount > :is(.dls-platform,.dls-platform-failure) {min-width:0;min-height:0;}\n.dls-platform-mount[hidden],.dls-platform [hidden] {display:none!important;}\n.dls-desktop.dls-platform {flex-direction:column;background:transparent;pointer-events:none;overflow:hidden;}\n.dls-platform * {box-sizing:border-box;}\n.dls-platform-nav {pointer-events:auto;display:flex;align-items:center;gap:8px;flex:none;min-height:45px;padding:6px 12px;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:13px;flex-wrap:wrap;}\n.dls-platform-nav button {font:inherit;color:inherit;border:1px solid transparent;background:transparent;cursor:pointer;white-space:nowrap;border-radius:7px;padding:6px 10px;}\n.dls-platform-nav button:hover {background:var(--dls-fill);}\n.dls-platform-nav .dls-leave {border-color:var(--dls-stroke);}\n.dls-platform-nav .dls-leave:before {content:'←';padding-right:7px;}\n.dls-platform-nav button[aria-pressed=true] {background:var(--dls-accent);color:var(--dls-brand);border-color:var(--dls-stroke);font-weight:600;}\n.dls-platform-title {flex:1;min-width:95px;padding-inline:7px;display:grid;gap:1px;}\n.dls-platform-title :is(strong,small) {text-overflow:ellipsis;white-space:nowrap;overflow:hidden;}\n.dls-platform-title small {font-size:11px;color:var(--dls-muted);}\n.dls-platform-row {flex:1;min-height:0;min-width:0;display:flex;overflow:hidden;}\n.dls-platform-row > :is(div,aside){display:flex;flex:none;flex-direction:column;min-width:0;min-height:0;overflow:hidden;}\n.dls-platform-row > .dls-platform-model {flex:1;background:var(--dls-bg);}\n.dls-platform-model,.dls-platform-preview,.dls-platform-divider {pointer-events:auto;}\n.dls-native-seat {position:relative;flex:1;min-height:0;min-width:0;pointer-events:none;}\n.dls-platform-preview {flex:none;overflow:auto;max-height:35%;padding-top:10px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-platform-preview .dls-ref-card {max-height:none;}\n.dls-platform-divider {width:6px;flex:none;cursor:col-resize;padding:0;border:0;background:var(--dls-line);touch-action:none;}\n.dls-platform-divider:is(:hover,:focus-visible){background:var(--dls-brand);}\n.dls-platform-mount>.dls-platform-failure {pointer-events:auto;flex:1;background:var(--dsw-alias-bg-base,Canvas);}\n/* Leave the host's drawer/traffic-light controls outside the painted nav. */\n.dls-platform-mount .dls-platform-nav {margin-left:var(--dsh-frame-leading-clearance,0px);}\n@container dls-layout (max-width:960px){.dls-platform-title small{display:none}.dls-platform-nav{gap:3px;}}\n@container dls-layout (max-width:590px){.dls-platform-title{display:none}.dls-platform-nav button{padding:5px 6px;}}\n\n.dls-overview {\n  container: dls-overview / inline-size;\n  display:flex; flex:1; flex-direction:column; min-width:0; min-height:0;\n  overflow:auto; background:var(--dls-bg); color:var(--dls-ink);\n}\n.dls-overview-tools,.dls-overview-actions,.dls-overview-zoom {\n  display:flex; gap:5px; align-items:center; flex-wrap:wrap; min-width:0;\n}\n.dls-overview-tools,.dls-overview-info {\n  padding:7px 10px; font-size:12px; background:var(--dls-surface);\n}\n.dls-overview-tools { flex:none; border-bottom:1px solid var(--dls-line); }\n.dls-overview-tools > strong,.dls-overview-actions > span {\n  flex:1 1 110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n}\n.dls-root .dls-overview button,.dls-root .dls-overview select { min-height:27px; padding:3px 7px; }\n.dls-root .dls-overview select { flex:1 1 145px; width:auto; max-width:100%; text-overflow:ellipsis; }\n.dls-overview-zoom { gap:1px; margin-inline-start:auto; }\n.dls-overview-zoom button { border-color:transparent; }\n.dls-overview-scroll { flex:0 1 auto; overflow:auto; min-height:140px; overscroll-behavior:contain; padding-block:12px; }\n.dls-overview-drawing { margin-inline:auto; overflow:hidden; border-radius:10px; }\n.dls-overview-drawing > svg { width:100%; height:auto; display:block; }\n.dls-overview-info { flex:none; max-height:max(96px,36%); overflow:auto; border-top:1px solid var(--dls-line); overflow-wrap:anywhere; user-select:text; }\n.dls-overview-info small { display:block; margin-top:3px; }\n.dls-overview-notes { margin-top:5px; }\n.dls-overview-notes summary { color:var(--dls-brand); }\n.dls-overview-notes article { border-top:1px solid var(--dls-line); margin-top:6px; padding-block:7px; }\n.dls-overview-notes p { white-space:pre-wrap; margin:4px 0; }\n.dls-overview-notes button { margin-inline-start:7px; }\n@container dls-overview (max-width:440px) {\n  .dls-overview-tools,.dls-overview-info { padding:5px; }\n  .dls-overview-actions > span { flex-basis:100%; white-space:normal; }\n  .dls-overview-tools > .dls-tabs { flex-basis:100%; }\n  .dls-root .dls-overview button { padding-inline:5px; }\n}\n",["深度学习工作台","已完成","部分记录","失败","已跳过","进入","退出","异常","精确","抽样","未采集","未知","未登记模块","搜索节点","上一页","下一页","依赖图，方向键平移，加减键缩放","异常 · ","没有匹配的节点","清除筛选并定位","缩小","放大","适配","定位","本页节点","页内边","仅连接可见节点，拖动平移，滚轮缩放","模块层级","折叠","展开","筛选路径或类型","没有可显示的模块","加载更多","按源码定义展开 · 未运行项目","按实例去重 · 右侧为记录调用数","无张量","未采集，需重新诊断","空张量","最小值","最大值","均值","标准差","有限值","观测范围内无有限值","观测范围内有限值相同","本地切片，起点","无可用切片","没有调用事件，可检查采集范围和运行错误","记录对照","固定当前记录后，打开历史、导入另一份记录或重新诊断。","设为对照记录","清除对照","基准","当前","输入摘要","无法确认","一致","不同","满足记录对照条件","条件不足，不能直接比较结果","已检查项未发现变化","跨运行调用对照","第","次调用，按路径、类型及次序对齐","没有唯一对应的基准调用，不推测匹配。","输入","输出","同次运行的调用对照","在属性栏固定一次调用，再定位其他调用。","固定","调整层级栏宽度","调整属性栏宽度","单独授权小张量原值","仅适用于刚接入的可信记录。选择同一原始诊断文件在本地核对，默认不开放任何原值。仅完整采集、至多 128 个有限值的根输入或本次输出可选。","核对原始记录","选择原始记录预览","没有可授权的完整小张量。未保存、超限或部分切片无法共享。","授权后，本会话下一次调用工具时将把所示数值写入会话并交给所选 AI。授权限本次调用，采集或接入五分钟后过期，已发送内容无法收回。","仅授权这份原始输入一次","仅授权此完整输出张量一次","授权所选字段","更新扩展","项目扩展","导入可信的维度声明，再为当前项目启用。仅在本次工作台使用，按模型根输入输出及形状匹配，不解释隐藏通道。","扩展声明过大","导入扩展声明","停用","启用","移除声明","形状不符或没有对应证据，未应用标签。","简图","详细数据流","实际传递","属性","FX 符号","依赖图","会话引用","源码","符号节点","操作","目标","符号节点不能证明本次输入经过此处。","按注册路径查看模块","模块类型","注册路径","根模块","别名","直接参数","子树去重","可训练","调用次数","查看源码","请指定调用以查看张量。","没有可核实的调用事件。","调用","取消固定","固定调用","对照","未记录退出事件","异常事件","仅表示已观测范围","父调用","已知上游","已知下游","显示整次调用的已有证据。推理未采集梯度。","扩展","脱敏预览","请选择一条实际调用事件。","绑定后，当前会话工具可读取该选区。移动游标不会自动更换绑定。","仅限预览，需打开当前会话中的记录才能绑定。","已授权","暂无已核实的授权选区","绑定选区","撤销选区","返回会话","项目","记录","时间","种子","代码","配置","权重文件","参数与缓冲区","当前工作区与记录的版本一致性尚未确认。源码需逐文件核验。","环境与采集预算","覆盖与限制","函数式操作和直接调用 forward 可能缺失。仅显示能确认的依赖。","轨迹","独立符号追踪，分支受追踪条件限制。","本次输入 · 仅显示已证实的张量传递，空白表示关系未知。","无符号节点，可切换到实际传递或轨迹","未记录调用，请检查记录状态","层级","检查器","回放","回放事件","上一步","下一步","进入子调用","跳过调用","移除标记","标记","下一标记","首次可见异常","仅含可见的非有限值和异常事件，不能据此判定根因","下一异常","采集说明","警告","选中模型模块或一段源码，即可在这里预览引用。","当前引用","代码选区","已选模块","移除引用预览","仅本地预览。请用“接入项目记录”核实来源后再加入对话。","收起预览","查看全文","加入对话草稿","核验选区","已加入草稿，尚未发送。可在右侧编辑或移除。","选区过长，请缩短后再试。","正在准备技能草稿…","正在检查目标会话的技能…","已准备 /algorithm-development 草稿，请在右侧补充目标后手动发送。","技能草稿尚未就绪。","已准备","会话未就绪，稍后可重新准备草稿。","正在读取历史","正在恢复记录","仅支持版本 1 的诊断记录","正在执行诊断","导入诊断 JSON","正在校验记录","当前会话","未连接会话 · 本地只读","切换工作区","全屏","项目已创建 · Git 已初始化","项目已创建 · Git 尚未初始化","准备技能草稿","关闭提示","项目模型","推理诊断","历史","返回记录","新建诊断","查询引用授权","未绑定 · 刷新","正在核对授权","此会话没有已绑定选区。","撤销引用授权","导出无切片记录","正在导出","包含模块名、相对路径与统计，请勿直接当作 AI 摘要","取消诊断","关闭","会话历史","此会话还没有诊断记录。","合成前向","本地推理诊断","从一次前向推理开始","检查模型层级、追踪张量传递，逐步回放已记录的调用。","请在上方选择项目会话。未绑定时可导入记录并在本地回放。","快速开始与最小适配示例","导入 weather-fault.json，点击“首次可见异常”。在对照页固定记录，再导入 weather-studio.json。","预检使用当前项目内的配置，如 studio.json。Python 入口必须来自你信任的项目。","本地导入不会绑定会话。需源码与 AI 协作时，在项目目录中准备去掉原值的诊断记录，再选择“接入项目记录”。","Python 解释器绝对路径","项目内配置相对路径","静态预检读取配置和源文件。请只使用可信项目与解释器。","静态预检","正在预检","核对入口、输入、读取范围与预算","未授予执行票据。可接入项目内已完成的离线记录。","本次将执行项目代码和配置中启用的追踪。文件保护不保证网络隔离。","确认执行一次诊断","放弃","离线诊断记录 · 工作区相对路径","项目内的 .json 文件","接入项目记录","正在接入项目记录","由宿主校验后接入当前会话。仅本地查看请使用导入诊断 JSON。","本地导入","合成前向 · 实测记录","会话记录","工作区版本待核验","返回模型修改输入","父目录或会话发生变化，未创建项目。","无法创建视图","工作台暂时无法显示","重试打开","输入末维与声明不符","维数或通道数与声明不符","同一张量有多个来源，已停止该处追踪","所选输入端口不存在","达到追踪上限","窗口注意力的输入维数或通道无法确认","输出未采集或多输出依赖不明确","缺少可确认的算子或端口依赖","达到端口追踪上限","缺少可确认的广播维度","中间表达式改变了值，无法沿用形状","存在无法区分调用的循环依赖","没有可确认的输出端口路径","张量身份缺失或变化，未追踪到模块输出","无法构造此入口，请改用诊断配置","模型入口名称或源码位置无效","预设","预设名称或文件无效","入口不接受预设","必填参数","现有实例不能再传入构造参数","构造参数名称无效","无","入口","输入数量与入口签名不符","布尔值","有限数值","1 至 16","合成输入总计超过 64 MiB，请缩小尺寸","请至少提供一个张量输入","请按 B=1, H=224 填写维度绑定","推荐 ",",i)||shape(entry)||(hint?`推荐 ${hint}`:","布尔开关","标量","未采集形状","维度待核对","阶段","像素","像素 阶段","像素阶段","模块输出","模型输出","输入数据","输出数据","重复层组","多路汇合","处理步骤","模块内部","特征处理","中间特征","模型结构","对话补充 · 非实测","实测调用","源码结构 · 非实测",",refs?`另接 ${refs}`:","展开 ›","选区过长，请缩短后再引用。","源码分析","诊断","模块","（自定义）","请选取更短的代码片段。","请先在右侧连接当前项目会话。","项目、选区或会话已变化，未加入草稿。","当前草稿暂不可编辑，请检查会话状态。","未核实","形状未知","输出投影","拼接各头","查询","键","值","注意力权重与 V 相乘","沿键的维度归一化","可选掩码","按每头键维数缩放","Q 与转置后的 K 相乘","查看公式","收起","缩放点积注意力","头","头数未知","源码算子 · 数学结构示意 · 形状未知","数学结构示意 · 仅边界形状来自记录","同名参考结构 · 算子身份未核实","该会话尚未在前台挂载。","当前会话目录已变化，请重新加载项目资料。","请选择项目内的相对文件路径。","原文行号必须为正整数。","原生侧栏打开失败，请检查相应的查看器是否可用。","原文预览未能打开。","请先选择项目会话。","对话尚未就绪，请稍后重试。","会话已变化，请重新选择引用内容。","会话已关闭或正在重新连接。","请先选择要引用的内容。","输入框正忙或不可编辑，请稍后重试。","未能追加引用，原草稿已保留。","/algorithm-development 请检查当前新建算法项目的代码、配置、测试、Git 和研发目录。结合我补充的研究目标梳理需求、基线和评价方法，保留现有成果，按规范分阶段确认。不要自动安装依赖、训练、提交或推送。","新项目会话尚未就绪。","新项目会话中没有可用的 algorithm-development 技能，未写入草稿。","目标会话已改变，未写入草稿。","线性投影","X 和 Y 分别代表当前投影的输入和输出。W 的每行对应一个输出特征，偏置 b 可省略。","将 n 个注意力头的输出沿最后的特征轴拼接。","查询与转置键相乘","对第 h 个头，查询矩阵乘以键矩阵的转置。结果每行对应一个查询，每列对应一个键。","分数缩放","将原始分数 Rₕ 除以 √dₖ。dₖ 表示每个头的键向量维数。","M 为可选的加性掩码。布尔屏蔽位置等效于加上 −∞，无掩码时 M 取零。","归一化轴 dim","指数归一化","x 表示一个查询对应的分数。i、j 沿最后一轴遍历各键，y 为归一化权重。减去有限的行最大值 m 可避免指数上溢。","与值矩阵相乘","对第 h 个头，用权重矩阵 Aₕ 的每一行加权汇总 Vₕ 中的值向量。若训练时启用 Dropout，Aₕ 表示应用 Dropout 后的权重。","偏置","具体轴未核实","对数归一化","输入特征数","输出特征数","线性映射","对最后一轴做映射。W 的行对应输出特征，列对应输入特征。未启用偏置时省略 b。","整流线性单元","逐元素保留正值，其余置零。","近似方式","高斯误差线性单元","这里采用双曲正切近似。","Φ 是标准正态分布的累积分布函数。","归一化形状","稳定项 ε","层归一化","在 normalized_shape 指定的末尾若干轴求均值和总体方差。ε 稳定分母。无缩放时 γ 取 1，无偏置时 β 取 0。","逻辑函数","逐元素将有限实数映射到 (0, 1)。","双曲正切","逐元素将有限实数映射到 (−1, 1)。","自门控激活","逐元素将输入乘以其 Sigmoid 值。","丢弃概率 p","随机失活","上式用于训练，r 为独立采样的保留标记。训练时 p = 1 则全部置零。评估时直接返回输入。","词表大小","向量维数","嵌入查表","xᵢ 是整数索引，取嵌入表 W 中对应的一整行作为向量。","输入通道","输出通道","分组数","核尺寸","步幅 s","膨胀率 d","填充","二维卷积","PyTorch 计算互相关。p 为输出位置，k 为核内偏移，⊙ 表示逐坐标乘法。X 已按配置填充，c 遍历输出通道 o 所属组的输入通道。b 为可选偏置。","数学表达式","注意力数学示意 · 未执行","源码算子 · 标准数学定义","数学示意 · 不代表独立的实测调用","标准数学定义","同名参考通式 · 算子身份未核实","数学公式","关闭公式","父级模块","路径未知","外部模块","外部父类","条件调用","条件路径","参数引用","层","层数未知","追踪","选择","出","入","内含选中模块","内含当前调用","模型边界","条件依赖","模型","实测","声明","推荐","推导","给定","形状表上一页","形状表下一页","模块形状表","全图形状证据不足","返回上一级","上一级","返回全图","只看选中模块","只看选中调用","只看内部","收起形状表","形状表","追踪输入","给定输入形状","按轴顺序填写形状，未知维用 ?。仅作本地推导，不运行模型。","可选形状，如 1×5×8","形状应为整数或 ?，用 × 分隔。当前只用源码声明。","清除输入追踪","清除","步","输入路径与形状变化","调用点","分支","合并","形状或路径证据不足","缩小结构图","放大结构图","适应全部结构","适应","全图","居中结构图","居中","定位选中模块","定位选中调用","展开并定位","收起一级","收起全部模块","收起全部","静态源码 · 未执行","模型结构图，方向键平移，加减键缩放","未识别到模块","未采集到模块调用","数学定义","当前选中","关联节点","↑ 源码依赖","↑ 实际传递","点线箭头 · 条件依赖","┄ 包含子层","虚线箭头 · 数学示意","ƒ 基本算子公式","端口按声明和填写值推导 · ? 表示未知维度","形状来自实测 · 缺少传递证据时留空","缺少可核验的源码或版本信息。","选择第","行","拖选文字，或点行号后按 Shift 点另一行","取消选择","已核验源码","源码行号不匹配。","重新核验","选择本地源码，仅在浏览器内核验","正在核验源码","请重新核验原始文件。","源码行号不匹配，请重新核验。","定义行","调用位置","当前选区没有对应的项目源码位置","同一行的源码节点","同一行的模块与调用","没有匹配的调用","操作已取消","登记目录与所选本地路径不一致，请重新选择。","会话目录已变更或尚未同步，请重新选择工作区。","正在连接项目…","正在选择目录…","请选择本地绝对路径。","正在连接新项目…","正在创建项目…","创建结果与预览路径不一致，请检查目标目录。","载入工作区","正在载入工作区…","项目已创建，可以重试连接。","新建算法项目","父目录","更换目录","选择目录","项目名称","例如 vision-lab","用字母、汉字或数字开头，最多 80 个字符。可含空格、点、下划线和短横线。请避开设备名和末尾的点或空格。","目标目录","选择父目录并填写项目名称后可预览完整路径。","请选择 Git 仓库以外的父目录。新目录将初始化本地 Git 仓库，生成 PyTorch 示例模型、配置、测试、说明和研发目录。已有目录不会被覆盖。","src/model.py · configs/studio.json · 测试/test_model.py","新会话会预备 algorithm-development 技能草稿，待你检查后手动发送。不会自动提交、安装依赖或训练。","重试连接","确认创建","返回工作区","取消","项目会话","连接空白会话","诊断历史","返回当前项目","选择项目工作区","打开本地模型项目，自动从源码提取结构。分析只读取文件，不执行项目代码。","打开本地目录","新建项目","当前项目","已有工作区","搜索工作区","搜索项目、路径或会话","工作区列表加载失败，请重试或直接打开本地目录。","未找到匹配的工作区。请尝试其他名称或路径。","暂无本地工作区。打开目录或新建项目后，可从这里再次进入。","已有诊断记录？可直接离线查看。","离线导入诊断记录","外部声明","源码结构","导出含实测形状的图解","导出图解","在本会话的 .dlstudio 目录另存当前完整图解，保留已有文件","正在处理结构图","查看已导出文件","已导出 ","位置未解析","会话重绘 · 未执行模型","静态分析 · 未执行模型","个源码节点","条依赖","条件路径 · 执行情况待实测","通过函数引用参数","需要重绘时，在会话输入 /dlstudio-model-graph 和具体需求。","正在生成模型结构…","未能同步会话重绘，请重新分析。","源码模型","选择模型入口","重新分析","解析设置","会话图解已更新。当前输入尚未保存。","载入新图解","本地解析设置","静态分析解释器（自动查找失败时填写）","项目外的 Python 解释器","默认只读分析源码，不执行项目。更换解释器后点“重新分析”。","需要补画或复核时，在会话中输入 ","，再说明希望展开的模块和输入。","分析范围与提示","只读分析，不加载模型或权重。","未找到可识别的模型定义","检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。","请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。","打开诊断","张量","数值","不传张量（None）","待填写","建议待确认","会话","正在执行一次前向…","正在预检…","前向完成","前向未完成，请查看调用记录并修正输入","已取消","正在取消…","正在核对结果…","等待任务结束…","可选 · 默认 None","可选","仅限关键字参数","建议张量，可更改类型","建议补全","建议形状","秩未知，请按实际轴数修改","会话指定形状","类型","启用张量","形状","请填写各轴尺寸","数据类型","全零","全一","标准正态","确认形状和数据类型建议","确认形状建议","确认数据类型建议","入口输入","未解析输入","查看错误","查看预检","填写并预检","维度绑定","可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。","构造参数，整数或 true / false","项目外 PyTorch 解释器","Python 可执行文件的绝对路径","请填写项目外 Python 解释器的绝对路径。","预检结果 · 尚未执行","仅部分保护。项目代码可能访问网络或读写文件。仅完全访问会话可对可信入口逐次确认。","当前权限或保护条件不允许运行。","我信任这个入口，愿意承担本次运行的网络和文件风险","预检输入","确认运行一次前向","CPU 单线程 · 种子 17 · 合成输入最多 64 MiB · 限时 120 秒","未解析到入口签名，请重新扫描或使用诊断配置。","实验资料/","报告/实验/","报告/工程/","实验资料索引无效。","实验资料路径无效。","实验计划","报告与结论","请在本地项目会话中查看实验资料。","规范计划","实验报告","工程报告","结论原文","原文摘要","进度","无法打开原文，请检查会话和文件位置后刷新。","文件已变化或不可读，请刷新后核对原文。","…（摘录未完，点此行号核对原文）","未找到单列结论，可打开原文核对。","搜索主题、标题或摘录","刷新","部分目录或文档超出读取范围或不可访问。","正在核对实验资料…","无法读取实验资料，请确认当前工作区后刷新。","已扫描范围内暂无匹配资料。","未找到匹配资料。","未找到实验计划或规范计划。","未找到实验或工程报告。","检查“实验资料”及其一级主题目录中的计划文档，也会列出 specs 下的规范计划。","检查“报告/实验”及其一级主题目录，还有“报告/工程”目录下的 Markdown 文档。","当前会话的原生侧栏尚未就绪","在当前会话打开深度学习平台","平台模式","调整会话宽度","深度学习平台模式","平台视图","会话模式","返回会话模式","对话","模型简图","程序概览","返回专题","会话图解","会话专题","全网","实测调用概览","原尺寸","适应宽度","同组模块","进入原模块","查看范围内的数据流","模块数据流","模块源码","会话专题 · 选择步骤查看对应模块","实测调用 · 点击分组展开","静态推导 · 点击分组展开"," · 旧版图解"," · 步骤依据","会话说明","暂无可显示的模块"])
+    return studioClient(require('react'),".dls-frame { display:flex; flex-direction:column; width:100%; height:100%; min-height:0; }\n.dls-session { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 14px; font-size:12px; color:var(--dsw-alias-label-secondary,GrayText); border-bottom:1px solid var(--dsw-alias-border-l1,ButtonBorder); }\n.dls-session select { min-width:128px; max-width:48%; padding:4px; color:var(--dsw-alias-label-primary,CanvasText); background:var(--dsw-alias-bg-layer-1,Canvas); border:1px solid var(--dsw-alias-border-l2,ButtonBorder);border-radius:5px; }\n.dls-session small { margin-left:auto; font-size:12px; }\n.dls-desktop {\n  --dls-bg: var(--dsw-alias-bg-base, Canvas);\n  --dls-surface: var(--dsw-alias-bg-layer-1, Canvas);\n  --dls-fill: var(--dsw-alias-bg-layer-2, ButtonFace);\n  --dls-ink: var(--dsw-alias-label-primary, CanvasText);\n  --dls-muted: var(--dsw-alias-label-secondary, GrayText);\n  --dls-line: var(--dsw-alias-border-l1, ButtonBorder);\n  --dls-stroke: var(--dsw-alias-border-l2, ButtonBorder);\n  --dls-brand: var(--dsw-alias-brand-primary, LinkText);\n  --dls-error: var(--dsw-alias-state-error-primary, MarkText);\n  --dls-success: var(--dsw-alias-state-success-primary, CanvasText);\n  --dls-accent: color-mix(in srgb, var(--dls-brand) 11%, var(--dls-surface));\n  --dls-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;\n  display:flex; flex:1 1 0; overflow:hidden; min-height:0; min-width:0;\n  color:var(--dls-ink); background:var(--dls-bg);\n  container: dls-layout / inline-size;\n}\n.dls-desktop:fullscreen { width:100vw; height:100vh; }\n.dls-desktop > .dls-root { flex:1 1 0; }\n.dls-model-stage {display:flex; flex:1; min-height:0; min-width:0; position:relative;overflow:hidden;}\n.dls-ai-dock {\n  display:flex;flex-direction:column;flex:0 0 clamp(320px,var(--dls-dock-width),43%);\n  min-width:0;min-height:0;overflow:hidden;background:var(--dls-surface);\n  border-left:1px solid var(--dls-line);\n}\n.dls-desktop > .dls-ai-dock[hidden] {display:none}\n.dls-ai-header {display:flex; align-items:center; justify-content:space-between; padding:14px 16px; font-size:14px;}\n.dls-ai-header small,.dls-ref-card small,.dls-ref-empty {font-size:12px;color:var(--dls-muted)}\n.dls-ref-empty {padding:0 16px 14px;border-bottom:1px solid var(--dls-line)}\n.dls-ref-card {margin:0 12px 10px;border:1px solid var(--dls-line);background:var(--dls-bg);border-radius:12px; padding:10px 12px;max-height:38%;overflow:auto;font-size:12px;flex-shrink:0;}\n.dls-ref-title,.dls-ref-tools {display:flex;align-items:center;gap:9px;}\n.dls-ref-title span {font:12px/1.55 var(--dls-mono);flex:1;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:var(--dls-muted)}\n.dls-ref-title strong {flex:none;color:var(--dls-brand)}\n.dls-ref-tools {justify-content:space-between;flex-wrap:wrap}\n.dls-ref-card > pre {max-height:5.1em; overflow:auto; margin:9px 0; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; font:12px/1.6 var(--dls-mono);}\n.dls-ref-card > pre.is-open {max-height:18em}\n.dls-ref-card button {color:inherit;cursor:pointer; background:transparent; padding:4px 6px; font:inherit; border:0;border-radius:6px}\n.dls-ref-card button:hover {background:var(--dls-fill)}\n.dls-ref-card button.dls-add-quote {color:var(--dls-brand);border:1px solid var(--dls-line);background:var(--dls-accent);font-weight:600;padding:6px 11px;}\n.dls-ref-card button:disabled {opacity:.52;cursor:default}\n.dls-dock-resize {padding:0;flex:none;width:5px;cursor:col-resize;touch-action:none;background:var(--dls-surface);border:0;border-left:1px solid var(--dls-line)}\n.dls-dock-resize:hover,.dls-dock-resize:focus-visible {background:var(--dls-brand)}\n@container dls-layout (max-width: 990px) {\n  .dls-ai-dock {flex-basis: min(42%,380px)}\n}\n@container dls-layout (max-width: 740px) {\n  .dls-desktop > .dls-root {flex:1 0 56%;width:100%;}\n  .dls-ai-dock {flex:1 1 44%;width:100%;border-left:0;border-top:1px solid var(--dls-line)}\n  .dls-dock-resize {display:none}\n}\n.dls-frame {container:dls-shell / inline-size;}\n@container dls-shell (max-width: 740px) { .dls-desktop {flex-direction:column;} }\n.dls-root {\n  container: studio / inline-size;\n  display: flex;\n  flex-direction: column;\n  width: 100%; height: 100%; min-height: 0; min-width: 0;\n  overflow: auto;\n  background: var(--dls-bg); color: var(--dls-ink);\n  font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;\n  accent-color: var(--dls-brand);\n}\n.dls-root *, .dls-root { box-sizing: border-box; }\n.dls-root [hidden] { display: none; }\n.dls-root :is(button, input, select) {\n  font: inherit; color: inherit; min-width: 0; min-height: 30px;\n  border: 1px solid var(--dls-line); border-radius: 7px;\n  background: var(--dls-surface); padding: 4px 10px;\n}\n.dls-root button, .dls-root summary { cursor: pointer; }\n.dls-root button:hover:enabled, .dls-root summary:hover { background: var(--dls-fill); }\n.dls-root button:disabled, .dls-root input:disabled { opacity: .48; cursor: default; }\n.dls-root :focus-visible { outline: 2px solid var(--dls-brand); outline-offset: -2px; }\n.dls-root button.dls-primary, .dls-root button[aria-pressed=true] {\n  background: var(--dls-accent); color: var(--dls-brand);\n  border-color: color-mix(in srgb, var(--dls-brand) 45%, transparent); font-weight: 600;\n}\n.dls-root button.dls-primary:hover:enabled { background: color-mix(in srgb, var(--dls-brand) 19%, var(--dls-surface)); }\n.dls-root :is(input:not([type=range]), select) { width: 100%; background: var(--dls-bg); border-color: var(--dls-stroke); }\n.dls-root .dls-tools input[type=search] { flex: 1 1 100px; }\n.dls-root .dls-tree > input[type=search] { flex: 0 0 32px; height: 32px; }\n.dls-root input[type=range] { flex: 1 1 100px; padding: 0; border: 0; cursor: pointer; }\n.dls-root progress { flex: 1; height: 6px; }\n.dls-root label { display: grid; gap: 5px; font-weight: 500; }\n.dls-root label input { font: 13px/1.6 var(--dls-mono); padding: 8px 11px; }\n.dls-root small, .dls-hint, .dls-root dt { color: var(--dls-muted); font-size: 12px; }\n.dls-root p, .dls-root dl, .dls-root pre, .dls-root h2 { margin: 0; }\n.dls-root :is(p, li, dd, code, summary, strong, pre, button) { overflow-wrap: anywhere; }\n.dls-root pre, .dls-root code { font: 12px/1.65 var(--dls-mono); }\n.dls-root pre { padding: 12px; background: var(--dls-bg); border: 1px solid var(--dls-line); border-radius: 8px; white-space: pre-wrap; overflow: auto; }\n.dls-root dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding-block: 4px; border-bottom: 1px solid var(--dls-line); }\n.dls-root dt { flex-shrink: 0; }\n.dls-root dd { margin: 0; text-align: right; font: 12px/1.6 var(--dls-mono); }\n.dls-tools, .dls-header, .dls-bar, .dls-tabs, .dls-identity, .dls-status, .dls-zoom { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.dls-header, .dls-bar, .dls-status, .dls-playback, .dls-root > .dls-tools { background: var(--dls-surface); border-bottom: 1px solid var(--dls-line); padding: 8px 14px; }\n.dls-header, .dls-bar { justify-content: space-between; }\n.dls-header { padding-block: 12px; }\n.dls-identity { gap: 12px; flex-wrap: nowrap; min-width: 0; }\n.dls-identity svg, .dls-intro > small { color: var(--dls-brand); }\n.dls-name { display: grid; min-width: 0; font-size: 15px; }\n.dls-name small, .dls-status span, .dls-row button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36cqw; }\n.dls-status { font-size: 12px; color: var(--dls-muted); gap: 6px 16px; }\n.dls-alert, .dls-root b { color: var(--dls-error); }\n.dls-good { color: var(--dls-success); }\n.dls-ok, .dls-warn { display: flex; align-items: center; gap: 12px; justify-content: space-between; overflow-wrap: anywhere; white-space: pre-wrap; padding: 10px 14px; background: var(--dls-accent); }\n.dls-warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, Mark) 12%, var(--dls-surface)); }\n.dls-root > :is(.dls-ok,.dls-warn), .dls-record > .dls-warn { max-height: 130px; overflow: auto; flex-shrink: 0; }\n.dls-root > :is(.dls-ok,.dls-warn) button { flex-shrink: 0; }\n.dls-history { display: grid; padding: 0 12px 12px; background: var(--dls-surface); gap: 4px; max-height: 35%; overflow: auto; flex: none; }\n.dls-history button { text-align: left; }\n.dls-welcome, .dls-canvas { background: radial-gradient(var(--dls-line) .9px, transparent 1px) 0 0 / 19px 19px, var(--dls-bg); }\n.dls-welcome { display: flex; overflow: auto; flex: 1 0 280px; padding: clamp(12px, 4cqw, 52px); }\n.dls-intro { width: min(100%, 640px); min-width: 0; margin: auto; padding: clamp(16px, 4cqw, 36px); border-radius: 16px; border: 1px solid var(--dls-line); background: var(--dls-surface); }\n.dls-intro > small { font-weight: 600; letter-spacing: .12em; }\n.dls-intro h2 { margin-block: 8px; font-size: 23px; font-weight: 600; }\n.dls-intro > .dls-group, .dls-intro > .dls-warn { border-top: 1px solid var(--dls-line); padding-top: 18px; margin-top: 18px; gap: 14px; }\n.dls-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }\n.dls-record, .dls-review, .dls-center, .dls-tree, .dls-inspector, .dls-plot, .dls-graph, .dls-trace {\n  display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1;\n}\n.dls-record { flex: 1 0 460px; }\n.dls-panes { display: flex; min-height: 0; flex: 1; overflow: auto; background: var(--dls-surface); }\n.dls-tree { flex: 0 0 min(var(--dls-left), 27%); padding: 10px; gap: 10px; }\n.dls-tree > .dls-tools { font-size: 12px; }\n.dls-tree > .dls-tools strong { margin-right: auto; }\n.dls-root .dls-tree button { font-size: 12px; padding: 3px 6px; border: 0; min-height: 26px; background: transparent; }\n.dls-row { display: flex; align-items: center; border-radius: 6px; }\n.dls-row[data-active=true], .dls-code span[data-active=true] { background: var(--dls-accent); color: var(--dls-brand); }\n.dls-row button:first-child, .dls-indent { flex: 0 0 22px; }\n.dls-row button:last-child { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 5px; font-family: var(--dls-mono); }\n.dls-root .dls-grip { flex: 0 0 5px; cursor: col-resize; border: 0; border-radius: 0; padding: 0; touch-action: none; background: linear-gradient(to right, transparent 2px, var(--dls-line) 2px 3px, transparent 3px); }\n.dls-root .dls-grip:hover:enabled { background: var(--dls-brand); }\n.dls-center { min-width: 276px; }\n.dls-center > .dls-scroll { padding: 14px; }\n.dls-inspector { flex: 0 0 min(var(--dls-right), 33%); padding: 10px 12px; gap: 10px; }\n.dls-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }\n.dls-tabs { gap: 2px; }\n.dls-tabs button { background: transparent; border-color: transparent; }\n.dls-scroll > .dls-tabs { margin-bottom: 12px; }\n.dls-plot > .dls-tools, .dls-graph > .dls-tools, .dls-trace > .dls-tools { padding: 8px 12px; }\n.dls-plot > .dls-hint, .dls-graph > .dls-hint { padding: 3px 12px; max-height: 60px; overflow: auto; }\n.dls-canvas { flex: 1; position: relative; min-height: 130px; overflow: hidden; border-block: 1px solid var(--dls-line); }\n.dls-canvas svg { position: absolute; inset: 0; touch-action: none; user-select: none; cursor: grab; }\n.dls-canvas svg:active { cursor: grabbing; }\n.dls-edge { fill: none; stroke: var(--dls-muted); stroke-width: 1.4; }\n.dls-edge[data-lit=true] { stroke: var(--dls-brand); stroke-width: 2.2; }\n.dls-node { cursor: pointer; }\n.dls-node rect { fill: var(--dls-surface); stroke: var(--dls-stroke); stroke-width: 1.5; }\n.dls-node text { fill: var(--dls-ink); font: 600 13px var(--dls-mono); }\n.dls-node text:last-child { fill: var(--dls-muted); font: 11px var(--dls-mono); }\n.dls-node:is(:hover, :focus-visible, [aria-pressed=true]) rect { fill: var(--dls-accent); stroke: var(--dls-brand); stroke-width: 2.4; }\n.dls-node[data-alert=true] rect { stroke: var(--dls-error); }\n.dls-zoom { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 100%; border: 1px solid var(--dls-line); border-radius: 10px; padding: 3px; background: var(--dls-surface); font-size: 12px; }\n.dls-zoom button { border: 0; }\n.dls-empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 20px; color: var(--dls-muted); pointer-events: none; }\n.dls-empty button { pointer-events: auto; margin-top: 10px; }\n.dls-trace .dls-scroll button { width: 100%; display: flex; text-align: left; align-items: baseline; gap: 10px; border: 0; border-bottom: 1px solid var(--dls-line); border-radius: 0; }\n.dls-trace button span { flex: 1; font-family: var(--dls-mono); }\n.dls-trace button small { min-width: 34px; }\n.dls-playback { display: grid; gap: 6px; border-top: 1px solid var(--dls-line); font-size: 12px; color: var(--dls-muted); }\n.dls-playback button, .dls-playback strong { color: var(--dls-ink); }\n.dls-tensor { border: 1px solid var(--dls-line); border-radius: 8px; padding: 9px; }\n.dls-tensor > summary { font: 12px/1.6 var(--dls-mono); }\n.dls-tensor > * + * { margin-top: 8px; }\n.dls-stats dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); column-gap: 10px; }\n.dls-code span { display: block; white-space: pre; min-width: max-content; }\n.dls-code small { display: inline-block; width: 5ch; margin-right: 2ch; text-align: right; }\n.dls-pair { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr)); }\n.dls-pair section { min-width: 0; }\n@container studio (max-width: 920px) {\n  .dls-header,.dls-bar {gap:6px}\n  .dls-header .dls-tools {gap:4px}\n  .dls-header .dls-tools button {font-size:12px;padding:3px 6px;}\n  .dls-header .dls-identity {display:none;}\n  .dls-status span:first-of-type {max-width:120px;}\n  .dls-tree {flex-basis:160px;}\n}\n@container studio (max-width: 640px) {\n  .dls-panes { display: grid; grid-template-columns: 1fr; align-content: start; }\n  .dls-root .dls-grip { display: none; }\n  .dls-tree { max-height: 220px; border-bottom: 1px solid var(--dls-line); }\n  .dls-center { min-height: 410px; min-width: 0; max-height: 600px; }\n  .dls-inspector { border-top: 1px solid var(--dls-line); max-height: 550px; }\n  .dls-root .dls-tabs button, .dls-playback button, .dls-bar button { padding-inline: 6px; }\n  .dls-header, .dls-bar, .dls-playback { padding: 6px; }\n  .dls-record { flex-basis: 650px; }\n  .dls-name small, .dls-status span, .dls-row button span { max-width: 68cqw; }\n}\n\n.dls-formula {\n  width: 100%; min-width: 0; padding: 12px;\n  background: var(--dls-surface); color: var(--dls-ink);\n  border: 1px dashed var(--dls-brand); border-radius: 10px;\n  font-size: 13px; line-height: 1.55; text-align: left; white-space: normal;\n  overflow-wrap: anywhere; user-select: text;\n}\n.dls-formula .dls-formula-heading {\n  display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  font-size: 14px;\n}\n.dls-formula .dls-formula-heading button {\n  flex: none; width: 30px; padding: 0; font-size: 18px; line-height: 1;\n}\n.dls-formula .dls-formula-source { color: var(--dls-brand); font-size: 12px; }\n.dls-formula .dls-formula-equations {\n  display: grid; grid-template-columns: minmax(max-content, 1fr); gap: 8px;\n  margin: 9px 0; padding: 12px 8px; overflow-x: auto;\n  background: var(--dls-accent); border-radius: 7px;\n}\n.dls-formula math {\n  font-family: 'Cambria Math', 'STIX Two Math', math;\n  font-size: 17px; text-transform: none; letter-spacing: normal;\n}\n.dls-formula p { color: var(--dls-muted); font-size: 12px; line-height: 1.65; }\n.dls-formula .dls-formula-params {\n  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; font-size: 12px;\n}\n.dls-formula .dls-formula-params span {\n  padding: 2px 6px; border-radius: 5px; background: var(--dls-fill);\n}\n\n.dls-arch {\n  --wire: color-mix(in srgb, var(--dls-ink) 72%, var(--dls-bg));\n  --arch-selected:#ffb51b; --arch-linked:#28def2; --arch-active-ink:#102034;\n  --arch-route:light-dark(#c43c00,#ff942e);\n  display:flex; flex:1; flex-direction:column; min-height:180px; min-width:0;\n  overflow:hidden; color:var(--dls-ink); background:var(--dls-surface);\n}\n.dls-arch .arch-tools, .dls-arch .arch-key {\n  display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:6px 10px;\n  font-size:12px; color:var(--dls-muted);\n}\n.dls-arch .arch-tools button { padding:3px 8px; min-height:27px; color:var(--dls-ink); font-size:12px; }\n.dls-arch .arch-tools button:first-child, .dls-arch .arch-tools button:nth-child(3) { font-size:16px; width:28px; padding:0; line-height:1; }\n.dls-arch .arch-tools span { min-width:39px; text-align:center; font-variant-numeric:tabular-nums; }\n.dls-arch .arch-static { color:var(--dls-brand); border:1px solid var(--dls-line); border-radius:6px; padding:3px 7px; font-weight:600; }\n.dls-arch .arch-tools .arch-location { font:12px var(--dls-mono); margin-left:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1; }\n.dls-arch .arch-flow { min-height:0; max-height:40%; overflow:auto; color:var(--dls-muted); font-size:12px; }\n.dls-arch .arch-actions, .dls-arch .arch-steps { display:flex; align-items:center; gap:6px; padding:0 10px 6px; }\n.dls-arch .arch-actions { flex-wrap:wrap; }\n.dls-arch .arch-table { margin:0 10px 6px; color:var(--dls-ink); }\n.dls-arch .arch-table table { width:100%; border-collapse:collapse; font-size:12px; }\n.dls-arch .arch-table :is(th,td) { padding:4px 6px; text-align:left; vertical-align:top; border-bottom:1px solid var(--dls-line); overflow-wrap:anywhere; }\n.dls-arch .arch-table thead th { position:sticky; top:0; background:var(--dls-surface); }\n.dls-arch .arch-table button { max-width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; }\n.dls-arch .arch-table span { color:var(--dls-muted); }\n.dls-arch .arch-table code { font:12px var(--dls-mono); }\n.dls-arch .arch-parameters { margin-top:4px; padding-top:4px; border-top:1px dashed var(--dls-line); }\n.dls-arch .arch-parameters code { display:block; white-space:normal; overflow-wrap:anywhere; }\n.dls-arch .arch-table [data-selected=true] { background:color-mix(in srgb,var(--dls-brand) 10%,transparent); }\n.dls-arch .arch-actions code { min-width:60px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--dls-brand); }\n.dls-arch .arch-flow :is(button,select) { min-height:27px; font-size:12px; padding:3px 8px; color:var(--dls-ink); }\n.dls-arch .arch-actions select { max-width:min(100%,250px); background:var(--dls-bg); border:1px solid var(--dls-line); border-radius:6px; }\n.dls-arch .arch-actions input.arch-shape-hint { width:166px; min-height:27px; padding:3px 8px; font-size:12px; }\n.dls-arch .arch-actions [aria-invalid=true] { border-color:var(--dls-error); }\n.dls-arch .arch-actions [role=alert] { color:var(--dls-error); }\n.dls-arch .arch-steps { overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin; }\n.dls-arch .arch-step { display:flex; align-items:center; gap:4px; flex:none; }\n.dls-arch .arch-step button:first-child { display:grid; gap:2px; text-align:left; max-width:310px; white-space:nowrap; }\n.dls-arch .arch-step :is(strong,span) { overflow:hidden; text-overflow:ellipsis; }\n.dls-arch .arch-step span { font:11px var(--dls-mono); }\n.dls-arch .arch-step [aria-current=step] { border-color:var(--dls-brand); color:var(--dls-brand); }\n.dls-arch .arch-gaps { padding:0 10px 6px; overflow:auto; overflow-wrap:anywhere; max-height:7em; }\n.dls-arch .arch-gaps summary { cursor:pointer; }\n.dls-arch .arch-topic-shapes summary {padding:0 10px 6px;cursor:pointer;overflow-wrap:anywhere;}\n.dls-arch .arch-topic-shapes code {color:var(--dls-ink);font:600 12px var(--dls-mono);}\n.dls-arch .arch-card[data-related=false] > .arch-pick:not(:hover,:focus-visible,[aria-pressed=true]) { opacity:.62; }\n.dls-arch .arch-area {\n  position:relative; flex:1; min-height:0; overflow:hidden; border-block:1px solid var(--dls-line);\n  background:radial-gradient(color-mix(in srgb,var(--dls-ink) 10%,transparent) .8px,transparent 1px) 0 0 / 20px 20px,var(--dls-bg);\n}\n.dls-arch .arch-svg { position:absolute; inset:0; user-select:none; touch-action:none; cursor:grab; }\n.dls-arch .arch-svg:active { cursor:grabbing; }\n.dls-arch [data-tone=sky] { --paper:#d8ecff; --rim:#537da9; }\n.dls-arch [data-tone=peach] { --paper:#ffdfc4; --rim:#b37446; }\n.dls-arch [data-tone=mint] { --paper:#cef3e5; --rim:#458a7c; }\n.dls-arch [data-tone=gold] { --paper:#fff0b9; --rim:#ad8430; }\n.dls-arch [data-tone=lilac] { --paper:#e7e0ff; --rim:#8169b3; }\n.dls-arch [data-tone=rose] { --paper:#ffe0e8; --rim:#b65d7c; }\n.dls-arch .arch-pill { fill:#fff;fill-opacity:.74;stroke:var(--rim);stroke-opacity:.58;stroke-width:1; }\n.dls-arch .arch-svg .arch-count { font:700 13px var(--dls-mono); }\n.dls-arch .arch-echo {fill:var(--paper);opacity:.45;stroke:var(--rim);stroke-width:1.6;}\n.dls-arch .arch-svg .arch-op {font-size:16px;font-weight:650;}\n.dls-arch .arch-svg .arch-disclosure {font:600 23px var(--dls-mono);}\n.dls-arch .arch-svg .arch-note {fill:var(--dls-ink);font-size:12px;font-weight:500;}\n.dls-arch .arch-svg .arch-variable {fill:var(--dls-ink);font:italic 15px Georgia,serif;}\n.dls-arch .arch-wires .arch-link { stroke-dasharray:6 3; stroke-width:1.9; }\n.dls-arch .arch-attention-title:hover .arch-body {fill:#f1ecff;}\n.dls-arch .arch-link { stroke:var(--wire); fill:none; stroke-width:1.65; stroke-linejoin:round; }\n.dls-arch .arch-link[data-conditional=true] { stroke-dasharray:1 5; stroke-linecap:round; stroke-width:2.2; }\n.dls-arch .arch-head { fill:var(--wire); }\n.dls-arch .arch-link[data-lit=true] { stroke:var(--arch-route); stroke-width:3.8; stroke-linecap:round; }\n.dls-arch .arch-link[data-lit=true][data-conditional=true] { stroke-dasharray:2 6; }\n.dls-arch .arch-head[data-lit=true] { fill:var(--arch-route); }\n.dls-arch .arch-frame { fill:color-mix(in srgb,var(--paper) 9%,var(--dls-surface)); stroke:var(--rim); stroke-dasharray:5 4; stroke-width:1.7; }\n.dls-arch .arch-svg [role=button] { cursor:pointer; outline:none; }\n.dls-arch .arch-body, .dls-arch .arch-end rect { fill:var(--paper); stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-pick[data-alert=true] .arch-body { stroke:var(--dls-error); stroke-width:3; }\n.dls-arch .arch-pick[data-containing=true] .arch-body { stroke:var(--dls-brand); stroke-width:3; stroke-dasharray:7 3; }\n.dls-arch .arch-svg [role=button]:is(:hover,:focus-visible,[aria-pressed=true]) > rect {\n  stroke:var(--dls-brand); stroke-width:3; filter:drop-shadow(0 2px 4px color-mix(in srgb,var(--dls-brand) 30%,transparent));\n}\n.dls-arch .arch-svg [role=button]:focus-visible > rect { stroke-dasharray:6 3; }\n.dls-arch .arch-svg text { pointer-events:none; fill:#192940; font-size:13px; }\n.dls-arch .arch-svg .arch-title { font-size:17px; font-weight:680; letter-spacing:.05px; }\n.dls-arch .arch-svg .arch-caption { fill:#41526a; font:12px var(--dls-mono); }\n.dls-arch .arch-svg .arch-detail { fill:#31445e; font-size:12px; font-weight:600; }\n.dls-arch .arch-svg .arch-port-title { font-size:12px; font-weight:650; fill:#42536b; }\n.dls-arch .arch-svg .arch-shape { font:600 13px var(--dls-mono); }\n.dls-arch .arch-svg .arch-fn { font:italic 700 20px Georgia,serif; }\n.dls-arch .arch-ports circle { fill:white; stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-toggle rect { fill:#ffffffc9; stroke:var(--rim); stroke-width:1.2; }\n.dls-arch .arch-toggle path { fill:none; stroke:#192940; stroke-width:2; stroke-linecap:round; }\n/* A semantic fill replaces each category colour. Scope to the immediate\n   header, otherwise a selected container would tint every nested child. */\n.dls-arch [data-flow=linked] { --paper:var(--arch-linked); --rim:#006e83; }\n.dls-arch [data-flow=selected] { --paper:var(--arch-selected); --rim:#a53b00; }\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) > :is(.arch-body,rect:not([class])) {\n  fill:var(--paper); stroke:var(--rim); stroke-width:2.6; filter:none;\n}\n.dls-arch .arch-svg :is(.arch-card[data-flow=selected]>.arch-pick,.arch-end[data-flow=selected],.arch-part[data-flow=selected]) > :is(.arch-body,rect:not([class])) {\n  stroke-width:4; stroke:var(--rim); filter:drop-shadow(0 0 2px var(--arch-selected));\n}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-frame {stroke:var(--paper); stroke-width:3;}\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) text {fill:var(--arch-active-ink);}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-pick[data-alert=true] > .arch-body {stroke:var(--dls-error);stroke-width:4;stroke-dasharray:8 3;}\n.dls-arch .arch-svg [data-flow] > .arch-pick:focus-visible > .arch-body,\n.dls-arch .arch-svg [data-flow]:focus-visible > rect {stroke-dasharray:6 3;}\n.dls-arch .arch-swatch::before {content:'';display:inline-block;vertical-align:-1px;width:12px;height:10px;margin-right:5px;border:1px solid var(--rim);border-radius:3px;background:var(--paper);}\n.dls-arch .arch-key { gap:4px 14px; font-size:11px; }\n.dls-arch .arch-key span:last-child { margin-left:auto; }\n.dls-arch .arch-none { position:absolute; inset:0; display:grid; place-content:center; color:var(--dls-muted); pointer-events:none; }\n.dls-arch .arch-formula {\n  position:absolute; top:8px; right:8px; width:min(390px,100% - 16px); max-height:calc(100% - 16px);\n  overflow:auto; overscroll-behavior:contain; border:1px solid var(--dls-stroke); border-radius:12px;\n  background:var(--dls-surface); box-shadow:0 8px 32px #0002;\n}\n.dls-arch .arch-area { container: archviewport / inline-size; }\n@container archviewport (max-width:1150px) {\n  .dls-arch .arch-formula {width:min(330px,100% - 16px);max-height:45%;}\n}\n@container archviewport (max-width:670px) {\n  .dls-arch .arch-formula {width:calc(100% - 16px);top:auto;bottom:8px;max-height:38%;}\n}\n.dls-arch .arch-condition, .dls-arch .arch-condition label { display:inline-flex; align-items:center; gap:4px; }\n.dls-arch .arch-actions code.arch-break-path {flex:0 1 auto;max-width:clamp(100px,30%,420px);min-width:0;}\n.dls-arch .arch-points-count {font-variant-numeric:tabular-nums;white-space:nowrap;}\n.dls-arch .arch-condition input { width:72px; padding:3px 4px; min-height:27px; font:12px var(--dls-mono); }\n.dls-arch .arch-condition [aria-pressed=true] { border-color:var(--dls-error); color:var(--dls-error); font-weight:600; }\n.dls-arch .arch-measured {\n  display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 12px; margin:0 10px 6px; padding:4px 8px;\n  border-left:3px solid var(--dls-line); overflow-wrap:anywhere;\n}\n.dls-arch .arch-measured:has(strong) { color:var(--dls-ink); border-color:var(--dls-success); }\n.dls-arch .arch-measured[data-hit=true] { border-color:var(--dls-error); background:color-mix(in srgb,var(--dls-error) 7%,transparent); }\n.dls-arch .arch-measured [data-current=true] b { color:var(--dls-error); text-decoration:underline; }\n.dls-arch .arch-measured code { display:inline-block; max-width:100%; margin-right:8px; white-space:normal; font:12px var(--dls-mono); }\n.dls-arch .arch-break { color:var(--dls-muted); }\n.dls-arch .arch-break rect { fill:var(--dls-surface); stroke:currentColor; }\n.dls-arch .arch-break circle { stroke:currentColor; fill:none; stroke-width:1.6; }\n.dls-arch .arch-svg .arch-break text { fill:var(--dls-ink); }\n.dls-arch .arch-svg .arch-break[aria-disabled=true] { cursor:default; }\n.dls-arch .arch-svg .arch-break[aria-disabled=true][data-set=false][data-hit=false] { opacity:.55; }\n.dls-arch .arch-break:is([data-set=true],[data-hit=true]) { color:var(--dls-error); }\n.dls-arch .arch-break[data-set=true] circle { fill:currentColor; }\n.dls-arch .arch-svg .arch-break[data-set=true]:not([data-hit=true],:hover,:focus-visible) rect { stroke:currentColor; stroke-width:2.5; filter:none; }\n.dls-arch .arch-svg .arch-break[data-hit=true] rect { stroke-width:4; stroke:var(--arch-route); }\n.dls-arch .arch-svg .arch-card[data-pause] > .arch-pick { opacity:1; }\n.dls-arch .arch-svg .arch-card[data-pause] > .arch-pick[role=button] > rect.arch-body,\n.dls-arch .arch-svg .arch-end[data-pause][role=button] > rect:not([class]) {\n  stroke:var(--dls-error); stroke-width:5; filter:drop-shadow(0 0 4px var(--dls-error));\n}\n\n.dls-codeview {\n  display: flex; flex-direction: column; gap: 9px; min-width: 0;\n  color: var(--dls-ink); background: var(--dls-bg);\n}\n.dls-codeview-bar, .dls-codeview-related {\n  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;\n  color: var(--dls-muted); font-size: 12px;\n}\n.dls-codeview-bar code { color: var(--dls-ink); margin-right: auto; }\n.dls-codeview-bar small { font: 11px var(--dls-mono); color: var(--dls-success); }\n.dls-codeview-bar label { min-width: 0; }\n.dls-codeview [role=alert] { color: var(--dls-error); overflow-wrap: anywhere; }\n.dls-codeview-related { max-height: 82px; overflow: auto; flex: none; }\n.dls-codeview-editor { flex: 1 0 270px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }\n.dls-codeview-editor [role=status] { margin-left: auto; }\n.dls-codeview-viewport {\n  position: relative; display: flex; align-items: flex-start; flex: 1 1 0; min-height: 0;\n  overflow: auto; overscroll-behavior: contain; border-radius: 8px; border: 1px solid var(--dls-stroke);\n  --dls-code-height: 23px; --dls-code-surface: #121923;\n  --dls-code-target: color-mix(in srgb, var(--dls-brand) 19%, #1d2b40);\n  background: var(--dls-code-surface); color: #dce5f0; direction: ltr;\n  font: 13px/var(--dls-code-height) var(--dls-mono); font-variant-ligatures: none;\n}\n.dls-codeview-gutter {\n  position: sticky; left: 0; z-index: 1; flex: none; min-width: 5ch; padding-block: 8px;\n  background: #17212e; border-right: 1px solid #304156; user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button {\n  display: block; width: 100%; text-align: right; padding: 0 10px; min-height: 0;\n  height: var(--dls-code-height); white-space: nowrap; font: inherit; border: 0; border-radius: 0;\n  color: #97abc2; background: transparent; user-select: none; -webkit-user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button[data-target=true], .dls-codeview-text [data-target=true] { background: var(--dls-code-target); color: #fff; }\n.dls-codeview .dls-codeview-gutter button[data-target=true] { box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview .dls-codeview-gutter button:hover:enabled,\n.dls-codeview .dls-codeview-gutter button[aria-pressed=true] { color: #fff; background: #31577d; }\n.dls-codeview-text { flex: none; width: max-content; min-width: calc(100% - 5ch); padding-block: 8px; }\n.dls-codeview-text, .dls-codeview-text * {\n  -webkit-user-select: text !important; user-select: text !important; cursor: text;\n  white-space: pre; tab-size: 4;\n}\n.dls-codeview-text [data-line] { height: var(--dls-code-height); padding-inline: 14px 28px; }\n.dls-codeview-text [data-selected=true] { background: #203d5c; box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview-text ::selection { color: #fff; background: #315d90; }\n.dls-codeview-text [data-token=keyword] { color: #d4a6ff; font-weight: 600; }\n.dls-codeview-text [data-token=comment] { color: #91a6b7; font-style: italic; }\n.dls-codeview-text [data-token=string] { color: #a9daa0; }\n.dls-codeview-text [data-token=definition] { color: #83ccff; font-weight: 600; }\n.dls-codeview-text [data-token=call] { color: #94c8ff; }\n.dls-codeview-text [data-token=decorator], .dls-codeview-text [data-token=builtin] { color: #ffd68f; }\n.dls-codeview-text [data-token=constant], .dls-codeview-text [data-token=number] { color: #ffb792; }\n.dls-codeview-text [data-token=receiver] { color: #f699bc; }\n.dls-codeview-text [data-token=type], .dls-codeview-text [data-token=operator] { color: #84dcd5; }\n\n.dls-ws-home {\n  --ws-base:var(--dsw-alias-bg-base,Canvas);\n  --ws-panel:var(--dsw-alias-bg-layer-1,Canvas);\n  --ws-fill:var(--dsw-alias-bg-layer-2,ButtonFace);\n  --ws-ink:var(--dsw-alias-label-primary,CanvasText);\n  --ws-muted:var(--dsw-alias-label-secondary,GrayText);\n  --ws-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --ws-stroke:var(--dsw-alias-border-l2,ButtonBorder);\n  --ws-brand:var(--dsw-alias-brand-primary,LinkText);\n  --ws-wash:color-mix(in srgb,var(--ws-brand) 8%,var(--ws-panel));\n  container:dls-ws / inline-size;\n  flex:1;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;\n  font-size:14px;line-height:1.6;color:var(--ws-ink);background:var(--ws-base);\n}\n.dls-ws-home * {box-sizing:border-box;min-width:0}\n.dls-ws-content {max-width:1040px;margin:auto;padding:clamp(16px,4.5cqi,54px);display:grid;gap:20px}\n.dls-ws-home :is(h1,h2,p) {margin:0}\n.dls-ws-home h1 {font-size:clamp(23px,3.5cqi,31px);line-height:1.3;font-weight:650;letter-spacing:.02em}\n.dls-ws-home h2 {font-size:17px;font-weight:600}\n.dls-ws-home p {color:var(--ws-muted);line-height:1.8;font-size:14px}\n.dls-ws-home small,.dls-ws-home code {font-size:12px;color:var(--ws-muted)}\n.dls-ws-home code {font-family:ui-monospace,'Cascadia Code',Consolas,monospace;display:block;overflow-wrap:anywhere;user-select:text}\n.dls-ws-home svg {flex:none;color:var(--ws-brand)}\n.dls-ws-line,.dls-ws-heading,.dls-ws-actions,.dls-ws-options,.dls-ws-status {display:flex;align-items:center;gap:12px;flex-wrap:wrap}\n.dls-ws-line {justify-content:space-between}\n.dls-ws-heading {font-size:16px;font-weight:600;gap:9px}\n.dls-ws-card {background:var(--ws-panel);border:1px solid var(--ws-edge);border-radius:16px;box-shadow:0 4px 16px color-mix(in srgb,var(--ws-ink) 4%,transparent);overflow:hidden}\n.dls-ws-hero,.dls-ws-form {display:grid;gap:14px;padding:clamp(18px,4cqi,40px)}\n.dls-ws-hero {background:radial-gradient(ellipse at 100% 0%,color-mix(in srgb,var(--ws-brand) 13%,transparent),transparent 68%),var(--ws-panel)}\n.dls-ws-hero p {max-width:54em;text-wrap:pretty}\n.dls-ws-actions {margin-top:6px}\n.dls-ws-home :is(button,input,select) {font:inherit;line-height:1.5;color:inherit;border-radius:9px;border:1px solid var(--ws-stroke);background:var(--ws-panel);padding:8px 12px;max-width:100%}\n.dls-ws-home :is(button,select) {cursor:pointer}\n.dls-ws-home :is(button,input,select):disabled {cursor:default;opacity:.55}\n.dls-ws-home :is(button,input,select):focus-visible {outline:2px solid var(--ws-brand);outline-offset:-2px}\n.dls-ws-home button {display:flex;align-items:center;gap:8px;justify-content:center}\n.dls-ws-home button:hover:enabled {background:var(--ws-wash);border-color:var(--ws-brand)}\n.dls-ws-home .dls-ws-primary {color:var(--ws-base);border-color:var(--ws-ink);background:var(--ws-ink);padding-inline:18px;font-weight:600}\n.dls-ws-home .dls-ws-primary svg {color:inherit}\n.dls-ws-home .dls-ws-primary:hover:enabled {background:color-mix(in srgb,var(--ws-ink) 88%,var(--ws-base));color:var(--ws-base)}\n.dls-ws-home .dls-ws-quiet {font-size:13px;color:var(--ws-brand);border-color:transparent;padding:5px 7px;background:transparent}\n.dls-ws-home .dls-ws-link {flex:1;text-align:left;gap:14px;padding:12px;border:0;background:transparent}\n.dls-ws-link span {flex:1;display:grid;gap:3px}\n.dls-ws-link :is(strong,code) {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}\n.dls-ws-home .dls-ws-current {margin-top:10px;border:1px solid var(--ws-edge);background:var(--ws-base);padding:14px 16px}\n.dls-ws-current small {color:var(--ws-brand);flex:none;font-weight:600}\n.dls-ws-search {position:relative;width:min(100%,310px)}\n.dls-ws-search svg {position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--ws-muted)}\n.dls-ws-search input {width:100%;padding-left:36px;font-size:13px}\n.dls-ws-row {display:flex;align-items:center;gap:12px;padding:7px 14px 7px 7px}\n.dls-ws-row + .dls-ws-row {border-top:1px solid var(--ws-edge)}\n.dls-ws-options {max-width:45%;flex-wrap:nowrap;gap:5px}\n.dls-ws-options select {max-width:230px;font-size:12px;padding:6px;background:var(--ws-base);text-overflow:ellipsis}\n.dls-ws-options button {flex:none}\n.dls-ws-empty {text-align:center;padding:38px 16px}\n.dls-ws-form label {font-weight:600;display:grid;gap:7px}\n.dls-ws-form input {font-weight:400;width:100%}\n.dls-ws-preview {display:grid;gap:9px;background:var(--ws-wash);padding:18px;border-radius:12px}\n.dls-ws-preview code {font-size:14px;color:var(--ws-ink)}\n.dls-ws-status {font-size:13px;color:var(--ws-muted)}\n.dls-ws-status progress {accent-color:var(--ws-brand);width:110px;height:6px}\n.dls-ws-error,.dls-ws-form [role=alert] {color:var(--dsw-alias-state-error-primary,MarkText);overflow-wrap:anywhere;user-select:text}\n@container dls-ws (max-width:640px) {\n  .dls-ws-content {gap:14px}\n  .dls-ws-row {display:grid;gap:0;padding:6px}\n  .dls-ws-options {padding:0 10px 8px 10px;max-width:100%;justify-content:space-between}\n  .dls-ws-options select {flex:1}\n  .dls-ws-home .dls-ws-current {flex-wrap:wrap;gap:6px}\n  .dls-ws-current small {width:100%}\n  .dls-ws-current code {white-space:normal}\n}\n@container dls-ws (max-width:450px) {\n  .dls-ws-search,.dls-ws-actions button {width:100%}\n  .dls-ws-hero,.dls-ws-form {gap:10px}\n  .dls-ws-line {gap:8px}\n}\n\n.dls-current-project:not([hidden]) {display:flex;flex:1;min-height:0;min-width:0;overflow:hidden;}\n.dls-project-models {display:flex;flex:1 0 380px;flex-direction:column;min-width:0;min-height:0;}\n.dls-project-options,.dls-static-status {display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;}\n.dls-project-options,.dls-static-status {padding:10px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-project-options select {flex:1 1 220px;max-width:740px;font-family:var(--dls-mono);text-overflow:ellipsis;}\n.dls-project-options label {flex:1;}\n.dls-project-options small {margin-right:auto;}\n.dls-static-status {border-top:1px solid var(--dls-line);color:var(--dls-muted);gap:6px 16px;}\n.dls-static-status span:first-child {color:var(--dls-ink);font-weight:600;}\n.dls-static-status span:last-child {margin-left:auto;}\n.dls-position {text-overflow:ellipsis;overflow:hidden;white-space:nowrap;max-width:42%;direction:rtl;}\n.dls-scan-warnings {padding:6px 14px;flex:none;max-height:120px;overflow:auto;color:var(--dls-muted);font-size:12px;}\n.dls-scan-warnings p {line-height:1.8;}\n.dls-scan-result {margin:auto;display:flex;flex-direction:column;align-items:center;gap:14px;max-width:min(500px,94%);padding:18px;text-align:center;}\n.dls-scan-result strong {font-size:17px;}\n.dls-scan-result progress {flex:none;width:130px;}\n.dls-analysis-settings {flex:none;min-height:0;max-height:36%;overflow:auto;overscroll-behavior:contain;padding:4px 14px 12px;font-size:12px;background:var(--dls-surface);border-bottom:1px solid var(--dls-stroke);}\n.dls-analysis-settings .dls-project-options {padding:8px 0;}\n.dls-diagram-export {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;}\n.dls-diagram-export code {white-space:normal;overflow-wrap:anywhere;user-select:text;}\n.dls-diagram-export [role=alert] {color:var(--dls-error);}\n.dls-project-options>.dls-diagram-export {margin:0;max-width:100%;}\n.dls-project-options>.dls-diagram-export>button:first-child {color:var(--dls-brand);background:var(--dls-accent);}\n.dls-drawing-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 14px;font-size:12px;color:var(--dls-ink);background:var(--dls-accent);}\n.dls-measured {display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;padding:6px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-measured .dls-diagram-export {margin:0;}\n.dls-measured>code {overflow-wrap:anywhere;}\n.dls-analysis-settings p {margin:8px 0 0;color:var(--dls-muted);}\n.dls-analysis-settings p code {user-select:text;color:var(--dls-ink);}\n.dls-project-nav {background:var(--dls-surface);display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 14px;border-bottom:1px solid var(--dls-line);}\n.dls-project-nav .dls-divider {height:20px;border-left:1px solid var(--dls-stroke);margin-inline:4px;}\n.dls-project-nav button {font-size:12px;}\n.dls-project-nav button:not([aria-pressed=true]) {border-color:transparent;}\n.dls-desktop .dls-project-created {padding:10px 14px;background:var(--dls-accent);line-height:1.65;font-size:12px;}\n.dls-project-created button {margin-inline:6px;}\n\n.dls-method-home {\n  flex:1 1 0;display:flex;flex-direction:column;gap:14px;min-height:0;overflow:auto;\n  padding:clamp(14px,4cqw,46px) max(16px,calc((100% - 760px) / 2));\n  background:radial-gradient(color-mix(in srgb,var(--dls-ink) 9%,transparent) .8px,transparent 1px) 0 0/19px 19px,var(--dls-bg);\n}\n.dls-method-picker {margin-block-start:auto;}\n.dls-method-picker>small {color:var(--dls-brand);font-weight:650;letter-spacing:.09em;}\n.dls-method-picker h2 {margin-block:5px;font-size:clamp(21px,3.2cqw,27px);font-weight:650;line-height:1.4;}\n.dls-method-picker p,.dls-method-footer {color:var(--dls-muted);}\n.dls-method-picker p code {color:var(--dls-ink);}\n.dls-method-options {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-block:24px 14px;}\n.dls-root button.dls-method {\n  display:grid;grid-template-rows:auto auto 1fr auto;gap:9px;align-items:start;min-height:212px;\n  border:1px solid var(--dls-stroke);border-radius:16px;padding:clamp(16px,2.5cqw,24px);\n  text-align:left;background:var(--dls-surface);line-height:1.65;\n}\n.dls-method svg {padding:4px;color:var(--dls-brand);border-radius:10px;background:var(--dls-accent);}\n.dls-method:last-child svg {color:var(--dls-success);background:color-mix(in srgb,var(--dls-success) 12%,transparent);}\n.dls-method strong {font-size:18px;font-weight:650;}\n.dls-method span {color:var(--dls-muted);}\n.dls-method em {margin-top:9px;color:var(--dls-brand);font-weight:600;font-style:normal;}\n.dls-root button.dls-method:is(:hover:enabled,:focus-visible) {border-color:var(--dls-brand);background:color-mix(in srgb,var(--dls-brand) 5%,var(--dls-surface));}\n.dls-method-footer,.dls-ai-wait,.dls-draft-alert,.dls-result-line {\n  display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;font-size:12px;line-height:1.65;\n}\n.dls-method-footer>span,.dls-ai-wait>span,.dls-draft-alert>span {flex:1 1 240px;}\n.dls-method-home>.dls-prepare-run {flex:none;margin-bottom:auto;overflow:hidden;border:1px solid var(--dls-line);border-radius:12px;background:var(--dls-surface);}\n.dls-method-home .dls-forward {border:0;max-height:none;}\n.dls-method-home .dls-forward-body {max-height:44vh;}\n.dls-analysis-flow,.dls-analysis-flow>.dls-prepare-run:not([hidden]) {display:contents;}\n.dls-result-view {display:flex;min-width:0;min-height:0;flex:1;}\n.dls-stepbar {display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;flex:none;padding:6px 10px;\n  background:var(--dls-surface);border-bottom:1px solid var(--dls-line);font-size:12px;}\n.dls-stepbar:focus-visible {outline:2px solid var(--dls-brand);outline-offset:-2px;}\n.dls-root .dls-stepbar button {display:inline-flex;align-items:center;gap:6px;padding:3px 9px;min-height:28px;white-space:nowrap;}\n.dls-stepbar button[data-action=continue]:enabled {color:var(--dls-success);font-weight:600;}\n.dls-stepbar button[data-action=stop]:enabled {color:var(--dls-error);}\n.dls-stepbar button.dls-primary::before,.dls-stepbar button[data-action=continue]::before {content:'';border:5px solid transparent;border-left:8px solid currentColor;border-right:0;}\n.dls-stepbar button[data-action=stop]::before {content:'';background:currentColor;width:9px;height:9px;border-radius:2px;}\n.dls-stepbar kbd {font:11px var(--dls-mono);color:var(--dls-muted);}\n.dls-stepbar [role=status] {font-size:12px;color:var(--dls-muted);margin-inline-start:4px;}\n@container studio (max-width:900px){.dls-stepbar kbd {display:none;}.dls-stepbar [role=status] {margin-inline-start:0;}}\n@container studio (max-width:600px){.dls-root .dls-stepbar button {padding:2px 6px;gap:3px;}.dls-stepbar {gap:3px;padding:4px 6px;}}\n.dls-ai-wait,.dls-draft-alert,.dls-result-line {padding:8px 14px;background:var(--dls-accent);border-bottom:1px solid var(--dls-line);}\n.dls-method-home .dls-draft-alert {border:1px solid var(--dls-stroke);border-radius:10px;background:var(--dls-surface);}\n.dls-draft-alert [role=alert],.dls-result-line [role=alert] {color:var(--dls-error);overflow-wrap:anywhere;}\n.dls-result-line {max-height:24%;overflow:auto;flex:none;background:var(--dls-surface);}\n.dls-result-line .dls-sample-shapes {flex:1 1 190px;overflow-wrap:anywhere;}\n.dls-result-line details[open] {flex-basis:100%;}\n.dls-result-line details p {padding-block:4px;color:var(--dls-muted);}\n@container studio (max-width:560px){\n  .dls-method-options {grid-template-columns:minmax(0,1fr);margin-block:16px 10px;gap:10px;}\n  .dls-root button.dls-method {min-height:auto;grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto auto auto;gap:4px 13px;}\n  .dls-method svg {grid-row:1/4;}\n  .dls-method em {margin-top:0;}\n}\n\n.dls-forward {flex:none;min-width:0;max-height:52%;display:flex;flex-direction:column;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}\n.dls-forward-head {display:flex;align-items:center;gap:4px 10px;flex-wrap:wrap;padding-right:10px;overflow:auto;flex:none;max-height:12em;}\n.dls-forward-hint {padding:0 14px 6px;}\n.dls-root .dls-forward-line {flex:1 1 300px;min-width:0;display:flex;align-items:center;gap:12px;text-align:left;border:0;border-radius:0;padding:7px 14px;}\n.dls-forward-line strong,.dls-forward-line span:last-child {flex:none;color:var(--dls-brand);}\n.dls-forward code,.dls-forward pre,.dls-forward input {font-family:var(--dls-mono);}\n.dls-forward-summary {min-width:0;flex:1;display:flex;flex-wrap:wrap;gap:2px 14px;white-space:normal;max-height:7em;overflow:auto;overscroll-behavior:contain;}\n.dls-forward-summary code {min-width:0;overflow-wrap:anywhere;white-space:normal;font-size:12px;}\n.dls-forward-line[aria-expanded=true] .dls-forward-summary {max-height:3.4em;}\n@container studio (max-width: 560px) {\n  .dls-forward-head {justify-content:flex-end;gap:0;}\n  .dls-root .dls-forward-line {flex-wrap:wrap;justify-content:space-between;gap:4px 8px;padding:5px 10px;}\n  .dls-forward-summary {order:1;flex-basis:100%;max-height:8.5em;}\n  .dls-forward-line[aria-expanded=true] .dls-forward-summary {display:none;}\n}\n.dls-forward-body {overflow:auto;overscroll-behavior:contain;padding:0 14px 10px;}\n.dls-forward small {font-size:12px;color:var(--dls-muted);}\n.dls-forward fieldset {padding:0;min-width:0;margin:0;border:0;}\n.dls-forward-port {border-top:1px solid var(--dls-line);margin:6px 0;padding-top:2px;}\n.dls-forward-port>div,.dls-forward fieldset>div:not(.dls-forward-port),.dls-forward-actions,.dls-forward label {display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;margin:5px 0;}\n.dls-forward label {margin:0;gap:6px;min-width:0;}\n.dls-forward label:has(input:not([type=checkbox])) {flex:1 1 210px;}\n.dls-root .dls-forward label :is(input:not([type=checkbox]),select) {flex:1;min-width:7em;width:auto;padding:3px 6px;}\n.dls-root .dls-forward input[type=checkbox] {width:16px;min-height:16px;margin:0;}\n.dls-forward-preview {border-radius:7px;padding:8px 12px;background:var(--dls-fill);margin-block:8px;}\n.dls-forward-preview pre {white-space:pre-wrap;user-select:text;word-break:break-word;font-size:12px;margin:5px 0;}\n.dls-forward p {margin:5px 0;}\n.dls-forward [role=alert],.dls-forward-preview p {color:var(--dls-error);}\n.dls-forward-actions progress {max-width:110px;}\n.dls-forward-body>.dls-forward-actions {position:sticky;bottom:-10px;margin-bottom:0;padding-block:7px;background:var(--dls-surface);border-top:1px solid var(--dls-line);}\n.dls-forward-body {scroll-padding-bottom:72px;}\n@media (max-height:660px) { .dls-forward-body>.dls-forward-actions {position:static;} }\n.dls-forward-setup {display:grid;gap:3px;margin-block:6px;padding:6px 10px;border-inline-start:3px solid var(--dls-brand);background:var(--dls-fill);}\n.dls-forward[data-preparing=true] {max-height:min(42%,370px);}\n.dls-forward[data-preparing=true] .dls-forward-setup {grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 12px;}\n.dls-forward-setup .dls-forward-points {grid-column:1/-1;grid-row:2;max-height:6em;overflow:auto;}\n.dls-forward[data-preparing=true] .dls-forward-setup>span {grid-column:1/-1;}\n.dls-forward[data-preparing=true] .dls-forward-setup>label {grid-row:1;grid-column:2;}\n@container studio (max-width:690px) {\n  .dls-forward[data-preparing=true] .dls-forward-setup {display:flex;flex-direction:column;align-items:flex-start;}\n}\n.dls-forward.dls-forward-debug {max-height:min(34%,20em);overflow:auto;overscroll-behavior:contain;}\n.dls-forward-controls,.dls-forward-points,.dls-forward-points>div,.dls-forward-tensors {display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;min-width:0;}\n.dls-forward-controls {flex:none;padding:5px 12px;border-bottom:1px solid var(--dls-line);}\n.dls-forward-controls strong,.dls-forward-points strong {color:var(--dls-brand);}\n.dls-forward-controls progress {width:4em;}\n.dls-root :is(.dls-forward-controls,.dls-forward-points) button {min-height:26px;padding:2px 8px;}\n.dls-forward-debug-body {min-height:4em;overflow:auto;overscroll-behavior:contain;padding:4px 12px;}\n.dls-forward-debug-body details details {margin-inline-start:12px;}\n.dls-forward-points>div,.dls-forward-tensors code {padding:2px 6px;background:var(--dls-fill);border-radius:4px;}\n.dls-forward-points code,.dls-forward-tensors code {white-space:pre-wrap;user-select:text;overflow-wrap:anywhere;min-width:0;}\n.dls-forward-tensors {margin-block:3px;}\n\n/* dls-experiment-start */\n.dls-exp-page {display:flex;flex:1;height:100%;min-width:0;min-height:0;overflow:hidden;}\n.dls-experiments {\n  --exp-bg:var(--dsw-alias-bg-base,Canvas);\n  --exp-surface:var(--dsw-alias-bg-layer-1,Canvas);\n  --exp-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --exp-muted:var(--dsw-alias-label-secondary,GrayText);\n  --exp-brand:var(--dsw-alias-brand-primary,LinkText);\n  --exp-wash:color-mix(in srgb,var(--exp-brand) 7%,var(--exp-surface));\n  flex:1;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;\n  background:var(--exp-bg);color:var(--dsw-alias-label-primary,CanvasText);\n  padding:0 12px 16px;font-size:13px;line-height:1.6;overflow-wrap:anywhere;\n}\n.dls-experiments * {box-sizing:border-box;min-width:0}\n.dls-experiments button,.dls-experiments input {font:inherit;color:inherit;border:1px solid var(--exp-edge);background:var(--exp-surface);border-radius:7px;padding:5px 10px}\n.dls-experiments button {cursor:pointer;text-align:left;white-space:normal;height:auto;overflow-wrap:anywhere;max-width:100%}\n.dls-experiments button:hover {color:var(--exp-brand);background:var(--exp-wash)}\n.dls-experiments :is(input,button):focus-visible {outline:2px solid var(--exp-brand);outline-offset:1px}\n.dls-experiments .dls-exp-tools {display:flex;gap:7px;position:sticky;top:0;z-index:1;padding:12px 0 8px;background:var(--exp-bg)}\n.dls-experiments input {flex:1}\n.dls-experiments h3 {display:flex;align-items:center;gap:7px;font-size:13px;margin:6px 0 8px}\n.dls-experiments h3 span {color:var(--exp-brand);background:var(--exp-wash);padding:0 7px;border-radius:20px;font-size:12px;font-variant-numeric:tabular-nums}\n.dls-experiments article {padding:11px 13px;margin-bottom:10px;border:1px solid var(--exp-edge);border-radius:11px;background:var(--exp-surface)}\n.dls-experiments article button {display:block;border:none;padding:0;background:transparent;border-radius:3px}\n.dls-experiments article button:hover {text-decoration:underline;text-underline-offset:3px}\n.dls-experiments .dls-exp-title {font-size:14px;font-weight:600;line-height:1.5}\n.dls-experiments .dls-exp-topic,.dls-experiments .dls-exp-path,.dls-experiments p {font-size:12px;color:var(--exp-muted)}\n.dls-experiments .dls-exp-path {margin-top:8px}\n.dls-experiments .dls-exp-quote {border-inline-start:2px solid var(--exp-edge);padding-inline-start:9px;margin-top:9px}\n.dls-experiments .dls-exp-quote[data-kind=conclusion] {border-color:var(--exp-brand)}\n.dls-experiments .dls-exp-line {color:var(--exp-brand);font-size:12px;font-weight:500;margin-bottom:2px}\n.dls-experiments .dls-exp-related {display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}\n.dls-experiments .dls-exp-link {color:var(--exp-brand);font-size:12px;padding:3px 8px;border-radius:6px;background:var(--exp-wash)}\n/* dls-experiment-end */\n\n/* Anchor the studio to the existing centre track. Slot wrappers may be\n   inserted between the mount and overlay, so grid inheritance is unreliable. */\nbody:has(.dls-platform-mount:not([hidden])) [data-sidebar-right-open][data-sidebar-right-panel=\"push\"] {anchor-name:--dls-push-panel;}\nbody:has(.dls-platform-mount:not([hidden])) [data-rightbar-col] {anchor-name:--dls-right-track;}\n[data-shell-overlay]:has(.dls-platform-mount:not([hidden])) {z-index:auto;}\n.dls-platform-mount {\n  position:fixed;--dls-native-left:280px;\n  top:var(--dsh-frame-chrome-top,0px);bottom:0;\n  left:var(--dsh-windows-sidebar-width,var(--dls-native-left));\n  right:anchor(--dls-push-panel left,anchor(--dls-right-track left,0px));\n  display:flex;\n  z-index:8;pointer-events:none!important;\n}\n[data-sidebar-collapsed] .dls-platform-mount {--dls-native-left:56px;}\nhtml[data-platform=darwin] [data-sidebar-collapsed] .dls-platform-mount,\n[data-sidebar-drawer] .dls-platform-mount {--dls-native-left:0px;}\n.dls-platform-mount > :is(.dls-platform,.dls-platform-failure) {min-width:0;min-height:0;}\n.dls-platform-mount[hidden],.dls-platform [hidden] {display:none!important;}\n.dls-desktop.dls-platform {flex-direction:column;background:transparent;pointer-events:none;overflow:hidden;}\n.dls-platform * {box-sizing:border-box;}\n.dls-platform-nav {pointer-events:auto;display:flex;align-items:center;gap:8px;flex:none;min-height:45px;padding:6px 12px;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:13px;flex-wrap:wrap;}\n.dls-platform-nav button {font:inherit;color:inherit;border:1px solid transparent;background:transparent;cursor:pointer;white-space:nowrap;border-radius:7px;padding:6px 10px;}\n.dls-platform-nav button:hover {background:var(--dls-fill);}\n.dls-platform-nav .dls-leave {border-color:var(--dls-stroke);}\n.dls-platform-nav .dls-leave:before {content:'←';padding-right:7px;}\n.dls-platform-nav button[aria-pressed=true] {background:var(--dls-accent);color:var(--dls-brand);border-color:var(--dls-stroke);font-weight:600;}\n.dls-platform-title {flex:1;min-width:95px;padding-inline:7px;display:grid;gap:1px;}\n.dls-platform-title :is(strong,small) {text-overflow:ellipsis;white-space:nowrap;overflow:hidden;}\n.dls-platform-title small {font-size:11px;color:var(--dls-muted);}\n.dls-platform-row {flex:1;min-height:0;min-width:0;display:flex;overflow:hidden;}\n.dls-platform-row > :is(div,aside){display:flex;flex:none;flex-direction:column;min-width:0;min-height:0;overflow:hidden;}\n.dls-platform-row > .dls-platform-model {flex:1;background:var(--dls-bg);}\n.dls-platform-model,.dls-platform-preview,.dls-platform-divider {pointer-events:auto;}\n.dls-native-seat {position:relative;flex:1;min-height:0;min-width:0;pointer-events:none;}\n.dls-platform-preview {flex:none;overflow:auto;max-height:35%;padding-top:10px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-platform-preview .dls-ref-card {max-height:none;}\n.dls-platform-divider {width:6px;flex:none;cursor:col-resize;padding:0;border:0;background:var(--dls-line);touch-action:none;}\n.dls-platform-divider:is(:hover,:focus-visible){background:var(--dls-brand);}\n.dls-platform-mount>.dls-platform-failure {pointer-events:auto;flex:1;background:var(--dsw-alias-bg-base,Canvas);}\n/* Leave the host's drawer/traffic-light controls outside the painted nav. */\n.dls-platform-mount .dls-platform-nav {margin-left:var(--dsh-frame-leading-clearance,0px);}\n@container dls-layout (max-width:960px){.dls-platform-title small{display:none}.dls-platform-nav{gap:3px;}}\n@container dls-layout (max-width:590px){.dls-platform-title{display:none}.dls-platform-nav button{padding:5px 6px;}}\n\n.dls-overview {\n  container: dls-overview / inline-size;\n  display:flex; flex:1; flex-direction:column; min-width:0; min-height:0;\n  overflow:auto; background:var(--dls-bg); color:var(--dls-ink);\n}\n.dls-overview-tools,.dls-overview-actions,.dls-overview-zoom {\n  display:flex; gap:5px; align-items:center; flex-wrap:wrap; min-width:0;\n}\n.dls-overview-tools,.dls-overview-info {\n  padding:7px 10px; font-size:12px; background:var(--dls-surface);\n}\n.dls-overview-tools { flex:none; border-bottom:1px solid var(--dls-line); }\n.dls-overview-tools > strong,.dls-overview-actions > span {\n  flex:1 1 110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n}\n.dls-root .dls-overview button,.dls-root .dls-overview select { min-height:27px; padding:3px 7px; }\n.dls-root .dls-overview select { flex:1 1 145px; width:auto; max-width:100%; text-overflow:ellipsis; }\n.dls-overview-zoom { gap:1px; margin-inline-start:auto; }\n.dls-overview-zoom button { border-color:transparent; }\n.dls-overview-scroll { flex:0 1 auto; overflow:auto; min-height:140px; overscroll-behavior:contain; padding-block:12px; }\n.dls-overview-drawing { margin-inline:auto; overflow:hidden; border-radius:10px; }\n.dls-overview-drawing > svg { width:100%; height:auto; display:block; }\n.dls-overview-info { flex:none; max-height:max(96px,36%); overflow:auto; border-top:1px solid var(--dls-line); overflow-wrap:anywhere; user-select:text; }\n.dls-overview-info small { display:block; margin-top:3px; }\n.dls-overview-notes { margin-top:5px; }\n.dls-overview-notes summary { color:var(--dls-brand); }\n.dls-overview-notes article { border-top:1px solid var(--dls-line); margin-top:6px; padding-block:7px; }\n.dls-overview-notes p { white-space:pre-wrap; margin:4px 0; }\n.dls-overview-notes button { margin-inline-start:7px; }\n@container dls-overview (max-width:440px) {\n  .dls-overview-tools,.dls-overview-info { padding:5px; }\n  .dls-overview-actions > span { flex-basis:100%; white-space:normal; }\n  .dls-overview-tools > .dls-tabs { flex-basis:100%; }\n  .dls-root .dls-overview button { padding-inline:5px; }\n}\n",["深度学习工作台","已完成","部分记录","失败","已跳过","进入","退出","异常","精确","抽样","未采集","未知","未登记模块","搜索节点","上一页","下一页","依赖图，方向键平移，加减键缩放","异常 · ","没有匹配的节点","清除筛选并定位","缩小","放大","适配","定位","本页节点","页内边","仅连接可见节点，拖动平移，滚轮缩放","模块层级","折叠","展开","筛选路径或类型","没有可显示的模块","加载更多","按源码定义展开 · 未运行项目","按实例去重 · 右侧为记录调用数","无张量","未采集，需重新诊断","空张量","最小值","最大值","均值","标准差","有限值","观测范围内无有限值","观测范围内有限值相同","本地切片，起点","无可用切片","没有调用事件，可检查采集范围和运行错误","记录对照","固定当前记录后，打开历史、导入另一份记录或重新诊断。","设为对照记录","清除对照","基准","当前","输入摘要","无法确认","一致","不同","满足记录对照条件","条件不足，不能直接比较结果","已检查项未发现变化","跨运行调用对照","第","次调用，按路径、类型及次序对齐","没有唯一对应的基准调用，不推测匹配。","输入","输出","同次运行的调用对照","在属性栏固定一次调用，再定位其他调用。","固定","调整层级栏宽度","调整属性栏宽度","单独授权小张量原值","仅适用于刚接入的可信记录。选择同一原始诊断文件在本地核对，默认不开放任何原值。仅完整采集、至多 128 个有限值的根输入或本次输出可选。","核对原始记录","选择原始记录预览","没有可授权的完整小张量。未保存、超限或部分切片无法共享。","授权后，本会话下一次调用工具时将把所示数值写入会话并交给所选 AI。授权限本次调用，采集或接入五分钟后过期，已发送内容无法收回。","仅授权这份原始输入一次","仅授权此完整输出张量一次","授权所选字段","更新扩展","项目扩展","导入可信的维度声明，再为当前项目启用。仅在本次工作台使用，按模型根输入输出及形状匹配，不解释隐藏通道。","扩展声明过大","导入扩展声明","停用","启用","移除声明","形状不符或没有对应证据，未应用标签。","简图","详细数据流","实际传递","属性","FX 符号","依赖图","会话引用","源码","符号节点","操作","目标","符号节点不能证明本次输入经过此处。","按注册路径查看模块","模块类型","注册路径","根模块","别名","直接参数","子树去重","可训练","调用次数","查看源码","请指定调用以查看张量。","本次记录未覆盖该模块。","调用","取消固定","固定调用","对照","未记录退出事件","异常事件","仅表示已观测范围","父调用","已知上游","已知下游","实测参数","显示整次调用的已有证据。推理未采集梯度。","扩展","脱敏预览","请选择一条实际调用事件。","绑定后，当前会话工具可读取该选区。移动游标不会自动更换绑定。","仅限预览，需打开当前会话中的记录才能绑定。","已授权","暂无已核实的授权选区","绑定选区","撤销选区","返回会话","项目","记录","时间","种子","代码","配置","权重文件","参数与缓冲区","当前工作区与记录的版本一致性尚未确认。源码需逐文件核验。","环境与采集预算","覆盖与限制","函数式操作和直接调用 forward 可能缺失。仅显示能确认的依赖。","轨迹","独立符号追踪，分支受追踪条件限制。","本次输入 · 仅显示已证实的张量传递，空白表示关系未知。","无符号节点，可切换到实际传递或轨迹","未记录调用，请检查记录状态","层级","检查器","回放","回放事件","上一步","下一步","进入子调用","跳过调用","移除标记","标记","下一标记","首次可见异常","仅含可见的非有限值和异常事件，不能据此判定根因","下一异常","采集说明","警告","选中模型模块或一段源码，即可在这里预览引用。","当前引用","代码选区","已选模块","移除引用预览","仅本地预览。请用“接入项目记录”核实来源后再加入对话。","收起预览","查看全文","加入对话草稿","核验选区","已加入草稿，尚未发送。可在右侧编辑或移除。","选区过长，请缩短后再试。","正在准备技能草稿…","正在检查目标会话的技能…","已准备 /algorithm-development 草稿，请在右侧补充目标后手动发送。","技能草稿尚未就绪。","已准备","会话未就绪，稍后可重新准备草稿。","正在读取历史","正在恢复记录","仅支持版本 1 的诊断记录","正在执行诊断","导入诊断 JSON","正在校验记录","当前会话","未连接会话 · 本地只读","切换工作区","全屏","项目已创建 · Git 已初始化","项目已创建 · Git 尚未初始化","准备技能草稿","关闭提示","项目模型","推理诊断","历史","返回记录","新建诊断","查询引用授权","未绑定 · 刷新","正在核对授权","此会话没有已绑定选区。","撤销引用授权","导出无切片记录","正在导出","包含模块名、相对路径与统计，请勿直接当作 AI 摘要","取消诊断","关闭","会话历史","此会话还没有诊断记录。","合成前向","本地推理诊断","从一次前向推理开始","检查模型层级、追踪张量传递，逐步回放已记录的调用。","请在上方选择项目会话。未绑定时可导入记录并在本地回放。","快速开始与最小适配示例","导入 weather-fault.json，点击“首次可见异常”。在对照页固定记录，再导入 weather-studio.json。","预检使用当前项目内的配置，如 studio.json。Python 入口必须来自你信任的项目。","本地导入不会绑定会话。需源码与 AI 协作时，在项目目录中准备去掉原值的诊断记录，再选择“接入项目记录”。","Python 解释器绝对路径","项目内配置相对路径","静态预检读取配置和源文件。请只使用可信项目与解释器。","静态预检","正在预检","核对入口、输入、读取范围与预算","未授予执行票据。可接入项目内已完成的离线记录。","本次将执行项目代码和配置中启用的追踪。文件保护不保证网络隔离。","确认执行一次诊断","放弃","离线诊断记录 · 工作区相对路径","项目内的 .json 文件","接入项目记录","正在接入项目记录","由宿主校验后接入当前会话。仅本地查看请使用导入诊断 JSON。","本地导入","合成前向 · 实测记录","会话记录","工作区版本待核验","返回模型修改输入","父目录或会话发生变化，未创建项目。","无法创建视图","工作台暂时无法显示","重试打开","输入末维与声明不符","维数或通道数与声明不符","同一张量有多个来源，已停止该处追踪","推荐 ","所选输入端口不存在","达到追踪上限","窗口注意力的输入维数或通道无法确认","输出未采集或多输出依赖不明确","缺少可确认的算子或端口依赖","达到端口追踪上限","缺少可确认的广播维度","中间表达式改变了值，无法沿用形状","存在无法区分调用的循环依赖","没有可确认的输出端口路径","张量身份缺失或变化，未追踪到模块输出","无法构造此入口，请改用诊断配置","模型入口名称或源码位置无效","预设","预设名称或文件无效","入口不接受预设","必填参数","现有实例不能再传入构造参数","构造参数名称无效","无","入口","输入数量与入口签名不符","布尔值","有限数值","1 至 16","合成输入总计超过 64 MiB，请缩小尺寸","请至少提供一个张量输入","请按 B=1, H=224 填写维度绑定","参数 ","启用时 ","AI 补充 ","专题 ",",i)||shape(entry)||(hint?`推荐 ${hint}`:","布尔开关","标量","未采集形状","维度待核对","阶段","像素","像素 阶段","像素阶段","模块输出","模型输出","输入数据","输出数据","重复层组","多路汇合","处理步骤","模块内部","特征处理","中间特征","模型结构","对话补充 · 非实测","实测调用","源码结构 · 非实测",",refs?`另接 ${refs}`:","展开 ›","选区过长，请缩短后再引用。","源码分析","诊断","模块","（自定义）","请选取更短的代码片段。","请先在右侧连接当前项目会话。","项目、选区或会话已变化，未加入草稿。","当前草稿暂不可编辑，请检查会话状态。","源码声明","指定输入","推荐输入","静态推导","会话补充","静态示意（非实测）","单样本每头，省略附加键值","未核实","缩放","掩码后得分","沿键归一化","权重乘 V","输出投影","拼接各头","注意力权重与 V 相乘","沿键的维度归一化","可选掩码","按每头键维数缩放","Q 与转置后的 K 相乘","查看公式","收起","缩放点积注意力","每头示意","头数未知","数学结构示意 · 仅边界形状来自记录","同名参考结构 · 算子身份未核实","该会话尚未在前台挂载。","当前会话目录已变化，请重新加载项目资料。","请选择项目内的相对文件路径。","原文行号必须为正整数。","原生侧栏打开失败，请检查相应的查看器是否可用。","原文预览未能打开。","请先选择项目会话。","对话尚未就绪，请稍后重试。","会话已变化，请重新选择引用内容。","会话已关闭或正在重新连接。","请先选择要引用的内容。","输入框正忙或不可编辑，请稍后重试。","未能追加引用，原草稿已保留。","/algorithm-development 请检查当前新建算法项目的代码、配置、测试、Git 和研发目录。结合我补充的研究目标梳理需求、基线和评价方法，保留现有成果，按规范分阶段确认。不要自动安装依赖、训练、提交或推送。","新项目会话尚未就绪。","新项目会话中没有可用的 algorithm-development 技能，未写入草稿。","目标会话已改变，未写入草稿。","模型入口或本轮编号无效，请重新分析。","按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。详细数据流仅用 portShapes 补有依据的缺口。只做静态分析，无需代运行。","会话或分析目标已改变，请重新选择。","原生输入框尚未就绪，请稍后重试。","暂时无法核对当前会话的技能，请重试。","当前会话没有可用的 dlstudio-model-graph 技能，请重试或切换到程序直出。","输入框内容已变化，请核对草稿后重试。","会话输入框已变化，请核对草稿后重试。","未能写入分析草稿，请检查输入框后重试。","图解和本轮分析不一致，请核对入口与版本。","完成前向","继续","已到模型输出，完成本次前向并保存记录","运行到下一个断点或结束","步过","从输入运行到当前模块的输出，从输出前进到同级或上级边界","步入","停在下一个模块输入或输出，遇到子模块时进入子模块","单步","单步执行到下一个模块输出，查看该层结果","停止","请求终止这次前向","预检并确认启动调试，暂停后才能单步执行","已到根模块输出，请完成本次前向","调试状态与本次运行不匹配。","调试事件顺序或字段异常。","未收到本次暂停的运行端回执。","实测记录与调试入口不匹配。","本次调试已失效。","请在当前模型页面确认调试。","线性投影","X 和 Y 分别代表当前投影的输入和输出。W 的每行对应一个输出特征，偏置 b 可省略。","将 n 个注意力头的输出沿最后的特征轴拼接。","查询与转置键相乘","对第 h 个头，查询矩阵乘以键矩阵的转置。结果每行对应一个查询，每列对应一个键。","分数缩放","将原始分数 Rₕ 除以 √dₖ。dₖ 表示每个头的键向量维数。","M 为可选的加性掩码。布尔屏蔽位置等效于加上 −∞，无掩码时 M 取零。","归一化轴 dim","指数归一化","x 表示一个查询对应的分数。i、j 沿最后一轴遍历各键，y 为归一化权重。减去有限的行最大值 m 可避免指数上溢。","与值矩阵相乘","对第 h 个头，用权重矩阵 Aₕ 的每一行加权汇总 Vₕ 中的值向量。若训练时启用 Dropout，Aₕ 表示应用 Dropout 后的权重。","偏置","具体轴未核实","对数归一化","输入特征数","输出特征数","线性映射","对最后一轴做映射。W 的行对应输出特征，列对应输入特征。未启用偏置时省略 b。","整流线性单元","逐元素保留正值，其余置零。","近似方式","高斯误差线性单元","这里采用双曲正切近似。","Φ 是标准正态分布的累积分布函数。","归一化形状","稳定项 ε","层归一化","在 normalized_shape 指定的末尾若干轴求均值和总体方差。ε 稳定分母。无缩放时 γ 取 1，无偏置时 β 取 0。","逻辑函数","逐元素将有限实数映射到 (0, 1)。","双曲正切","逐元素将有限实数映射到 (−1, 1)。","自门控激活","逐元素将输入乘以其 Sigmoid 值。","丢弃概率 p","随机失活","上式用于训练，r 为独立采样的保留标记。训练时 p = 1 则全部置零。评估时直接返回输入。","词表大小","向量维数","嵌入查表","xᵢ 是整数索引，取嵌入表 W 中对应的一整行作为向量。","输入通道","输出通道","分组数","核尺寸","步幅 s","膨胀率 d","填充","二维卷积","PyTorch 计算互相关。p 为输出位置，k 为核内偏移，⊙ 表示逐坐标乘法。X 已按配置填充，c 遍历输出通道 o 所属组的输入通道。b 为可选偏置。","数学表达式","注意力数学示意 · 未执行","源码算子 · 标准数学定义","数学示意 · 不代表独立的实测调用","标准数学定义","同名参考通式 · 算子身份未核实","数学公式","关闭公式","父级模块","路径未知","实测","声明","推荐","推导","给定","专题","AI 补充","未覆盖","可选 None","相加","逐元素运算","后换轴","外部模块","外部父类","条件调用","条件路径","参数引用","层","层数未知","头","此容器通常不会直接调用，请在实际调用的子模块或上级模块设置断点。","此处只引用参数，请在实际调用的模块设置断点。","次","每次","移除断点","添加断点","当前暂停","调试期间已锁定","最多 32 个断点","入","出","静态","追踪","选择","静态端口","内含选中模块","内含当前调用","模型边界","条件依赖","模型","形状表上一页","形状表下一页","模块形状表","全图形状证据不足","专题原形状 · 已更改输入","专题形状 · 非实测","断点","移除","添加","模块计算前","返回调用方前","调用序号","调用序号，0 表示每次","0 表示每次，或指定第 1 至 10000 次调用","模块断点与实测形状","重新定位当前暂停模块","定位暂停处","当前调用未能映射到静态节点，请查看上方实测形状。","0 = 每次","已达 32 个断点上限","最近实测","深度","所选模块尚无执行记录，端口显示静态信息","返回上一级","上一级","返回全图","只看选中模块","只看选中调用","只看内部","收起形状表","静态形状表","形状表","追踪输入","给定输入形状","按轴顺序填写形状，未知维用 ?。仅作本地推导，不运行模型。","可选形状，如 1×5×8","形状应为整数或 ?，用 × 分隔。当前只用源码声明。","清除输入追踪","清除","步","输入路径与形状变化","调用点","分支","合并","形状或路径证据不足","缩小结构图","放大结构图","适应全部结构","适应","全图","居中结构图","居中","定位选中模块","定位选中调用","展开并定位","收起一级","收起全部模块","收起全部","源码结构 · 端口默认静态推导","静态源码 · 未执行","模型结构图，方向键平移，加减键缩放","未识别到模块","未采集到模块调用","数学定义","当前选中","关联节点","↑ 源码依赖","↑ 实际传递","点线箭头 · 条件依赖","┄ 包含子层","虚线箭头 · 数学示意","ƒ 基本算子公式","端口按声明和填写值推导 · ? 表示未知维度","形状来自实测 · 缺少传递证据时留空","缺少可核验的源码或版本信息。","选择第","行","拖选文字，或点行号后按 Shift 点另一行","取消选择","已核验源码","源码行号不匹配。","重新核验","选择本地源码，仅在浏览器内核验","正在核验源码","请重新核验原始文件。","源码行号不匹配，请重新核验。","定义行","调用位置","当前选区没有对应的项目源码位置","同一行的源码节点","同一行的模块与调用","没有匹配的调用","操作已取消","登记目录与所选本地路径不一致，请重新选择。","会话目录已变更或尚未同步，请重新选择工作区。","正在连接项目…","正在选择目录…","请选择本地绝对路径。","正在连接新项目…","正在创建项目…","创建结果与预览路径不一致，请检查目标目录。","载入工作区","正在载入工作区…","项目已创建，可以重试连接。","新建算法项目","父目录","更换目录","选择目录","项目名称","例如 vision-lab","用字母、汉字或数字开头，最多 80 个字符。可含空格、点、下划线和短横线。请避开设备名和末尾的点或空格。","目标目录","选择父目录并填写项目名称后可预览完整路径。","请选择 Git 仓库以外的父目录。新目录将初始化本地 Git 仓库，生成 PyTorch 示例模型、配置、测试、说明和研发目录。已有目录不会被覆盖。","src/model.py · configs/studio.json · 测试/test_model.py","新会话会预备 algorithm-development 技能草稿，待你检查后手动发送。不会自动提交、安装依赖或训练。","重试连接","确认创建","返回工作区","取消","项目会话","连接空白会话","诊断历史","返回当前项目","选择项目工作区","打开本地模型项目，自动从源码提取结构。分析只读取文件，不执行项目代码。","打开本地目录","新建项目","当前项目","已有工作区","搜索工作区","搜索项目、路径或会话","工作区列表加载失败，请重试或直接打开本地目录。","未找到匹配的工作区。请尝试其他名称或路径。","暂无本地工作区。打开目录或新建项目后，可从这里再次进入。","已有诊断记录？可直接离线查看。","离线导入诊断记录","外部声明","源码结构","导出含实测形状的图解","导出图解","在本会话的 .dlstudio 目录另存当前完整图解，保留已有文件","正在处理结构图","查看已导出文件","已导出 ","模型输出是最后一步。点「从入口单步」从头调试。","断点已设置。点「运行到断点」预检并确认启动。","点「从入口单步」预检，也可以先设断点。","已到模型输出，请完成本次前向。","已暂停 · 显式断点优先","正在停止…","等待运行端暂停…","请先完成当前操作。","本次调试已结束，可重新预检。","前向单步调试","从入口单步","运行到断点","位置未解析","源码结构 · 已标注本次实测","会话图解 · 非实测","源码分析 · 非实测","个源码节点","条依赖","只在模块的实际输入和输出处暂停。","带实测标记的端口来自本次调试。","条件路径 · 执行情况待实测","通过函数引用参数","需要重绘时，在会话输入 /dlstudio-model-graph 和具体需求。","模型结构分析","选择分析方式","当前入口","程序直出","本地解析源码与配置，直接查看结构、推荐形状和数据流。无需发送消息。","查看程序分析","将分析提示词填入当前对话。可修改或直接发送，图解会回到这里。","准备可编辑草稿","已预约本次前向。分析完成且预检仍有效时运行一次。","两种方式都能用小尺寸合成输入核实结构。仅在你授权后运行。","查看已有会话图解","本次实测","原分析","前向完成","前向失败","采集不完整","输入未采集","输出未采集","正在核对入口和输入约束…","尚无匹配的会话图解，当前显示源码预览。可以重新准备提示词。","上次实测记录无法核实，已保留原分析。","草稿未就绪，请重试。","未能同步会话重绘，请重新分析。","正在准备原生对话草稿…","当前对话已有草稿或附件。保留原内容并追加分析提示词？","保留并追加","重试准备草稿","源码模型","选择模型入口","切换分析方式","重新扫描","重新分析","解析设置","收到另一份图解。载入会放弃当前编辑和本次预约。","载入新图解","保留当前","本地解析设置","静态分析解释器（自动查找失败时填写）","项目外的 Python 解释器","默认只读分析源码，不执行项目。更换解释器后点“重新分析”。","需要补画或复核时，在会话中输入 ","，再说明希望展开的模块和输入。","提示词已放入对话栏。请修改或直接发送，收到匹配的图解后自动更新。当前为源码预览。","重新准备草稿","取消等待","分析范围与提示","只读分析，不加载模型或权重。","未找到可识别的模型定义","检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。","请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。","打开诊断","张量","数值","不传张量（None）","待填写","建议待确认","会话","输入前","输出后","根输入","断点命中","累计运行上限 120 秒，不计暂停。每次暂停最多 5 分钟，期间仍占用进程和内存。离开模型页会结束调试，控制页面断连 30 秒后自动停止。","删除","删除断点","已命中","未命中","本次未命中","此边界未记录到张量","正在启动","运行中","已暂停","等待暂停回执","正在停止","调试失败","已停止","前向调试","正在发送指令","正在发送控制命令","收起调试结果","仍占用进程和内存 · 暂停最多 5 分钟","截止","离开模型页会停止调试","高频事件已合并","完整调用请在运行后查看本次实测","当前实测","未命中可能因未调用该模块、调用次数不足或路径绕过模块钩子。","最近事件","静态维度约束冲突","预约已过期，本次不会自动运行。请重新预检。","预检已过期，请重新预检。","会话形状与预检不符。已保留填写的输入，请核对后重新预检。","本轮分析或输入已变化，预检已失效。请重新预检。","已跳过一次前向","正在执行一次前向…","正在预约…","正在预检…","预约无效，请重新预检。","已预约分析完成后运行一次","已取消","前向未完成，请查看调用记录并修正输入","正在取消…","已撤回预约","正在核对结果…","等待任务结束…","可选 · 默认 None","可选","仅限关键字参数","建议张量，可更改类型","建议补全","建议形状","秩未知，请按实际轴数修改","会话指定形状","类型","启用张量","形状","请填写各轴尺寸","数据类型","全零","全一","小随机数 0.01～0.1","标准正态","确认形状和数据类型建议","确认形状建议","确认数据类型建议","字节","请填写项目外 Python 解释器的绝对路径。","项目外 PyTorch 解释器","Python 可执行文件的绝对路径","本会话在此项目中已通过预检","复用上次解释器","预检小尺寸输入","预检输入","撤回预约","提前设置一次前向","一次前向","入口输入","未解析输入","查看错误","查看预检","编辑输入","切回普通前向","补全输入","跳过","调试尚未启动","先停在根模块输入，可从第一层步入","启动后运行到第一个命中的断点","请预检输入，再确认启动。","请核对下方预检结果。","从入口单步，保留已设断点","建议小尺寸输入","批次优先取 1，序列参考 8，空间轴参考 32，按示例、共享维和整除要求调整。请核对窗口、步长、最小尺寸和掩码语义。","将形状用于静态图","维度绑定","可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。","构造参数，整数或 true / false","预计合成输入","已预约 · 分析完成后运行一次","预检结果 · 尚未执行","确认后先停在根模块输入。","确认后运行到所设断点。","有效至","仅部分保护。项目代码可能访问网络或读写文件。仅完全访问会话可对可信入口逐次确认。","当前权限或保护条件不允许运行。","我信任这个入口，愿意承担本次运行的网络和文件风险","确认启动一次前向调试","分析完成后运行一次","确认运行一次前向","核对项目后请手动确认信任，再启动调试。","从入口单步 · 等待确认","运行到断点 · 等待确认","CPU 单线程 · 种子 17 · 限时 120 秒 · 64 MiB 仅限制合成输入，不含模型内存","未解析到入口签名，请重新扫描或使用诊断配置。","实验资料/","报告/实验/","报告/工程/","实验资料索引无效。","实验资料路径无效。","实验计划","报告与结论","请在本地项目会话中查看实验资料。","规范计划","实验报告","工程报告","结论原文","原文摘要","进度","无法打开原文，请检查会话和文件位置后刷新。","文件已变化或不可读，请刷新后核对原文。","…（摘录未完，点此行号核对原文）","未找到单列结论，可打开原文核对。","搜索主题、标题或摘录","刷新","部分目录或文档超出读取范围或不可访问。","正在核对实验资料…","无法读取实验资料，请确认当前工作区后刷新。","已扫描范围内暂无匹配资料。","未找到匹配资料。","未找到实验计划或规范计划。","未找到实验或工程报告。","检查“实验资料”及其一级主题目录中的计划文档，也会列出 specs 下的规范计划。","检查“报告/实验”及其一级主题目录，还有“报告/工程”目录下的 Markdown 文档。","当前会话的原生侧栏尚未就绪","在当前会话打开深度学习平台","平台模式","调整会话宽度","深度学习平台模式","平台视图","会话模式","返回会话模式","对话","模型简图","程序概览","返回专题","会话图解","会话专题","全网","实测调用概览","原尺寸","适应宽度","同组模块","进入原模块","查看范围内的数据流","模块数据流","模块源码","会话专题 · 选择步骤查看对应模块","实测调用 · 点击分组展开","静态推导 · 点击分组展开"," · 旧版图解"," · 步骤依据","会话说明","暂无可显示的模块"])
   }
 })

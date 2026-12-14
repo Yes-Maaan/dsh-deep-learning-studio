@@ -117,7 +117,7 @@ def capture_options(raw):
     return opts
 
 
-def check_tensors(tensors):
+def check_tensors(tensors, *, synthetic=False):
     check(type(tensors) is list and 1 <= len(tensors) <= 128, '构造输入须有 1 至 128 个张量')
     total, names = 0, set()
     for item in tensors:
@@ -127,7 +127,8 @@ def check_tensors(tensors):
         for size in shape:
             integer(size, 0, MAX_INPUT, 'shape')
         check(type(dtype) is str and dtype in DTYPES, '不支持的输入类型')
-        check(fill in ('zeros', 'ones') or (fill == 'randn' and 'float' in dtype), '不支持的填充方式')
+        check(fill in ('zeros', 'ones') or ('float' in dtype and (fill == 'randn' or (synthetic and fill == 'small'))),
+              '不支持的填充方式')
         total += math.prod(max(size, 1) for size in shape) * DTYPES[dtype]
         check(total <= MAX_INPUT, '构造输入超过 64 MiB')
         if 'name' in item:
@@ -293,7 +294,7 @@ def collect_sources(root, record, before):
     record['source']['codeDigest'] = digest(encode(dict(sorted(files.items()))))
 
 
-def run(preview, root, sources, weights, config, quick=None):
+def run(preview, root, sources, weights, config, quick=None, *, debug=None):
     started = time.monotonic()
     options, seed = preview['capture'], preview['seed']
     record = dict(schemaVersion=1, runId=uuid.uuid4().hex, parentRunId=None,
@@ -370,7 +371,7 @@ def run(preview, root, sources, weights, config, quick=None):
         record['inputDigest'] = tensor_digest((args, kwargs))
         stage = '前向采集'
         record['mode'] = dict(trainingBefore=model.training, evaluation=True, gradEnabled=False)
-        output, evidence = probe.observe(model, args, kwargs, options, root)
+        output, evidence = probe.observe(model, args, kwargs, options, root, synthetic=quick is not None, debug=debug)
         record['mode']['trainingAfter'] = model.training
         record['warnings'].extend(evidence['warnings'])
         for key in ('status', 'modules', 'events', 'edges', 'error', 'mode', 'coverage', 'budget'):
@@ -411,7 +412,7 @@ class Parser(argparse.ArgumentParser):
         raise Invalid('启动参数错误')
 
 
-def request(argv):
+def request(argv, protocol=None):
     parser = Parser(add_help=False, allow_abbrev=False)
     parser.add_argument('--project', required=True)
     entry = parser.add_mutually_exclusive_group(required=True)
@@ -419,10 +420,14 @@ def request(argv):
     entry.add_argument('--quick')
     parser.add_argument('--output')
     parser.add_argument('--expect-digest')
+    parser.add_argument('--debug', action='store_true')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--preflight', action='store_true')
     group.add_argument('--run', action='store_true')
     args = parser.parse_args(argv)
+    if args.debug:
+        check(args.quick is not None and args.run and protocol is not None and argv.count('--debug') == 1,
+              '调试仅支持一次合成前向执行')
     if args.quick is None:
         prepared = prepare(args.project, args.config)
     else:
@@ -439,7 +444,17 @@ def request(argv):
         check(target.parent.is_dir() and not target.exists() and not target.is_symlink()
               and not target.resolve().is_relative_to(root) and ':' not in target.name
               and not PureWindowsPath(target.name).is_reserved(), '输出须为项目外的新文件')
-    result = run(*prepared) if args.run else preview
+    if args.debug:
+        spec = importlib.util.spec_from_file_location('_studio_debug', Path(__file__).with_name('studio_debug.py'))
+        live = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(live)
+        # Reserve the pipe before importing any project code, including native readers of fd 0.
+        with os.fdopen(os.dup(0), 'rb') as commands, open(os.devnull, 'rb') as empty:
+            os.dup2(empty.fileno(), 0)
+            debug = live.Debugger(commands, protocol, sys.modules[__name__])
+            result = run(*prepared, debug=debug)
+    else:
+        result = run(*prepared) if args.run else preview
     data = encode(result)
     if len(data) > MAX_RECORD - 64 and args.run and result['graph']['nodes']:
         result['graph'] = dict(status='skipped', nodes=[], edges=[], reason='输出超限，舍弃符号图')
@@ -461,7 +476,7 @@ def main():
         os.dup2(sink.fileno(), 1)
         os.dup2(sink.fileno(), 2)
         try:
-            data, code = request(sys.argv[1:])
+            data, code = request(sys.argv[1:], protocol)
         except (Exception, SystemExit) as exc:
             reason = str(exc) if isinstance(exc, Invalid) else '诊断请求失败 · ' + type(exc).__name__
             data, code = encode(dict(schemaVersion=1, status='failed', error=reason)), 1

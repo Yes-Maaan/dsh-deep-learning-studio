@@ -4,10 +4,12 @@ import { realpath, stat } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { check, digest, hash, LIMIT, Notice, readLocal, relative } from './storage.js'
+import { collectDebug } from './debug-process.js'
 
 const runner = fileURLToPath(new URL('../python/studio_runner.py', import.meta.url))
 const probe = fileURLToPath(new URL('../python/studio_probe.py', import.meta.url))
 const synthetic = fileURLToPath(new URL('../python/studio_quick.py', import.meta.url))
+const debuggerFile = fileURLToPath(new URL('../python/studio_debug.py', import.meta.url))
 const pythonName = /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i
 const unavailable = '需要可信的项目外 Python 解释器绝对路径。'
 const limited = '无法提供完整的只读保护。请仅对可信项目离线运行并导入记录。'
@@ -32,7 +34,7 @@ async function programs(ctx, root, python, signal) {
   return { exe, interpreter, bundle: hash(entry + observer) }
 }
 
-async function collect(ctx, binding, args, signal, running, trustedSynthetic=false) {
+async function collect(ctx, binding, args, signal, running, trustedSynthetic=false, debug) {
   const { root, session, guard } = binding
   let wrapped
   try {
@@ -44,21 +46,29 @@ async function collect(ctx, binding, args, signal, running, trustedSynthetic=fal
   guard()
   const handle = ctx.subprocess.spawn({
     argv: wrapped.argv, cwd: path.dirname(runner), graceMs: 1500, signal,
-    stdio: { stdin: 'ignore', stdout: { maxBytes: running ? LIMIT + 65536 : 2 * 1024 * 1024 }, stderr: { maxBytes: 16384 } },
+    stdio: { stdin: debug ? 'pipe' : 'ignore', stdout: debug ? 'pipe' : { maxBytes: running ? LIMIT + 65536 : 2 * 1024 * 1024 }, stderr: { maxBytes: 16384 } },
     env: { CUDA_VISIBLE_DEVICES: '', OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1' },
   })
-  let outcome
-  try { outcome = await handle.done } finally {
-    handle.terminate()
-    const exited = await handle.waitForExit(AbortSignal.timeout(5000)).catch(() => false)
-    check(exited, '未能确认受管进程全部退出，未发布记录。')
+  let outcome, value
+  try {
+    if (debug) ({ outcome, value } = await collectDebug(handle, debug, signal))
+    else outcome = await handle.done
+  } finally {
+    try { handle.terminate() } catch { /* waitForExit is authoritative */ }
+    let exited = false
+    try { exited = await handle.waitForExit(AbortSignal.timeout(5000)) } catch { /* unconfirmed */ }
+    if (!exited) throw Object.assign(new Notice('未能确认受管进程全部退出，未发布记录。'), { exitUnconfirmed: true })
   }
   guard()
-  const output = handle.collected.stdout.readFrom(0)
-  check(!output.lossy, '采集输出超限，未发布记录。')
-  const match = /^DLSTUDIO_V1 ([^\r\n]+)\r?\n?$/.exec(output.text)
-  check(match && outcome.signal === null, '采集程序输出异常或已中断，请检查解释器和依赖。')
-  const value = JSON.parse(match[1])
+  const interrupted = '采集程序输出异常或已中断，请检查解释器和依赖。'
+  check(outcome.signal === null, interrupted)
+  if (!debug) {
+    const output = handle.collected.stdout.readFrom(0)
+    check(!output.lossy, '采集输出超限，未发布记录。')
+    const match = /^DLSTUDIO_V1 ([^\r\n]+)\r?\n?$/.exec(output.text)
+    check(match, interrupted)
+    value = JSON.parse(match[1])
+  }
   if(args.includes('--quick') && !running && outcome.exitCode!==0 && value?.status==='failed'){
     const reason=['缺少必需构造参数','入口或预设与源文件不匹配','预设参数与构造函数不匹配','无法解析入口源文件','配置工厂须接受 config','不支持的入口类型','只允许填写必需构造参数','构造输入超过 64 MiB'].find(s=>value.error?.startsWith(s))
     throw new Notice(reason?`前向预检未通过，${reason}。`:'前向预检失败，请核实项目入口、包依赖、解释器和输入。')
@@ -101,25 +111,30 @@ export async function launch(ctx, binding, request, signal, prior) {
 
 // A synthetic request is assembled from the verified, selected entry. It has
 // no project config file, custom sample loader, weight path or FX second pass.
-export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trustPartial=false){
+export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trustPartial=false,debug){
   const {root,mode,guard,projectId}=binding
   guard()
   const program=await programs(ctx,root,python,signal)
   const payload=Buffer.from(JSON.stringify(spec),'utf8').toString('base64url')
   check(payload.length<=16000,'输入参数过多，请缩小本次前向范围。')
-  const version=hash(JSON.stringify([program,await fingerprint(synthetic,signal),payload]))
+  const version=hash(JSON.stringify([program,await fingerprint(synthetic,signal),await fingerprint(debuggerFile,signal),payload]))
   check(!prior || prior.version===version && Date.now()<=prior.expires,'解释器、输入或采集程序已变更，请重新预检。')
   const allowPartial=!!prior && prior.partial===true && trustPartial===true && mode==='danger-full-access'
   if(prior)check(mode!=='read-only' && prior.allowed && (!prior.partial||allowPartial),'缺少本次可信入口确认，请重新预检。')
   const args=[program.exe,'-I','-B',...prior?[]:['-S'],runner,'--project',root,'--quick',payload,
     ...prior?['--run','--expect-digest',prior.launchDigest]:['--preflight']]
-  const {value,enforcement}=await collect(ctx,binding,args,signal,!!prior,allowPartial)
+  if(prior && debug)args.push('--debug')
+  const {value,enforcement}=await collect(ctx,binding,args,signal,!!prior,allowPartial,prior && debug)
   guard()
   check(digest(value.launchDigest)&&value.projectId===projectId,'前向确认摘要不匹配，请重新检查项目。')
   if(prior){
     check(prior.launchDigest===value.launchDigest && prior.projectId===projectId,'入口或输入已变化，未发布记录。')
     check(!value.events?.some(e=>[...(e.inputs||[]),...(e.outputs||[])].some(t=>t.slice!=null)),'合成调试禁止读取张量切片。')
     if(value.status==='failed'){
+      if(debug){
+        const reason=['断点路径未注册为实际模块，请检查入口与模块路径','调试不支持并行、编译或分布式模块','调试命令无效或与当前停点不匹配'].find(s=>value.error===s)
+        if(reason)throw new Notice(`${reason}。`)
+      }
       const stage=['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].find(s=>value.error?.startsWith(s))
       const message=stage==='加载 PyTorch 与采集模块'?'请检查所选解释器能否加载 PyTorch 及其依赖。':stage==='构建模型'?'请核对构造入口、必需参数及包依赖。':stage==='构建输入'?'请检查真实参数名称、类型与输入形状。':'请检查首个异常调用及其输入形状。'
       value.failureStage=stage||'前向采集'
@@ -130,14 +145,14 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
   check(value.status==='ready','未通过前向预检。')
   const partial=enforcement==='partial'
   const allowed=mode!=='read-only'&&(!partial||mode==='danger-full-access')
-  const detail=spec.inputs.map(x=>x.kind==='tensor'?`${x.name} [${x.shape.join(', ')}] ${x.dtype} · ${x.fill}`:`${x.name} = ${x.value??'None'}`)
+  const detail=spec.inputs.map(x=>x.kind==='tensor'?`${x.name} [${x.shape.join(', ')}] ${x.dtype} · ${x.fill==='small'?'小随机数 0.01～0.1':x.fill}`:`${x.name} = ${x.value??'None'}`)
   const summary=[
     `${spec.entry.file} · ${spec.entry.name}  L${spec.entry.line}${spec.entry.preset?' · '+spec.entry.preset.name:''}`,
     `解释器 ${program.exe} · ${program.interpreter.slice(0,12)}`,
     ...detail,
     Object.keys(spec.params||{}).length?`构造参数 ${JSON.stringify(spec.params)}`:'',
     `合成输入 · 随机种子 ${spec.seed} · CPU 单线程 · 120 秒 · 最多 64 MiB 输入`,
-    '仅执行一次前向，不主动加载外部权重或业务样本。记录在当前项目 .dlstudio 中，不保存张量原值。',
+    '仅执行一次前向，不主动加载外部权重或业务样本。记录在当前项目 .dlstudio 中，包含张量形状、统计和可确认的尺寸及开关参数，不保存张量原值。',
     partial?'宿主仅提供部分只读保护。执行项目代码可能读写文件或访问网络，请仅对可信入口确认。':'宿主提供只读文件保护，不能保证网络隔离。仅确认可信入口。',
     !allowed?(mode==='read-only'?'当前会话只读，不能运行。':'当前会话没有完整保护，不能运行。'):'',
     `本次预检 ${value.launchDigest.slice(0,16)} · 五分钟内有效`

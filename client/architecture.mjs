@@ -14,6 +14,25 @@ function archTone(c) {
 function archShape(t) {
   return Array.isArray(t?.shape) ? t.shape.join('×') || '标量' : '未采集'
 }
+function archEvidence(evidence){
+  return ({measured:'实测',declared:'声明',recommended:'推荐',inferred:'推导',given:'给定',topic:'专题',ai:'AI 补充',uncovered:'未覆盖'})[evidence]
+}
+export function archPortShape(port){
+  if(port.isNone)return '可选 None'
+  if(port.evidence==='uncovered'||port.uncovered)return '未覆盖'
+  if(port.control){
+    const value=port.value, source=archEvidence(port.evidence)
+    const label=value==null || value==='' ? (port.control==='bool'?'参数（布尔开关）':'参数') : `参数 ${value}`
+    return source ? `${label} · ${source}` : label
+  }
+  if(!port.shape)return port.upstream?`上游 ${archShape({shape:port.upstream})}`:'未知'
+  if(port.whenEnabled)return `${port.whenEnabled} 开启时 ${archShape(port)}，否则 None`
+  if(port.evidence==='topic')return `专题 [${port.shape.join(',')}]`
+  return (['recommended','ai','measured'].includes(port.evidence)?archEvidence(port.evidence)+' ':'')+archShape(port)
+}
+export function archParameters(call){
+  return (call.parameters || []).map(({name,value})=>`${name} = ${value===null?'None':value}`)
+}
 function archExtent(s) {
   return Array.from(s).reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 16 : 9), 0)
 }
@@ -22,8 +41,8 @@ function archPorts(call, field, flow, boundary=false) {
   if (call.static) {
     const known=flow?.nodes[call.id]?.[field]
     if(known?.length)return known.map((port,i)=>{
-      const name=boundary || list[i] || known.length>1 ? port.name : ''
-      const dims=port.shape ? archShape(port) : '未知'
+      const name=boundary || list[i] || known.length>1 || port.control || port.isNone ? port.name || list[i] : ''
+      const dims=archPortShape(port)
       return name ? `${name} · ${dims}` : dims
     })
     if(field==='inputs' && call.m.operator?.kind==='MultiheadAttention' && list.length<3)
@@ -47,6 +66,12 @@ function archCard(call, children, inside, counts, fused, flow) {
   const short = path.length > 24 ? '…' + path.slice(-23) : path
   const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
   const badges=[], details=[]
+  if(call.static)for(const item of (call.merges||[]).slice(0,4)){
+    if(!Number.isInteger(item.count)||item.count<2||item.count>8||!Number.isInteger(item.index)||!inputs[item.index])continue
+    const name=flow?.nodes[call.id]?.inputs?.[item.index]?.name || call.inputs[item.index]
+    details.push(`${name} · ${item.count} 路${item.operation==='add'?'相加':'逐元素运算'}${item.reordered?'后换轴':''}`)
+  }
+  if(!call.static)for(const label of archParameters(call))details.push(`实测参数 · ${label}`)
   const windowLabel=call.static && windowAttentionLabel(call.m.operator)
   if(windowLabel)details.push(windowLabel)
   if(call.static && call.m.external){
@@ -523,7 +548,7 @@ export function architectureLayout(record, ix, opened = new Set(), counts=studio
       let inside=null
       if (opened.has(c.id)) {
         if(kids.length) inside=frame(c,kids)
-        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads)
+        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads,flow?.nodes[c.id])
       }
       const card = archCard(c,kids.length,inside,metric,fused,flow)
       if (record.static) card.layerNumber=c.m.layerNumber
@@ -590,7 +615,31 @@ export function architectureAncestors(ix,selected,root) {
 // atlas-layout-end
 
 import { traceStudioInput } from './trace.mjs'
-import { studioShapeFlow } from '../plugin/core/shape-flow.js'
+import { studioDisplayFlow, studioTopicFlow } from '../plugin/core/shape-flow.js'
+
+export function architectureShapeLabel(port,t=text=>text){
+  if(port.control || port.isNone || port.whenEnabled || port.uncovered || !Array.isArray(port.shape))return archPortShape(port)
+  return (port.shape.join('×') || t('标量'))+' '+t(archEvidence(port.evidence) || '未知')
+}
+
+export function architectureTraceOutputs(step,call,t=text=>text){
+  if(step.outputPorts?.length&&(step.outputPorts.length>1||call?.outputs?.length>1||step.outputPorts[0].index>0)){
+    return step.outputPorts.map(p=>`${p.name} · ${architectureShapeLabel(p,t)}`)
+  }
+  return [architectureShapeLabel({shape:step.outputShape,evidence:step.outputEvidence},t)]
+}
+
+export function architectureTopicRows(diagram){
+  const flow=studioTopicFlow(diagram)
+  const text=ports=>ports.map(p=>p.shape?`[${p.shape.join(',')}]`:'?').join(' + ')
+  return diagram.nodes.slice(1).flatMap(n=>{
+    const match=/^步骤([1-9]\d*)\.模块([1-9]\d*)$/u.exec(n.path)
+    const row=flow.nodes[n.id]
+    if(!match||![...row.inputs,...row.outputs].some(p=>p.shape))return []
+    return [{step:n.id,id:Number(match[2]),title:`${match[1]} ${n.type}`,
+      text:`${text(row.inputs)||'?'} → ${text(row.outputs)||'?'}`}]
+  })
+}
 
 export function studioShapeHint(text) {
   const value=text.trim()
@@ -649,13 +698,81 @@ export function architectureSelection(group,selected,port,trace,related){
   return {lit,colour:n=>current.has(n)?'selected':linked.has(n)?'linked':undefined}
 }
 
+// The view index merges source locations. Only the original declaration can
+// distinguish a parameter reference from a separate call of the same module.
+export function architectureBreakpointLimit(node){
+  if(['ModuleList','ModuleDict','ParameterList','ParameterDict'].includes(node.type?.split('.').pop()))
+    return '此容器通常不会直接调用，请在实际调用的子模块或上级模块设置断点。'
+  if(node.functionalSite && !node.site && !node.conditionalSite)
+    return '此处只引用参数，请在实际调用的模块设置断点。'
+  return null
+}
+
+// One breakpoint per module boundary, even when the boundary has many tensors.
+export function architectureBreakpoint(debug,path,kind,occurrence){
+  const points=debug.breakpoints
+  if(debug.locked || typeof path!=='string' || !['enter','exit'].includes(kind))return points
+  const index=points.findIndex(p=>p.path===path && p.kind===kind)
+  if(occurrence===null)return index<0 ? points : points.filter((_,i)=>i!==index)
+  if(!Number.isInteger(occurrence)||occurrence<0||occurrence>10000)return points
+  const point={path,kind,occurrence}
+  if(index<0)return points.length<32 ? [...points,point] : points
+  return points.map((p,i)=>i===index ? point : p)
+}
+
+export function architectureObservation(debug,path){
+  if(!debug || typeof path!=='string')return null
+  const hit=debug.status==='paused' && debug.current?.paused && debug.current.path===path ? debug.current : null
+  const pair=debug.byPath.get(path)
+  const enter=hit?.kind==='enter' ? hit : pair?.enter
+  const exit=hit?.kind==='exit' ? hit : pair?.exit
+  const call=hit || enter || exit
+  if(!call || call.path!==path)return null
+  const matches=e=>e?.path===path && e.callId===call.callId && e.occurrence===call.occurrence
+  return {call,hit,enter:matches(enter)?enter:null,exit:hit?.kind!=='enter' && matches(exit)?exit:null}
+}
+
+export function architectureMeasuredLabel(event,width,t=text=>text){
+  if(!event)return t('未采集')
+  const shapes=event.tensors.map(archShape)
+  const full=`${t('实测')} ${shapes.join(' / ') || t('无张量')}`
+  if(archExtent(full)<=width)return full
+  const suffix=shapes.length>1?` +${shapes.length-1}`:''
+  let first=shapes[0]||''
+  while(first && archExtent(`${t('实测')} ${first}…${suffix}`)>width)first=first.slice(0,-1)
+  return `${t('实测')} ${first}${first===shapes[0]?'':'…'}${suffix}`
+}
+
+// Root modules can be flattened into boundary ports. For a large expanded
+// frame keep its header visible instead of fitting a tiny copy of the graph.
+export function architecturePausePoint(scene,id,kind){
+  const point=scene.positions.get(id)
+  if(point)return point
+  if(scene.root?.id!==id)return null
+  const field=kind==='enter'?'inputs':'outputs'
+  const node=scene.nodes.find(n=>n.field===field && n.port===0)
+  return node ? {x:node.x+node.width/2,y:node.y+node.height/2,node} : null
+}
+
 export function createArchitecture(React, api, Formula) {
   const {createElement:h,useMemo,useState,useRef,useLayoutEffect} = React
   const t = text => api.t?.(text) || text
   const at = (x,y) => `translate(${x} ${y})`
   const text = (x,y,value,cls) => h('text',{x,y,className:cls,textAnchor:'middle'},value)
   const btn = (name,label,onClick,disabled) => h('button',{type:'button','aria-label':t(name),title:t(name),onClick,disabled},t(label))
-  return function Architecture({record,ix,selected,select,active,locateToken,onSource,onScope,shapes,initialScope=null}) {
+  return function Architecture({record,ix,selected,select,active,locateToken,onSource,onScope,shapes,initialScope=null,topic=0,topicStep,debug:controller}) {
+    const debug=record.static ? controller : null
+    const limits=useMemo(()=>{
+      const blocked=new Map()
+      if(debug)for(const node of ix.graph.nodes){
+        const reason=architectureBreakpointLimit(node)
+        if(reason)blocked.set(node.path,`${node.type} · ${t(reason)}`)
+      }
+      return blocked
+    },[ix,!!debug])
+    const pause=debug?.status==='paused' && debug.current?.paused ? debug.current : null
+    const pausedId=pause ? ix.paths.get(pause.path)?.id : null
+    const followed=useRef(null), flowPanel=useRef(null), pendingPause=useRef(null)
     const [opened,setOpened] = useState(() => new Set())
     const [history,remember]=useState(()=>{
       const parents=[]
@@ -680,7 +797,11 @@ export function createArchitecture(React, api, Formula) {
     const located=useRef(null), restore=useRef(null), previousSelection=useRef(selected), previousScene=useRef(null)
     const arrow = 'arch-'+React.useId().replace(/[^\w-]/g,'')
     const counts = useMemo(() => studioCounts(record,ix),[record,ix])
-    const flow=useMemo(()=>record.static && ix.graph ? studioShapeFlow(ix.graph,shapes) : null,[record,ix,shapes])
+    const flow=useMemo(()=>record.static && ix.graph ? studioDisplayFlow(ix.graph,shapes) : null,[record,ix,shapes])
+    const drawing=record.static&&ix.graph?.drawing
+    const diagram=drawing&&drawing.model===ix.graph.id&&drawing.revision===ix.graph.revision&&drawing.topics?.[topic-1]
+    const topicRows=useMemo(()=>diagram?architectureTopicRows(diagram):[],[diagram])
+    const [stepChoice,chooseStep]=useState(topicStep)
     const scene = useMemo(() => architectureLayout(record,ix,opened,counts,scopeId,{flow}),[record,ix,opened,counts,scopeId,flow])
     const scope=ix.calls.get(scopeId), chosen=ix.calls.get(selected)
     const tableRows=useMemo(()=>table ? [...ix.calls.values()].filter(c=>!scope || c===scope || architectureAncestors(ix,c.id,null).has(scopeId)) : [],[ix,scope,scopeId,table])
@@ -714,6 +835,15 @@ export function createArchitecture(React, api, Formula) {
         const z = point.node.inside ? Math.max(.62,Math.min(1.18,(h-42)/point.node.height,(w-48)/point.node.width)) : Math.max(.88,Math.min(1.18,v.z))
         const target = point.node.inside ? Math.min((h-point.node.height*z)/2,h-16-point.node.height*z)+point.node.header*z/2 : h/2
         return {x:w/2-point.x*z,y:target-point.y*z,z}
+      })
+    }
+    function revealPause(point){
+      const {w,h}=box()
+      move(v=>{
+        const z=Math.max(.88,v.z)
+        const width=point.node.width*z
+        const x=width>w-48 ? 24+width/2 : w/2
+        return {x:x-point.x*z,y:h/2-point.y*z,z}
       })
     }
     function zoom(factor,x=box().w/2,y=box().h/2) {
@@ -807,6 +937,11 @@ export function createArchitecture(React, api, Formula) {
       const target=focus.current
       focus.current = null
       function position({w,h}) {
+        if(pendingPause.current?.id===target){
+          const hit=architecturePausePoint(scene,target,pendingPause.current.kind)
+          pendingPause.current=null
+          if(hit)return revealPause(hit)
+        }
         const point=scene.positions.get(target)
         if (record.static && target===scene.root?.id) fit(true)
         else if (point && (record.static || point.node.inside?.attention)) center(point)
@@ -855,6 +990,25 @@ export function createArchitecture(React, api, Formula) {
       show(null)
       locate()
     },[record,ix,active,locateToken,selected,scene.root])
+    function followPause(){
+      markPort(null);show(null);setTable(false)
+      previousSelection.current=pausedId
+      select(pausedId)
+      const point=architecturePausePoint(scene,pausedId,pause.kind)
+      if(point)revealPause(point)
+      else {
+        pendingPause.current={id:pausedId,kind:pause.kind}
+        locate(pausedId)
+      }
+      if(flowPanel.current)flowPanel.current.scrollTop=0
+    }
+    useLayoutEffect(()=>{
+      if(!active || pausedId==null)return
+      const token=`${debug.id}/${pause.seq}`
+      if(followed.current===token)return
+      followed.current=token
+      followPause()
+    },[active,debug?.id,pause?.seq,pausedId])
     function reveal(e) {
       const el = e.currentTarget
       if (!el.matches(':focus-visible')) return
@@ -865,28 +1019,67 @@ export function createArchitecture(React, api, Formula) {
     }
     const action = (label,fn,props) => ({role:'button',tabIndex:0,'aria-label':label,onClick:fn,onFocus:reveal,
       onKeyDown:e=>{if (e.key==='Enter'||e.key===' ') { e.preventDefault(); e.stopPropagation(); fn() }},...props})
+    function portTitle(call,field,i,label){
+      const p=flow?.nodes[call.id]?.[field]?.[i]
+      if(!record.static)return [call[field]?.[i]?.path,call[field]?.[i]?.shape && t('实测'),label].filter(Boolean).join(' · ')
+      const source=p?.shape && archEvidence(p.evidence)
+      return source && !label.includes(source) ? `${label} · ${t(source)}` : label
+    }
+    const boundaryName=kind=>t(kind==='enter'?'输入':'输出')
+    const pointAt=(path,kind)=>debug.breakpoints.find(p=>p.path===path && p.kind===kind)
+    const change=(path,kind,value)=>{
+      if(limits.has(path))return
+      const next=architectureBreakpoint(debug,path,kind,value)
+      if(next!==debug.breakpoints)debug.setBreakpoints(next)
+    }
+    const condition=p=>p.occurrence?`${t('第')} ${p.occurrence} ${t('次')}`:t('每次')
+    function marker(n,kind,observed){
+      const path=n.call.m.path, point=pointAt(path,kind), hit=observed?.hit?.kind===kind
+      const reason=limits.get(path)
+      const disabled=!!reason || debug.locked || (!point && debug.breakpoints.length>=32)
+      const label=reason || [callName(n.call.id),boundaryName(kind),t(point?'移除断点':'添加断点'),point&&condition(point),
+        hit&&t('当前暂停'),observed?.[kind]&&architectureMeasuredLabel(observed[kind],Infinity,t),
+        disabled&&t(debug.locked?'调试期间已锁定':'最多 32 个断点')].filter(Boolean).join(' · ')
+      const y=n.field?n.height/2-12:kind==='enter'?n.height-24:0
+      const togglePoint=()=>{
+        if(disabled)return
+        markPort(null);pickInput(null);show(null)
+        previousSelection.current=n.call.id;select(n.call.id)
+        change(path,kind,point?null:0)
+      }
+      return h('g',{className:'arch-break',transform:at(n.inside?-16:-10,y),'data-hit':hit,'data-set':!!point,
+        ...action(label,togglePoint,{'aria-disabled':disabled,'aria-pressed':!!point,tabIndex:disabled?-1:0})},
+        h('title',null,label),h('rect',{width:28,height:24,rx:8}),
+        h('circle',{cx:7,cy:12,r:4}),text(19,16,t(kind==='enter'?'入':'出'),'arch-port-title'))
+    }
     function ends(n,colour) {
-      const label = `${n.name} ${n.shape}`
+      const name=debug && (debug.active||debug.id)?`${n.name} · ${t('静态')}`:n.name
+      const label = `${name} ${n.shape}`
       const canTrace=n.field==='inputs' && (n.port<n.call.inputs?.length ||
         (record.static && !!traceStudioInput(record,ix,n.call.id,null,undefined,flow).inputs[n.port]))
       const pressed=colour==='selected'
-      return h('g',{key:n.id,className:'arch-end',transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,
+      const end=h('g',{key:n.id,className:'arch-end',transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,
+        'data-pause':debug && n.call.id===pausedId && n.field===(pause.kind==='enter'?'inputs':'outputs') || undefined,
         ...action(`${t(canTrace?'追踪':'选择')}${label}`,()=>{
           if(pressed)return chooseInput(null,null)
           if(canTrace)return chooseInput(n.call.id,n.port)
           pickInput(null);show(null)
           markPort({scopeId:n.call.id,index:n.port,field:n.field,atSelection:n.call.id});select(n.call.id)
         },{'aria-pressed':pressed})},
-        h('title',null,`${n.path||n.name} · ${n.shape}`),
-        h('rect',{width:n.width,height:n.height,rx:20}),text(n.width/2,18,n.name,'arch-port-title'),text(n.width/2,35,n.shape,'arch-shape'))
+        h('title',null,`${name} · ${portTitle(n.call,n.field,n.port,n.shape)}`),
+        h('rect',{width:n.width,height:n.height,rx:20}),text(n.width/2,18,name,'arch-port-title'),text(n.width/2,35,n.shape,'arch-shape'))
+      if(!debug || n.port!==0 || n.call!==scene.root)return end
+      return h('g',{key:n.id},end,h('g',{transform:at(n.x,n.y)},marker(n,n.field==='inputs'?'enter':'exit',architectureObservation(debug,n.call.m.path))))
     }
-    function ports(n,out) {
+    function ports(n,out,observed) {
       const y = out ? 16 : n.height-8
-      return h('g',{className:'arch-ports'},text(14,y,out?t('出'):t('入'),'arch-port-title'),
+      const event=out?observed?.exit:observed?.enter
+      return h('g',{className:'arch-ports'},!debug && text(14,y,out?t('出'):t('入'),'arch-port-title'),
+        observed && text(n.width/2,y,architectureMeasuredLabel(event,n.width-48,t),'arch-shape'),
         (out?n.outputs:n.inputs).map((s,i)=>{
           const x = archPort(n,out,i)-n.x
-          return h('g',{key:i},h('title',null,(out?n.call.outputs:n.call.inputs)?.[i]?.path||s),
-            h('circle',{cx:x,cy:out?0:n.height,r:3}),text(x,y,s,'arch-shape'))
+          return h('g',{key:i},h('title',null,portTitle(n.call,out?'outputs':'inputs',i,s)),
+            h('circle',{cx:x,cy:out?0:n.height,r:3}),!observed && text(x,y,s,'arch-shape'))
         }))
     }
     function card(n,colour) {
@@ -904,24 +1097,28 @@ export function createArchitecture(React, api, Formula) {
       const open = () => toggle(n.id)
       const label = `${t(expanded?'收起':'展开')} ${n.name}`
       const header = n.inside ? n.header : n.height
+      const observed=architectureObservation(debug,n.call.m?.path)
       const textX=n.width/2+(n.badgeWidth-(control?32:desc?24:0))/2
-      return h('g',{key:n.id,transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,'data-related':trace?!!colour:undefined,className:'arch-card'},
+      return h('g',{key:n.id,transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,'data-related':trace?!!colour:undefined,className:'arch-card','data-pause':observed?.hit?.kind},
         n.inside && h('rect',{className:'arch-frame',width:n.width,height:n.height,rx:16}),
         h('g',{className:'arch-pick',...action(`${t('选择')} ${n.name}`,pick,{'aria-pressed':colour==='selected','data-containing':!activePort&&n.id===ancestor,'data-alert':!!n.call.alert})},
-          h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,`${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
+          h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,
+            observed && `${t('实测')} · ${condition(observed.call)} · ${architectureMeasuredLabel(observed.enter,Infinity,t)} → ${architectureMeasuredLabel(observed.exit,Infinity,t)}`,
+            `${debug?t('静态端口')+' · ':''}${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
           h('rect',{className:'arch-body',width:n.width,height:header,rx:12}),
-          !n.inside && ports(n,true),
+          !n.inside && ports(n,true,observed),
           n.badges.map(([num,kind],i)=>h('g',{key:kind,transform:at(9,header/2+(i-(n.badges.length-1)/2)*25)},
             h('rect',{className:'arch-pill',x:0,y:-11,width:n.badgeWidth,height:22,rx:7}),
             text(n.badgeWidth/2,5,`${num?`${num}× `:''}${t(kind)}`,'arch-count'))),
           text(textX,y+1,n.layerNumber?`${n.type}  ${n.layerNumber}`:n.type,'arch-title'),
           text(textX,y+18,n.id!==ancestor ? n.caption : record.static ? t('内含选中模块') : `${t('内含当前调用')} #${selected}`,'arch-caption'),
           n.details.map((value,i)=>h('text',{key:i,x:textX,y:y+36+i*18,className:'arch-detail',textAnchor:'middle'},value)),
-          !n.inside && ports(n,false),
+          !n.inside && ports(n,false,observed),
           !control && desc && text(n.width-18,y+9,'ƒ','arch-fn')),
         control && h('g',{className:'arch-toggle',transform:at(n.width-33,y-12),...action(label,open,{'aria-expanded':expanded})},
           h('title',null,label),h('rect',{width:27,height:27,rx:8}),h('path',{d:expanded?'M7 13.5h13':'M7 13.5h13M13.5 7v13'})),
-        n.inside && h('g',{transform:at((n.width-n.inside.width)/2,n.header+4)},draw(n.inside)))
+        n.inside && h('g',{transform:at((n.width-n.inside.width)/2,n.header+4)},draw(n.inside)),
+        debug && marker(n,'enter',observed),debug && marker(n,'exit',observed))
     }
     function wireTitle(edge) {
       if(!record.static)return edge.slot ? t('模型边界') : edge.tensorId!=null ? `Tensor #${edge.tensorId}` : `#${edge.from} → #${edge.to}`
@@ -961,8 +1158,7 @@ export function createArchitecture(React, api, Formula) {
       return (c?.m?.path || c?.m?.type || t('模型')) + (record.static?'':` · #${id}`)
     }
     function shapeLabel(shape,evidence) {
-      if(!Array.isArray(shape))return t('未知')
-      return (shape.join('×') || t('标量'))+' '+t(({measured:'实测',declared:'声明',recommended:'推荐',inferred:'推导',given:'给定'})[evidence] || '未知')
+      return architectureShapeLabel({shape,evidence},t)
     }
     function inputEvidence(id,i,evidence) {
       return flow && id===ix.graph.nodes[0]?.id && Array.isArray(shapes?.[i]) ? 'given' : evidence
@@ -972,10 +1168,13 @@ export function createArchitecture(React, api, Formula) {
       const rows=tableRows.slice(currentPage*size,(currentPage+1)*size)
       function cell(call,field) {
         const ports=record.static ? flow?.nodes[call.id]?.[field] : call[field]
+        const parameters=!record.static && field==='inputs' && archParameters(call)
         return h('td',null,ports?.length ? ports.map((p,i)=>h('div',{key:i},
-          h('span',null,record.static ? p.name : p.path),' ',h('code',null,shapeLabel(p.shape,
-            !record.static ? 'measured' : field==='inputs' ? inputEvidence(call.id,i,p.evidence) : p.evidence)))) :
-          t(record.static ? '未知' : ports ? '无张量' : '未采集'))
+          h('span',null,record.static ? p.name : p.path),' ',h('code',null,record.static ? architectureShapeLabel(
+            field==='inputs' ? {...p,evidence:inputEvidence(call.id,i,p.evidence)} : p,t) : shapeLabel(p.shape,'measured')))) :
+          t(record.static ? '未知' : ports ? '无张量' : '未采集'),
+          parameters?.length>0 && h('div',{className:'arch-parameters'},h('strong',null,t('实测参数')),
+            parameters.map((label,i)=>h('code',{key:i},label))))
       }
       return h('div',{className:'arch-table'},
         pages>1 && h('div',{className:'arch-actions'},
@@ -991,17 +1190,66 @@ export function createArchitecture(React, api, Formula) {
         flow?.gaps.length>0 && h('details',{className:'arch-gaps'},h('summary',null,`${t('全图形状证据不足')} · ${flow.gaps.length}`),
           flow.gaps.map((gap,i)=>h('div',{key:i},t(gap)))))
     }
+    function topicPanel(){
+      if(!topicRows.length)return null
+      const focused=topicRows.find(r=>r.step===stepChoice&&r.id===selected)||topicRows.find(r=>r.id===selected)
+      const changed=JSON.stringify(drawing.shapes||[])!==JSON.stringify(shapes||[])
+      return h('details',{className:'arch-topic-shapes'},
+        h('summary',null,t(changed?'专题原形状 · 已更改输入':'专题形状 · 非实测'),'　',focused?.title||diagram.title,
+          focused&&h('code',null,'　',focused.text)),
+        h('div',{className:'arch-steps'},topicRows.map(row=>h('div',{key:row.step,className:'arch-step'},
+          h('button',{type:'button','aria-current':row===focused?'step':undefined,title:`${row.title} · ${row.text}`,
+            disabled:!architectureDestination(ix,scopeId,row.id),onClick:()=>{chooseStep(row.step);jump(row.id)}},
+            h('strong',null,row.title),h('span',null,row.text))))))
+    }
+    function debugBar(){
+      const module=chosen?.m ?? scene.boundary?.m
+      const path=module?.path, observed=architectureObservation(debug,path)
+      const reason=limits.get(path)
+      const full=debug.breakpoints.length>=32
+      function control(kind){
+        const point=pointAt(path,kind), name=boundaryName(kind)+t('断点')
+        const label=reason ? `${name} · ${reason}` : [t(point?'移除':'添加')+name,t(kind==='enter'?'模块计算前':'返回调用方前'),point&&condition(point)].filter(Boolean).join(' · ')
+        return h('span',{className:'arch-condition'},
+          h('button',{type:'button',disabled:!!reason||debug.locked||(!point&&full),'aria-label':label,title:label,'aria-pressed':!!point,
+            onClick:()=>change(path,kind,point?null:0)},point?'● ':'○ ',name),
+          point && h('label',null,t('调用序号'),h('input',{type:'number',min:0,max:10000,step:1,disabled:!!reason||debug.locked,
+            'aria-label':name+t('调用序号，0 表示每次'),title:t('0 表示每次，或指定第 1 至 10000 次调用'),
+            value:point.occurrence,onFocus:e=>e.target.select(),onChange:e=>change(path,kind,Number(e.target.value))})))
+      }
+      function tensors(kind){
+        const event=observed[kind]
+        return h('span',{'data-current':observed.hit?.kind===kind},h('b',null,boundaryName(kind)),' ',
+          !event?t('未采集'):event.tensors.length?event.tensors.map((tensor,i)=>h('code',{key:i},
+            [tensor.path,archShape(tensor),tensor.dtype,tensor.device].join(' '))):t('无张量'))
+      }
+      return h('div',{className:'arch-debug',role:'group','aria-label':t('模块断点与实测形状')},
+        h('div',{className:'arch-actions'},
+          h('span',{className:'arch-points-count'},`${t('断点')} ${debug.breakpoints.length}/32`),
+          pausedId!=null && btn('重新定位当前暂停模块','定位暂停处',followPause),
+          pause && pausedId==null && h('span',{role:'status'},t('当前调用未能映射到静态节点，请查看上方实测形状。')),
+          module && h('code',{className:'arch-break-path',title:callName(module.id)},path||t('根模块')),
+          typeof path==='string' && control('enter'),typeof path==='string' && control('exit'),
+          (pointAt(path,'enter')||pointAt(path,'exit')) && h('span',null,t('0 = 每次')),
+          full && h('span',{role:'status'},t('已达 32 个断点上限')),
+          reason && h('span',{role:'status'},reason)),
+        observed ? h('div',{className:'arch-measured','data-hit':!!observed.hit},
+          h('strong',null,t(observed.hit?'当前暂停':'最近实测'),' · ',condition(observed.call),` · ${t('深度')} ${observed.call.depth}`),
+          tensors('enter'),tensors('exit')) : (debug.id||debug.active) && h('div',{className:'arch-measured'},t('所选模块尚无执行记录，端口显示静态信息')))
+    }
     function tracePanel() {
-      const options=candidates.flatMap(({id,inputs})=>inputs.map(({name,shape},index)=>({id,index,
+      const options=candidates.flatMap(({id,inputs})=>inputs.map(({name,shape,control,isNone},index)=>({id,index,
         value:`${id}/${index}`,label:[candidates.length>1 && callName(id),name || `${t('输入')} ${index+1}`,
-          Array.isArray(shape) && shapeLabel(shape,inputEvidence(id,index,inputs[index].evidence))].filter(Boolean).join(' · ')})))
-      return h('div',{className:'arch-flow'},
+          control || isNone ? archPortShape(inputs[index]) : Array.isArray(shape) && shapeLabel(shape,inputEvidence(id,index,inputs[index].evidence))].filter(Boolean).join(' · ')})))
+      return h('div',{className:'arch-flow',ref:flowPanel},
+        debug && debugBar(),
+        topicPanel(),
         h('div',{className:'arch-actions'},
           scope && btn('返回上一级','上一级',()=>back(history.length-1)),
           scope && btn('返回全图','返回全图',()=>back(0)),
           scope && h('code',{title:callName(scopeId)},callName(scopeId)),
           btn(record.static?'只看选中模块':'只看选中调用','只看内部',enter,!chosen || scopeId===selected),
-          h('button',{type:'button','aria-expanded':table,onClick:()=>setTable(!table)},t(table?'收起形状表':'形状表')),
+          h('button',{type:'button','aria-expanded':table,onClick:()=>setTable(!table)},t(table?'收起形状表':debug?'静态形状表':'形状表')),
           h('select',{'aria-label':t('追踪输入'),value:input?`${input.scopeId}/${input.index}`:'',disabled:!options.length,
             onChange:e=>{const item=options.find(o=>o.value===e.target.value);chooseInput(item?.id,item?.index)}},
             h('option',{value:''},t(options.length?'追踪输入':'无可追踪输入')),
@@ -1018,10 +1266,12 @@ export function createArchitecture(React, api, Formula) {
             const flags=[studioInputRole(c,step),record.static && step.callIndex>0 && `${t('调用点')} ${step.callIndex+1}`,
               step.branch && t('分支'),step.merge && t('合并'),step.conditional && t('条件路径')].filter(Boolean)
             const detail=[name,...flags].join(' · ')
+            const outputs=architectureTraceOutputs(step,c,t)
+            const incoming=step.inputParameter ? `${step.inputParameter.name} · ${archPortShape(step.inputParameter)}` : shapeLabel(step.inputShape,seed&&i===0?'given':inputEvidence(id,step.inputIndex,step.inputEvidence))
             return h('div',{key:i,className:'arch-step'},
-              h('button',{type:'button',onClick:()=>jump(id),'aria-current':id===selected?'step':undefined,title:detail},
+              h('button',{type:'button',onClick:()=>jump(id),'aria-current':id===selected?'step':undefined,title:[detail,incoming,...outputs].join('\n')},
                 h('strong',null,`${i+1}  ${detail}`),
-                h('span',null,shapeLabel(step.inputShape,seed&&i===0?'given':inputEvidence(id,step.inputIndex,step.inputEvidence)),' → ',shapeLabel(step.outputShape,step.outputEvidence))),
+                outputs.length===1?h('span',null,incoming,' → ',outputs[0]):[h('span',{key:'in'},incoming),...outputs.map((s,k)=>h('span',{key:k},'→ ',s))]),
               onSource && (c?.source || c?.m?.source) && btn(`${t('查看源码')} ${name}`,'源码',()=>jump(id,true)))
           })),
         trace?.gaps.length>0 && h('details',{className:'arch-gaps'},h('summary',null,`${t('形状或路径证据不足')} · ${trace.gaps.length}`),trace.gaps.map((gap,i)=>h('div',{key:i},t(gap)))),
@@ -1035,7 +1285,7 @@ export function createArchitecture(React, api, Formula) {
         btn(record.static?'定位选中模块':'定位选中调用',ancestor?'展开并定位':'定位',()=>locate(),!chosen||selected===scene.root?.id),
         btn('收起一级','收起一级',()=>toggle(lastOpen,opened.has(`dot:${lastOpen}`)),!lastGroup),
         btn('收起全部模块','收起全部',()=>{show(null);setOpened(new Set())},!lastGroup&&!current),
-        record.static && h('span',{className:'arch-static'},t('静态源码 · 未执行')),
+        record.static && h('span',{className:'arch-static'},t(debug?'源码结构 · 端口默认静态推导':'静态源码 · 未执行')),
         lastGroup && h('code',{className:'arch-location',title:lastGroup.name},lastGroup.name,opened.has(`dot:${lastOpen}`)?'  /  Scaled Dot-Product Attention':'')),
       tracePanel(),
       h('div',{className:'arch-area'},

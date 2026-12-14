@@ -94,7 +94,7 @@ export function createStudioColumns(React,api) {
     return 460
   }
   const button=(label,fn,options={})=>h('button',{type:'button',onClick:fn,...options},t(label))
-  return function StudioColumns({platform,main,preview,hasPreview,forwardBusy}) {
+  return function StudioColumns({platform,main,preview,hasPreview,forwardBusy,onModelPane}) {
     const {active,leave}=platform, session=binding.sessionId
     const [mobile,page]=state('model'),[chatWidth,size]=state(savedChatWidth)
     const [width,resize]=state(0)
@@ -102,6 +102,12 @@ export function createStudioColumns(React,api) {
     const holder=ref(null),chat=ref(null),handle=ref(null)
     const dim=studioPaneWidths(width,chatWidth),mini=dim.compact
     const showModel=!mini||mobile==='model', showChat=!mini||mobile==='chat'
+    layout(()=>{
+      onModelPane(active&&showModel)
+      api.revealConversation=()=>{if(active&&mini)page('chat')}
+      api.modelPaneActive=()=>active&&showModel
+      return ()=>{delete api.revealConversation;delete api.modelPaneActive}
+    },[active,mini,showModel,onModelPane])
     layout(()=>{
       if(!active)return
       const measure=()=>resize(holder.current.getBoundingClientRect().width)
@@ -131,7 +137,7 @@ export function createStudioColumns(React,api) {
         h('div',{className:'dls-platform-title',title:binding.workspace},h('strong',null,binding.title||t('深度学习工作台')),h('small',null,binding.workspace)),
         button('切换工作区',api.goHome,{disabled:forwardBusy}),
         mini && button('模型',()=>page('model'),{'aria-pressed':showModel}),
-        mini && button('对话',()=>page('chat'),{'aria-pressed':showChat})),
+        mini && button('对话',()=>page('chat'),{'aria-pressed':showChat,disabled:forwardBusy})),
       h('div',{className:'dls-platform-row'},
         h('div',{className:'dls-platform-model',hidden:!showModel},main),
         !mini&&divider(),

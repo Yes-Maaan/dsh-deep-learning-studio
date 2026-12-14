@@ -68,6 +68,39 @@ function operatorMetadata(m) {
   return {operator:out}
 }
 
+// Keep this allowlist aligned with studio_probe._parameters. Explicit scalar
+// controls never occupy a tensor slot or participate in raw-value sharing.
+const dimensions = new Set(`img_height image_height img_width image_width height width h w
+  img_size image_size patch_size window_size shift_size kernel_size stride size
+  num_heads head_dim embed_dim dim channels in_channels out_channels batch_size
+  seq_len sequence_length`.split(/\s+/))
+const switches = new Set(`training is_causal causal need_weights average_attn_weights
+  use_mask use_cache return_dict return_attention output_attentions output_hidden_states
+  batch_first align_corners keepdim`.split(/\s+/))
+const masks = new Set('mask attn_mask attention_mask key_padding_mask padding_mask'.split(' '))
+
+function validParameters(rows) {
+  if (!Array.isArray(rows) || rows.length > 32) return false
+  const names = new Set(), indices = new Set()
+  for (const row of rows) {
+    if (!isObject(row)) return false
+    const {name, index, value} = row
+    if (typeof name !== 'string' || !/^[A-Za-z_]{1,32}$/.test(name) || !natural(index) || index >= 128 ||
+        names.has(name) || indices.has(index)) return false
+    const key = name.toLowerCase()
+    if (!(dimensions.has(key) && Number.isSafeInteger(value)) &&
+        !(switches.has(key) && (typeof value === 'boolean' || value === null)) &&
+        !(masks.has(key) && value === null)) return false
+    names.add(name)
+    indices.add(index)
+  }
+  return true
+}
+
+export function studioParameterRows(rows) {
+  return validParameters(rows) ? rows.map(({name,index,value}) => ({name,index,value})) : []
+}
+
 export function validateRecord(r) {
   ensure(isObject(r) && r.schemaVersion === 1 && identifier(r.runId) && identifier(r.projectId), '版本或标识')
   ensure(['completed', 'partial', 'failed'].includes(r.status), '运行状态')
@@ -93,6 +126,7 @@ export function validateRecord(r) {
     seq = e.seq
     optionalText(e,'error')
     ensure(e.occurrence == null || natural(e.occurrence), '调用次序')
+    if (Object.hasOwn(e,'parameters')) ensure(e.kind === 'enter' && validParameters(e.parameters), '调用参数')
     if (e.kind === 'enter') {
       ensure(!calls.has(e.callId) && (e.parentCallId == null || (calls.has(e.parentCallId) && !closed.has(e.parentCallId))), '父调用')
       calls.set(e.callId, e.moduleId)
@@ -132,7 +166,7 @@ function cleanTensor(t) {
     stats:keep(t.stats,'mode total sampled finite nan posInf negInf min max mean std constant') }
 }
 
-export function redactRecord(record) {
+export function redactRecord(record, {synthetic = false} = {}) {
   const r = validateRecord(record)
   const files = Object.entries(r.source?.files ?? {}).filter(([,v]) => typeof v === 'string' && /^[a-f0-9]{64}$/i.test(v))
   return {
@@ -142,6 +176,7 @@ export function redactRecord(record) {
     environment:keep(r.environment,'torch python torchvision device platform'),
     modules:r.modules.map(m => ({...keep(m,'id path type params trainable directParams calls'), ...operatorMetadata(m), aliases:[...(m.aliases ?? [m.path])], source:position(m.source)})),
     events:r.events.map(e => ({...keep(e,'seq kind callId moduleId parentCallId occurrence'), source:position(e.source),
+      ...(synthetic === true && e.kind === 'enter' && e.parameters?.length ? {parameters:studioParameterRows(e.parameters)} : {}),
       ...(e.inputs ? {inputs:e.inputs.map(cleanTensor)} : {}), ...(e.outputs ? {outputs:e.outputs.map(cleanTensor)} : {}),
       ...(e.kind === 'error' ? {error:'此调用异常结束，原始异常内容未共享。'} : {})})),
     edges:cleanEdges(r.edges), graph:{status:r.graph.status, nodes:r.graph.nodes.map(n=>keep(n,'id op target')),

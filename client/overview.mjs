@@ -1,5 +1,5 @@
 import { studioOverview, studioOverviewSvg } from '../plugin/core/overview.js'
-import { studioShapeFlow } from '../plugin/core/shape-flow.js'
+import { studioDisplayFlow } from '../plugin/core/shape-flow.js'
 
 // Topic ids are local to each diagram. Only the validated step path links a
 // topic to the source tree. A step number can coincide with an unrelated id.
@@ -22,7 +22,7 @@ export function studioOverviewView(graph, display, topic, scopeId, measuredFlow)
     return {id,scopeId:parent && parent!==root ? parent.id : null}
   }
   const key=JSON.stringify([graph.id,graph.revision,current?.id,topics.indexOf(diagram),scope.id,!!measuredFlow])
-  function shapeFlow(shapes){return diagram ? null : measuredFlow || studioShapeFlow(graph,shapes)}
+  function shapeFlow(shapes){return diagram ? null : measuredFlow || studioDisplayFlow(graph,shapes)}
   function layout(flow,width,selectedId,boundary){
     return studioOverview(diagram || graph,diagram ? diagram.nodes[0].id : scope.id,flow,
       {topic:!!diagram,measured:!!measuredFlow,width,selectedId,
