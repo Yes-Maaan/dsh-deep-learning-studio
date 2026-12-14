@@ -9,7 +9,7 @@ from argparse import ArgumentParser
 from xml.etree import ElementTree
 
 parser = ArgumentParser(description=__doc__)
-parser.add_argument('--npm', action='store_true', help='build the public DSH package without changing the linked plugin')
+parser.add_argument('--release', '--npm', action='store_true', help='build the GitHub Release without changing the linked plugin')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 package = root / 'plugin'
@@ -33,11 +33,11 @@ for name in names:
     files['package/' + name] = path.read_bytes()
 manifest = json.loads(files['package/package.json'])
 assert manifest['name'] == '@local/deep-learning-studio'
-if args.npm:
+if args.release:
     local = manifest['name'].encode()
     public = 'dsh-deep-learning-studio'
     manifest.pop('private')
-    manifest.update(name=public, keywords=['dsh-plugin', 'deepseek-harness', 'pytorch'],
+    manifest.update(name=public, version='0.8.4', keywords=['dsh-plugin', 'deepseek-harness', 'pytorch'],
                     repository={'type': 'git', 'url': 'git+https://github.com/Yes-Maaan/dsh-deep-learning-studio.git', 'directory': 'plugin'},
                     license='UNLICENSED')
     files['package/package.json'] = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()
@@ -45,7 +45,8 @@ if args.npm:
         if files[entry].count(local) != 1:
             raise ValueError(f'Unexpected plugin identifier in {entry}')
         files[entry] = files[entry].replace(local, public.encode())
-    files['package/README.md'] = (root / 'scripts' / 'npm-readme.md').read_bytes()
+    files['package/README.md'] = (root / 'scripts' / 'release-readme.md').read_bytes()
+    assert f"/v{manifest['version']}/{public}-{manifest['version']}.tgz".encode() in files['package/README.md']
 assert manifest['engines']['dsh'] == '0.3.0-rc.1'
 for key in ('.', './client', './icon'):
     assert manifest['exports'][key].removeprefix('./') in names

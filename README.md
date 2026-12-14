@@ -1,25 +1,30 @@
-# Deep Learning Studio · 跨项目模型分析与绘图 0.8.3
+# Deep Learning Studio · 跨项目模型分析与绘图
 
 Deep Learning Studio 是 DeepSeek Harness（DSH）的深度学习插件。它从本地 Python 源码生成模型结构图，追踪张量形状，并支持 PyTorch 单次前向诊断和回放。
 
 ## 安装与快速体验
 
-使用 DSH `0.3.0-rc.1` 时，可在终端直接安装到 `web` 配置。已在同一配置中链接本地开发版的用户请先解除旧链接，避免重复注册。
+### 桌面端安装（推荐）
+
+适配 DeepSeek Harness `0.3.0-rc.1`。先启动一次桌面应用以初始化配置，然后完全退出应用，在系统终端执行以下命令。安装包来自 GitHub Release，无需 npm 账号。
 
 ```sh
-dsh plugin --profile web add https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.3/dsh-deep-learning-studio-0.8.3.tgz
+dsh plugin --profile desktop add https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.4/dsh-deep-learning-studio-0.8.4.tgz
 ```
 
-如果网络无法直连 GitHub Release，也可以在本仓库根目录用 Python 3.10 或更新版本打包并安装。
+如果桌面端已经链接 `@local/deep-learning-studio`，继续使用开发版无需操作。要迁移到发布版，请在上面的安装命令**之前**执行 `dsh plugin --profile desktop remove @local/deep-learning-studio`，避免两个版本重复注册。
+
+### Web 端安装（可选）
+
+独立使用 Web 版时执行下面的命令。两个配置各自管理插件。
 
 ```sh
-python scripts/package.py --npm
-dsh plugin --profile web add ./dist/dsh-deep-learning-studio-0.8.3.tgz
+dsh plugin --profile web add https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.4/dsh-deep-learning-studio-0.8.4.tgz
 ```
 
 ### 使用步骤
 
-1. 安装后重新打开对应的 DSH 配置，确认插件已启用。也可手动下载 [0.8.3 插件包](https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.3/dsh-deep-learning-studio-0.8.3.tgz) 进行本地安装。
+1. 安装后重新打开 DSH，在插件管理中确认 Deep Learning Studio 已启用。
 2. 在本地会话中打开含 Python 模型的项目，或用本仓库的 [Transformer 示例](examples/stacked/model.py) 体验静态分析。需要可用的 Python 解释器。
 3. 在会话标题栏点 **平台模式**，查看模型并展开分组。点平台左上角的 **会话模式** 返回。也可从侧栏的“深度学习工作台”选择或新建工程。
 
@@ -178,4 +183,4 @@ $python = "$env:USERPROFILE\miniconda3\envs\PINNS\python.exe"
 & $python -I -B tests/test_examples.py --probe -v
 ```
 
-发布前运行 `python scripts/package.py` 检查插件清单、编译 Python 源码并校验归档内容。
+运行 `python scripts/package.py --release` 构建 GitHub Release 安装包并校验归档内容。省略 `--release` 时按本地开发版清单打包。
