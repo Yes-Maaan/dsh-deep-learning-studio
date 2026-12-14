@@ -1,0 +1,389 @@
+import { randomBytes } from 'node:crypto'
+import { lstatSync, realpathSync } from 'node:fs'
+import path from 'node:path'
+import { summary, validateRecord, shareCandidates } from '../core/records.js'
+import { launch, launchSynthetic } from './process.js'
+import { scanStudioProject, studioRepository } from './inspect-project.js'
+import { createStudioProject } from './scaffold.js'
+import { experimentIndex } from './experiments.js'
+import { validateStudioInputs } from '../core/input-spec.js'
+import { registerGraphSkill, studioRevision, exportGraph, measuredCalls } from './graph-skill.js'
+import { drawingHint, drawingFor } from './canvas.js'
+import { check, hash, LIMIT, load, locateSource, Notice, publish, readLocal, receipts, relative, runId } from './storage.js'
+
+export const name = 'deep-learning-studio'
+export const inject = ['commands', 'tools', 'skills', 'sessions', 'workingDirectory', 'sandboxPolicy', 'sandbox', 'subprocess']
+
+const fields = {
+  preflight: ['python', 'config'], run: ['ticket'], list: [], open: ['runId'], source: ['runId', 'file'],
+  select: ['runId', 'callId'], adopt: ['path'], cancel: [], revoke: [], selection: [],
+  grant: ['runId','callId','kind','index','checksum'],
+  inspectProject: ['root','python','model'], inspectFile:['root','model','file','sha256'],
+  createProject: ['root','name'], repository:['root'], experiments:['root'], exportGraph:['root','model','revision'],
+  quickPreview:['root','model','revision','python','inputs','params'],quickRun:['root','ticket','trustPartial'],
+  exportMeasured:['root','model','revision','runId'],exportWithShapes:['root','model','revision','shapes'],
+  canvasHint:['root'], exportCanvas:['root','model','revision','displayId','initialTopic','shapes'],
+}
+const invalid = '请提供有效的单行诊断请求。'
+const expired = '会话、目录或权限已变化，请重新预检或选择。'
+const noSelection = '当前会话没有可用的已授权选区。请在工作台核对记录并分享调用摘要。'
+
+function parse(text) {
+  check(typeof text === 'string' && text.length <= 8192 && !/[\r\n]/.test(text), invalid)
+  let body
+  try { body = JSON.parse(text) } catch { throw new Notice(invalid) }
+  check(typeof body?.action === 'string' && Object.hasOwn(fields, body.action), invalid)
+  const keys = fields[body.action]
+  check(Object.keys(body).length === keys.length + 1 && keys.every(key => Object.hasOwn(body, key)), invalid)
+  if (keys.includes('runId')) check(runId(body.runId), invalid)
+  if (keys.includes('callId')) check(Number.isSafeInteger(body.callId) && body.callId > 0, invalid)
+  return body
+}
+
+function identity(ctx, agent) {
+  const session = agent?.session
+  check(session?.id && session.id === agent.id && ctx.sessions.get(agent.id) === session, expired)
+  check(!ctx.workingDirectory.host(session), '首版只支持本地工作区。')
+  const root = ctx.workingDirectory.get(session)
+  const policy = ctx.sandboxPolicy.resolve({ session })
+  check(path.isAbsolute(root) && !/^[\\/]{2}/.test(root) && root !== path.parse(root).root &&
+    root === policy.workspaceRoot && (!policy.sessionId || policy.sessionId === session.id) &&
+    ['read-only', 'workspace-write', 'danger-full-access'].includes(policy.mode), expired)
+  const info = lstatSync(root, { bigint: true })
+  check(info.isDirectory() && realpathSync(root) === root, expired)
+  const scope = hash(JSON.stringify([session.id, root, String(info.dev), String(info.ino), String(info.birthtimeNs)]))
+  const projectId = hash(process.platform === 'win32' ? root.toLowerCase() : root)
+  return { session, root, scope, projectId, mode: policy.mode, key: hash(JSON.stringify([scope, policy])) }
+}
+
+export function apply(ctx) {
+  const states = new Map()
+  let disposed = false
+  function invalidate(session) {
+    const state = states.get(session)
+    states.delete(session)
+    clearTimeout(state?.clearTimer)
+    if (state) { state.ticket=undefined; state.structure=null; state.pending = null; state.values = [] }
+    state?.projectJob?.abort()
+    state?.skillScan?.abort()
+    state?.job?.controller.abort()
+  }
+  ctx.on('session/disposed', invalidate)
+  ctx.on('session/event', (session, event) => {
+    if (['working-directory/change', 'workspace-root/change', 'sandbox/mode'].includes(event.type)) invalidate(session)
+  })
+  ctx.effect(() => () => {
+    disposed = true
+    const jobs = [...states.values()].map(state => state.job?.promise)
+    for (const session of states.keys()) invalidate(session)
+    return Promise.allSettled(jobs)
+  })
+
+  function bind(agent, signal) {
+    signal.throwIfAborted()
+    check(!disposed, expired)
+    const base = identity(ctx, agent)
+    const { session, key } = base
+    if (states.get(session)?.key !== key) {
+      invalidate(session)
+      states.set(session, { key, offset: session.inheritedEventCount, runs: new Map(), started: new Set() })
+    }
+    const state = states.get(session)
+    function guardCurrent() {
+      check(!disposed && state === states.get(session) && identity(ctx, agent).key === key, expired)
+    }
+    function guard() { signal.throwIfAborted(); guardCurrent() }
+    return { ...base, state, guard, guardCurrent }
+  }
+
+  async function evidence(binding, id, signal) {
+    const { session, scope, state } = binding
+    const index = await receipts(session, state, signal)
+    return load(binding, index.get(`${scope}/${id}`))
+  }
+
+  async function diagnose(binding, body, signal) {
+    const { state, mode } = binding
+    const prior = state.ticket
+    state.ticket = undefined
+    if(body.action==='quickPreview'||body.action==='quickRun'){
+      const graph=state.structure, preflight=body.action==='quickPreview'
+      check(binding.root===body.root && graph && !state.projectJob,'需要先在当前项目中选择并分析模型。')
+      const revision=studioRevision(binding,graph)
+      if(preflight){
+        check(body.model===graph.id && revision===body.revision,'模型已变化，请重新分析。')
+      }else{
+        check(prior?.quick && prior.ticket===body.ticket && prior.revision===revision && prior.graph===graph &&
+          typeof body.trustPartial==='boolean' && mode!=='read-only' && Date.now()<=prior.expires,'前向确认无效或已过期，请重新预检。')
+        check(!prior.partial||(mode==='danger-full-access' && body.trustPartial===true),'本次部分保护运行须单独确认可信入口。')
+      }
+      const signature=graph.nodes[0].signature
+      check(signature?.entry && graph.files[signature.entry.file],'没有可验证的模型构造入口，请用配置诊断。')
+      let spec
+      try{spec=preflight?validateStudioInputs(signature,body.inputs,body.params):prior.spec}
+      catch(e){throw new Notice(e.message||'输入与模型入口不匹配。')}
+      const python=preflight?body.python:prior.python
+      const stillCurrent=()=>{
+        binding.guard()
+        check(state.structure===graph && !state.projectJob,'模型选择已变化，前向已停止。')
+      }
+      const locked={...binding,guard:stillCurrent}
+      for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
+      stillCurrent()
+      const result=await launchSynthetic(ctx,locked,python,spec,signal,preflight?undefined:prior,body.trustPartial)
+      stillCurrent()
+      if(preflight){
+        const ticket=result.allowed?randomBytes(32).toString('hex'):null
+        if(ticket)state.ticket={...result,ticket,quick:true,revision,graph,spec,python,expires:Date.now()+300000}
+        return {ticket,summary:result.summary,partial:result.partial,allowed:result.allowed}
+      }
+      // A verified run receipt, never a client-supplied event list, is the
+      // only source of measured shapes in a static diagram export.
+      const receipt=await publishSelection(locked,result)
+      return {...receipt,entryId:graph.id,revision,synthetic:true}
+    }
+    if (body.action === 'adopt') {
+      check(mode !== 'read-only', '当前会话只读，无法保存离线记录。')
+      const file = relative(body.path, '.json')
+      const bytes = await readLocal(binding.root, file, LIMIT)
+      binding.guard()
+      const original = validateRecord(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)))
+      check(original.projectId === binding.projectId && runId(original.runId), '离线记录与当前项目不匹配或缺少运行编号。')
+      return publishSelection(binding, { ...original, parentRunId: original.runId, runId: randomBytes(16).toString('hex') })
+    }
+    if (body.action === 'preflight') {
+      const result = await launch(ctx, binding, body, signal)
+      binding.guard()
+      const ticket = result.allowed ? randomBytes(32).toString('hex') : null
+      if (ticket) state.ticket = { ...result, ticket, body, expires: Date.now() + 300000 }
+      return { ticket, summary: result.summary }
+    }
+    check(prior && !prior.quick && prior.ticket === body.ticket && mode !== 'read-only', '确认票无效或已经使用，请重新预检。')
+    const record = await launch(ctx, binding, prior.body, signal, prior)
+    return publishSelection(binding,record)
+  }
+
+  async function publishSelection(binding, record) {
+    const receipt = await publish(binding,record)
+    binding.guard()
+    const state=binding.state
+    clearTimeout(state.clearTimer)
+    state.pending = null
+    state.values = shareCandidates(record)
+    state.latest = receipt.runId
+    // 只在内存中限时保留，既不入工作区记录也不随会话恢复。
+    state.clearTimer = setTimeout(()=>{ state.values=[]; state.pending=null },300000)
+    state.clearTimer.unref?.()
+    return receipt
+  }
+
+  async function projectRequest(binding, body, agent, signal) {
+    const {root,state,guard,mode,projectId}=binding
+    check(typeof body.root==='string' && path.isAbsolute(body.root) && path.relative(root,body.root)==='',
+      '该会话的实际目录已改变，请在工作区列表重新选择。')
+    const {action}=body
+    guard()
+    if(action==='inspectFile') {
+      const known=state.sources?.get(body.model)
+      check(known && Object.hasOwn(known,body.file) && known[body.file]===body.sha256,'源码已变化，请重新分析当前项目。')
+      return locateSource(binding,{source:{files:known}},body.file)
+    }
+    if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog)}
+    if(['exportGraph','exportWithShapes','exportMeasured','exportCanvas'].includes(action)){
+      check(state.structure && state.structure.id===body.model,'模型选择已改变，请重新分析。')
+      const graph=state.structure
+      let options=action==='exportWithShapes'?{shapes:body.shapes}:{}
+      if(action==='exportCanvas'){
+        const drawing=state.drawing?.payload.model===graph.id && state.drawing.payload.revision===body.revision?state.drawing:null
+        check(body.displayId===(drawing?.id||'') && Array.isArray(body.shapes),'画布正在更新，请核对会话和模型后再导出。')
+        check(Number.isInteger(body.initialTopic)&&body.initialTopic>=0&&body.initialTopic<=(drawing?.payload.topics.length||0),'所选专题已变化，请重试。')
+        const expected=state.drawing
+        const current={...binding,guard(){guard();check(state.structure===graph&&expected===state.drawing,'画布已更新，请重新导出。')}}
+        return exportGraph(current,graph,body.revision,{drawing,initialTopic:body.initialTopic,shapes:body.shapes.length?body.shapes:undefined})
+      }
+      if(action==='exportMeasured'){
+        const index=await receipts(binding.session,state,signal)
+        const row=index.get(`${binding.scope}/${body.runId}`)
+        check(row?.synthetic && row.entryId===graph.id && row.revision===body.revision,'记录和当前模型版本不匹配。')
+        const {record}=await load(binding,row)
+        check(record.status!=='failed' && state.structure===graph,'前向失败或模型已切换，不能合并实测图。')
+        options={measured:measuredCalls(record),partial:record.status==='partial'}
+        if(state.drawing?.payload.revision===body.revision)options.drawing=state.drawing
+      }
+      return exportGraph(binding,graph,body.revision,options)
+    }
+    if(action==='createProject') {
+      check(mode!=='read-only' && !state.job && !state.writing,'当前会话为只读或正忙，未创建项目。')
+      state.writing=true
+      try { return await createStudioProject(ctx,binding,body.name,signal) }
+      finally { state.writing=false }
+    }
+    if(action==='experiments') return experimentIndex(binding,AbortSignal.any([signal,AbortSignal.timeout(15000)]))
+    if(action==='repository') return studioRepository(ctx,binding,AbortSignal.any([signal,AbortSignal.timeout(15000)]))
+    check(action==='inspectProject' && typeof body.python==='string' && body.python.length<2048 && typeof body.model==='string' && body.model.length<=128,invalid)
+    check(!state.job,'有诊断正在处理，请先完成或取消。')
+    if(state.ticket?.quick)state.ticket=undefined
+    state.structure=null
+    state.projectJob?.abort()
+    const controller=new AbortController()
+    state.projectJob=controller
+    const deadline=AbortSignal.timeout(30000)
+    const combined=AbortSignal.any([controller.signal,signal,deadline])
+    try {
+      const report=await scanStudioProject(ctx,binding,{python:body.python,model:body.model},combined)
+      guard(); combined.throwIfAborted()
+      if(body.model) {
+        check(report.id===body.model && report.files && Array.isArray(report.nodes),'模型源码已变化，请重新扫描。')
+        const sources=state.sources??=new Map()
+        sources.set(body.model,report.files)
+        if(sources.size>16)sources.delete(sources.keys().next().value)
+        let drawing=null,drawingNotice=''
+        try{drawing=await drawingFor(binding,report)}catch(e){
+          drawingNotice=e instanceof Notice?e.message:'无法核对旧图和当前模型。请在本会话重新绘制。'
+        }
+        guard();combined.throwIfAborted()
+        state.structure=report
+        return {...report,projectId,revision:studioRevision(binding,report),drawing,drawingNotice}
+      }
+      state.catalog=report
+      let drawing=null,drawingNotice=''
+      try{drawing=await drawingHint(binding,report)}catch{drawingNotice='会话图解暂时无法恢复，先显示本地简图。'}
+      guard();combined.throwIfAborted()
+      return {...report,projectId,drawing,drawingNotice}
+    } catch (err) {
+      if(combined.aborted)throw new Notice(deadline.aborted?'项目分析超时，请打开更小的模型目录。':'已取消本次源码分析。')
+      throw err
+    } finally { if(state.projectJob===controller) state.projectJob=null }
+  }
+
+  async function command({ agent, rawInput, signal }) {
+    const body = parse(rawInput)
+    const { action } = body
+    const binding = bind(agent, signal)
+    const { session, scope, state, guard } = binding
+    const synthetic=action==='quickPreview'||action==='quickRun'
+    if (Object.hasOwn(body,'root')&&!synthetic)return projectRequest(binding,body,agent,signal)
+    if (action === 'selection') return { selection: state.selection ?? null, grant:state.pending?.kind ?? null }
+    if (action === 'revoke') {
+      state.selection = undefined
+      state.selecting = undefined
+      state.pending = null
+      state.values = []
+      clearTimeout(state.clearTimer)
+      return { revoked: true }
+    }
+    if (action === 'cancel') {
+      state.ticket = undefined
+      const job = state.job
+      job?.controller.abort()
+      return { cancellationRequested: !!job }
+    }
+    if (synthetic || action === 'preflight' || action === 'run' || action === 'adopt') {
+      check(!state.job && !state.writing, '本会话已有诊断正在处理。')
+      const controller = new AbortController()
+      const deadline = AbortSignal.timeout(120000)
+      const combined = AbortSignal.any([signal, controller.signal, deadline])
+      const job = { controller }
+      state.job = job
+      try {
+        const checked = { ...binding, guard() { combined.throwIfAborted(); guard() } }
+        job.promise = diagnose(checked, body, combined)
+        return await job.promise
+      } catch (err) {
+        if (deadline.aborted) throw new Notice('诊断超过 120 秒，已请求终止。')
+        if (combined.aborted) throw new Notice('诊断已取消，未发布记录。')
+        throw err
+      } finally { state.job = undefined }
+    }
+    if (action === 'list') {
+      const index = await receipts(session, state, signal)
+      guard()
+      const rows = [...index.values()].filter(row => row.scope === scope).reverse()
+      return { runs: rows.slice(0, 100).map(({ runId, status, createdAt, synthetic }) => ({ runId, status, createdAt, synthetic:synthetic===true })), total: rows.length }
+    }
+    const token = Symbol()
+    if (action === 'select') {
+      state.selection = undefined
+      state.selecting = token
+      state.pending = null
+    }
+    const selected = state.selection
+    const result = await evidence(binding, body.runId, signal)
+    if (action === 'grant') {
+      check(selected && selected === state.selection && selected.runId === body.runId &&
+        selected.callId === body.callId && state.latest === body.runId && !state.pending, noSelection)
+      const field = state.values?.find(x=>x.kind===body.kind && x.callId===body.callId && x.index===body.index)
+      check(field && hash(JSON.stringify(field))===body.checksum, '原值与预览不匹配、未完整采集或已过期。')
+      state.pending=field
+      return {granted:true}
+    }
+    if (action === 'open') return { path: result.path, sha256: result.sha256 }
+    if (action === 'source') return locateSource(binding, result.record, body.file)
+    check(action === 'select' && state.selecting === token && result.record.events.some(e => e.kind === 'enter' && e.callId === body.callId), noSelection)
+    summary(result.record, body.callId)
+    state.selection = { runId: body.runId, callId: body.callId }
+    return { selected: true }
+  }
+
+  ctx.commands.register({
+    name: 'dlstudio', description: '深度学习工作台的项目、源码分析、诊断回放与共享控制。',
+    input: { hint: '{"action":"list"}' }, recordInput: false,
+    async handler(invocation) {
+      try { return { kind: 'success', text: JSON.stringify(await command(invocation)) } }
+      catch (error) {
+        return { kind: 'error', text: error instanceof Notice ? error.message : '无法安全完成操作，请检查本地权限、文件完整性及解释器环境。' }
+      }
+    },
+  })
+  // Reading or displaying a graph does not replace the graph that owns the
+  // user's input form. The visible client adopts a new revision explicitly.
+  const skillScan=async (binding,model,signal)=>{
+    const state=binding.state
+    check(!state.skillScan,'当前会话正在检查模型，完成后再试。')
+    const pending=state.skillScan=new AbortController()
+    try{
+      const graph=await scanStudioProject(ctx,binding,{model},AbortSignal.any([signal,pending.signal]))
+      binding.guard()
+      return graph
+    }finally{if(state.skillScan===pending)state.skillScan=null}
+  }
+  registerGraphSkill(ctx,bind,skillScan)
+  ctx.tools.register({
+    name:'dlstudio_project', host:'independent', description:'只读列出本地 Python 模型入口或 Git 工作树。仅读取用户要求检查的当前会话工作区，不导入项目代码。',
+    parameters:{type:'object',properties:{view:{type:'string',enum:['models','repository']}},required:['view'],additionalProperties:false},
+    output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
+    async execute(args,exec){
+      try {
+        check(args && Object.keys(args).length===1 && ['models','repository'].includes(args.view),invalid)
+        const binding=bind(exec.agent,exec.signal)
+        if(args.view==='models')return JSON.stringify({...await skillScan(binding,'',exec.signal),projectId:binding.projectId})
+        const body={action:'repository',root:binding.root}
+        return JSON.stringify(await projectRequest(binding,body,exec.agent,exec.signal))
+      } catch(err){return err instanceof Notice?err.message:'当前项目不可用，请核对会话和工作区。'}
+    },
+  })
+  ctx.tools.register({
+    name: 'dlstudio_context', host: 'independent', description: '读取用户已绑定的一次模型调用的脱敏摘要。仅在用户额外明确授权时，一次性附带一个已预览的小型数值字段。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    async execute(args, exec) {
+      try {
+        check(args && typeof args === 'object' && !Array.isArray(args) && !Object.keys(args).length)
+        const binding = bind(exec.agent, exec.signal)
+        const selection = binding.state.selection
+        check(selection)
+        const { record } = await evidence(binding, selection.runId, exec.signal)
+        binding.guard()
+        check(binding.state.selection === selection)
+        const text=summary(record, selection.callId)
+        const field=binding.state.pending
+        if (field && field.callId===selection.callId && selection.runId===binding.state.latest) {
+          binding.state.pending=null
+          binding.state.values=binding.state.values.filter(x=>x!==field)
+          return `${text}\n本次单独授权的${field.kind==='input'?'原始输入':'完整输出张量'}\n${JSON.stringify(field)}`
+        }
+        return text
+      } catch { return noSelection }
+    },
+  })
+}

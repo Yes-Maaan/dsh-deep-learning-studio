@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "model": {"file": "model.py", "factory": "build_model"},
+  "input": {"file": "model.py", "factory": "build_input"},
+  "device": "cpu",
+  "seed": 17,
+  "capture": {"sliceBytes": 0, "slices": [], "trace": true}
+}

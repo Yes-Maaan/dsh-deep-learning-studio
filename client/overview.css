@@ -1,0 +1,35 @@
+.dls-overview {
+  container: dls-overview / inline-size;
+  display:flex; flex:1; flex-direction:column; min-width:0; min-height:0;
+  overflow:auto; background:var(--dls-bg); color:var(--dls-ink);
+}
+.dls-overview-tools,.dls-overview-actions,.dls-overview-zoom {
+  display:flex; gap:5px; align-items:center; flex-wrap:wrap; min-width:0;
+}
+.dls-overview-tools,.dls-overview-info {
+  padding:7px 10px; font-size:12px; background:var(--dls-surface);
+}
+.dls-overview-tools { flex:none; border-bottom:1px solid var(--dls-line); }
+.dls-overview-tools > strong,.dls-overview-actions > span {
+  flex:1 1 110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.dls-root .dls-overview button,.dls-root .dls-overview select { min-height:27px; padding:3px 7px; }
+.dls-root .dls-overview select { flex:1 1 145px; width:auto; max-width:100%; text-overflow:ellipsis; }
+.dls-overview-zoom { gap:1px; margin-inline-start:auto; }
+.dls-overview-zoom button { border-color:transparent; }
+.dls-overview-scroll { flex:0 1 auto; overflow:auto; min-height:140px; overscroll-behavior:contain; padding-block:12px; }
+.dls-overview-drawing { margin-inline:auto; overflow:hidden; border-radius:10px; }
+.dls-overview-drawing > svg { width:100%; height:auto; display:block; }
+.dls-overview-info { flex:none; max-height:max(96px,36%); overflow:auto; border-top:1px solid var(--dls-line); overflow-wrap:anywhere; user-select:text; }
+.dls-overview-info small { display:block; margin-top:3px; }
+.dls-overview-notes { margin-top:5px; }
+.dls-overview-notes summary { color:var(--dls-brand); }
+.dls-overview-notes article { border-top:1px solid var(--dls-line); margin-top:6px; padding-block:7px; }
+.dls-overview-notes p { white-space:pre-wrap; margin:4px 0; }
+.dls-overview-notes button { margin-inline-start:7px; }
+@container dls-overview (max-width:440px) {
+  .dls-overview-tools,.dls-overview-info { padding:5px; }
+  .dls-overview-actions > span { flex-basis:100%; white-space:normal; }
+  .dls-overview-tools > .dls-tabs { flex-basis:100%; }
+  .dls-root .dls-overview button { padding-inline:5px; }
+}

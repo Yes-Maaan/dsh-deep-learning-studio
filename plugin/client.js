@@ -1,0 +1,5058 @@
+// 由 scripts/build.mjs 从项目源码生成，请修改对应源码后重新生成。
+window.__ModuleLoader__.load({
+  id:"@local/deep-learning-studio",
+  factory(require){
+    'use strict'
+// 此模块同时用于宿主和浏览器，禁止依赖 Node 专属接口。
+const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+const natural = v => Number.isSafeInteger(v) && v >= 0
+const identifier = v => natural(v) || (typeof v === 'string' && /^[\w.-]{1,128}$/.test(v) && !['.', '..', '__proto__', 'constructor', 'prototype'].includes(v))
+const optionalText = (obj, keys) => {
+  if (obj == null) return
+  ensure(isObject(obj) && keys.split(' ').every(k => obj[k] == null || shortText(obj[k],4096)), '文本字段')
+}
+const shortText = (v, n = 1024) => typeof v === 'string' && v.length <= n && !v.includes('\0')
+const ensure = (valid, label) => { if (!valid) throw new Error(`诊断记录无效或版本不兼容（${label}）`) }
+const safeRelative = v => shortText(v) && v.length > 0 && !/[:\\\x00-\x1F]/.test(v) &&
+  v.split('/').every(part => part && part !== '.' && part !== '..' && part !== '__proto__')
+
+function checkPosition(pos) {
+  if (pos == null) return
+  ensure(isObject(pos) && safeRelative(pos.file) && natural(pos.line) && pos.line > 0, '源码位置')
+}
+
+function checkTensor(t) {
+  ensure(isObject(t) && Array.isArray(t.shape) && t.shape.length <= 128 && t.shape.every(natural), '张量形状')
+  ensure(t.tensorId == null || (natural(t.tensorId) && t.tensorId > 0), '张量身份')
+  ensure(shortText(t.dtype, 80) && shortText(t.device, 80) && shortText(t.path), '张量类型')
+  const s = t.stats
+  ensure(isObject(s) && ['exact', 'sampled', 'missing'].includes(s.mode), '统计方式')
+  ensure(s.constant == null || typeof s.constant === 'boolean', '常量标记')
+  for (const k of ['total','sampled','finite','nan','posInf','negInf']) ensure(s[k] == null || natural(s[k]), '计数')
+  for (const k of ['min','max','mean','std']) ensure(s[k] == null || Number.isFinite(s[k]), '统计数值')
+  if (s.mode !== 'missing') {
+    ensure([s.total,s.sampled,s.finite,s.nan,s.posInf,s.negInf].every(natural) &&
+      s.sampled === s.finite + s.nan + s.posInf + s.negInf && s.sampled <= s.total, '有效元素数')
+    ensure(s.mode !== 'exact' || s.total === s.sampled, '全量计数')
+  }
+  if (t.slice != null) {
+    ensure(isObject(t.slice) && natural(t.slice.start) && Array.isArray(t.slice.values) &&
+      t.slice.values.length <= 1048576 && t.slice.values.every(v => v == null || Number.isFinite(v) ||
+        typeof v === 'boolean' || ['NaN','Inf','+Inf','-Inf','Infinity','-Infinity'].includes(v)), '切片')
+  }
+}
+
+function checkEdges(edges, ids) {
+  ensure(Array.isArray(edges) && edges.length <= 200000 && edges.every(edge =>
+    isObject(edge) && ids.has(edge.from) && ids.has(edge.to)), '连接端点')
+}
+
+// 只透传具有确定类型的算子参数。旧版缺少标识时不能把同名自定义类认定为标准算子。
+function operatorMetadata(m) {
+  const op=m.operator
+  if (op==null) return {}
+  ensure(isObject(op) && op.kind===m.type && /^[A-Za-z0-9_]{1,64}$/.test(op.kind),'算子身份')
+  const out={kind:op.kind}
+  for(const key of ['numHeads','embedDim','inFeatures','outFeatures','numEmbeddings','embeddingDim','groups','inChannels','outChannels','kdim','vdim','paddingIdx','dim','eps','p','dropout','negativeSlope','alpha']) {
+    if (op[key]==null) continue
+    ensure(Number.isFinite(op[key]),'算子数值参数')
+    out[key]=op[key]
+  }
+  for(const key of ['batchFirst','bias','affine','elementwiseAffine','inplace','addZeroAttn']) {
+    if(op[key]==null) continue
+    ensure(typeof op[key]==='boolean','算子开关')
+    out[key]=op[key]
+  }
+  for(const key of ['normalizedShape','kernelSize','stride','dilation','padding']) {
+    if(op[key]==null) continue
+    if(key==='padding' && ['same','valid'].includes(op[key])) {out[key]=op[key];continue}
+    ensure(natural(op[key]) || (Array.isArray(op[key]) && op[key].length<=128 && op[key].every(natural)),'算子维度')
+    out[key]=Array.isArray(op[key])?[...op[key]]:op[key]
+  }
+  if(['none','tanh'].includes(op.approximate)) out.approximate=op.approximate
+  return {operator:out}
+}
+
+function validateRecord(r) {
+  ensure(isObject(r) && r.schemaVersion === 1 && identifier(r.runId) && identifier(r.projectId), '版本或标识')
+  ensure(['completed', 'partial', 'failed'].includes(r.status), '运行状态')
+  optionalText(r,'error createdAt inputDigest outputDigest')
+  optionalText(r.source,'codeDigest configDigest weightsDigest stateDigest')
+  optionalText(r.environment,'python torch device platform torchvision')
+  ensure(r.seed == null || Number.isSafeInteger(r.seed), '随机种子')
+  ensure(Array.isArray(r.modules) && r.modules.length <= 50000 && Array.isArray(r.events) && r.events.length <= 100000, '模块或事件数量')
+  ensure(Array.isArray(r.warnings) && r.warnings.every(w => shortText(w, 4096)), '提示')
+  if (r.source?.files != null) ensure(isObject(r.source.files) && Object.keys(r.source.files).every(safeRelative), '源码清单')
+  const ids = new Set(), calls = new Map(), closed = new Set()
+  for (const m of r.modules) {
+    ensure(isObject(m) && identifier(m.id) && !ids.has(m.id) && shortText(m.path) && shortText(m.type), '模块')
+    ensure(['params','trainable','directParams','calls'].every(k => m[k] == null || natural(m[k])), '模块计数')
+    ensure(m.aliases == null || (Array.isArray(m.aliases) && m.aliases.every(x => shortText(x))), '共享路径')
+    checkPosition(m.source)
+    operatorMetadata(m)
+    ids.add(m.id)
+  }
+  let seq = -1
+  for (const e of r.events) {
+    ensure(isObject(e) && natural(e.seq) && e.seq > seq && natural(e.callId) && e.callId > 0 && ids.has(e.moduleId), '调用标识或顺序')
+    seq = e.seq
+    optionalText(e,'error')
+    ensure(e.occurrence == null || natural(e.occurrence), '调用次序')
+    if (e.kind === 'enter') {
+      ensure(!calls.has(e.callId) && (e.parentCallId == null || (calls.has(e.parentCallId) && !closed.has(e.parentCallId))), '父调用')
+      calls.set(e.callId, e.moduleId)
+    } else {
+      ensure(['exit','error'].includes(e.kind) && calls.get(e.callId) === e.moduleId && !closed.has(e.callId), '调用结束')
+      closed.add(e.callId)
+    }
+    checkPosition(e.source)
+    for (const side of ['inputs','outputs']) {
+      if (e[side] == null) continue
+      ensure(Array.isArray(e[side]), '张量列表')
+      e[side].forEach(checkTensor)
+    }
+  }
+  ensure(r.status !== 'completed' || closed.size === calls.size, '未闭合的调用')
+  checkEdges(r.edges, calls)
+  const graph = r.graph
+  optionalText(graph,'reason')
+  ensure(isObject(graph) && ['completed','partial','failed','skipped'].includes(graph.status) &&
+    Array.isArray(graph.nodes) && graph.nodes.length <= 50000, '符号图')
+  const nodes = new Set()
+  for (const node of graph.nodes) {
+    ensure(isObject(node) && identifier(node.id) && !nodes.has(node.id) && shortText(node.op) && shortText(node.target, 4096), '符号节点')
+    nodes.add(node.id)
+  }
+  checkEdges(graph.edges, nodes)
+  return r
+}
+
+// 工作台可见的信息比 AI 摘要详细。使用字段白名单避免透传模型自定义的附加数据。
+const keep = (obj, keys) => Object.fromEntries(keys.split(' ').filter(k =>
+  obj && Object.hasOwn(obj,k) && (obj[k] == null || ['string','boolean','number'].includes(typeof obj[k]))).map(k => [k, obj[k]]))
+const position = p => p ? keep(p,'file line') : null
+const cleanEdges = items => items.map(x => keep(x,'from to'))
+function cleanTensor(t) {
+  return { ...keep(t,'path dtype device tensorId'), shape:[...t.shape],
+    stats:keep(t.stats,'mode total sampled finite nan posInf negInf min max mean std constant') }
+}
+
+function redactRecord(record) {
+  const r = validateRecord(record)
+  const files = Object.entries(r.source?.files ?? {}).filter(([,v]) => typeof v === 'string' && /^[a-f0-9]{64}$/i.test(v))
+  return {
+    ...keep(r,'schemaVersion projectId runId parentRunId createdAt status seed inputDigest outputDigest'),
+    source:{...keep(r.source,'codeDigest configDigest weightsDigest stateDigest'), files:Object.fromEntries(files)},
+    capture:keep(r.capture,'maxCalls maxBytes maxElements sliceBytes trace'),
+    environment:keep(r.environment,'torch python torchvision device platform'),
+    modules:r.modules.map(m => ({...keep(m,'id path type params trainable directParams calls'), ...operatorMetadata(m), aliases:[...(m.aliases ?? [m.path])], source:position(m.source)})),
+    events:r.events.map(e => ({...keep(e,'seq kind callId moduleId parentCallId occurrence'), source:position(e.source),
+      ...(e.inputs ? {inputs:e.inputs.map(cleanTensor)} : {}), ...(e.outputs ? {outputs:e.outputs.map(cleanTensor)} : {}),
+      ...(e.kind === 'error' ? {error:'此调用异常结束，原始异常内容未共享。'} : {})})),
+    edges:cleanEdges(r.edges), graph:{status:r.graph.status, nodes:r.graph.nodes.map(n=>keep(n,'id op target')),
+      edges:cleanEdges(r.graph.edges), ...(r.graph.reason ? {reason:'采集器报告追踪受限，详细原因见本地原始记录。'} : {})},
+    warnings:r.warnings.length ? [`采集器报告 ${r.warnings.length} 条限制，完整提示保留在本地原始记录。`] : [],
+    ...(r.error ? {error:['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].includes(r.failureStage)?
+      `${r.failureStage}失败。请检查首个异常调用和它收到的输入。`:'本次运行发生错误，原始错误信息未共享。'} : {})
+  }
+}
+
+// 仅使用数字与固定词表，不信任张量字段名、模型名称、源码、路径及异常文本。
+function summary(record, callId) {
+  const r = validateRecord(record)
+  const events = r.events.filter(e => e.callId === callId)
+  if (!events.length) throw new Error('当前记录中没有所选调用。')
+  const ref = /^[a-f\d]{32,64}$/i.test(r.runId) ? r.runId.slice(0,12) : '当前选择'
+  const result = [`诊断 ${ref}，调用 #${callId}，${r.status === 'completed' ? '已完成' : '证据不完整'}。`]
+  for (const e of events) {
+    const side = e.kind === 'enter' ? '输入' : '输出'
+    const tensors = e.kind === 'enter' ? e.inputs : e.outputs
+    result.push(`事件 #${e.seq} · ${e.kind === 'error' ? '调用异常' : side}`)
+    for (const [i,t] of (tensors ?? []).slice(0,6).entries()) {
+      const dtype = /^(?:torch\.)?(?:b?float(?:16|32|64)|u?int(?:8|16|32|64)|bool)$/.test(t.dtype) ? t.dtype : '其他类型'
+      const s=t.stats
+      const label = `${side} ${i+1} [${t.shape.slice(0,12).join('×')}${t.shape.length>12?'…':''}] ${dtype}`
+      if (s.mode === 'missing') { result.push(`${label}，未采集统计。`); continue }
+      const count = `有限 ${s.finite}，NaN ${s.nan}，正无穷 ${s.posInf}，负无穷 ${s.negInf}`
+      const mean = s.finite>=8 && s.constant===false && Number.isFinite(s.mean) && Number.isFinite(s.std) ? `，均值约 ${s.mean.toPrecision(4)}，标准差约 ${s.std.toPrecision(4)}` : ''
+      result.push(`${label}，${s.mode==='exact'?'全量':'抽样'} ${s.sampled}/${s.total}，${count}${mean}。`)
+    }
+    if (tensors?.length>6) result.push('其余张量已省略。')
+  }
+  result.push('仅代表本次观测。未采集的算子与原值未知，不能据此断言异常根因。')
+  return result.join('\n')
+}
+
+function compare(base, current) {
+  validateRecord(base); validateRecord(current)
+  const changes = []
+  let comparable = true
+  function check(label, a, b, required=true) {
+    if (a == null || b == null) { changes.push(`${label}无法核实`); if(required) comparable=false }
+    else if (a !== b) { changes.push(`${label}有变化`); if(required) comparable=false }
+  }
+  check('所属项目',base.projectId,current.projectId)
+  check('实际输入',base.inputDigest,current.inputDigest)
+  check('随机种子',base.seed,current.seed)
+  check('代码',base.source?.codeDigest,current.source?.codeDigest,false)
+  check('配置',base.source?.configDigest,current.source?.configDigest,false)
+  if (base.source?.stateDigest && current.source?.stateDigest) check('模型参数及缓冲区',base.source.stateDigest,current.source.stateDigest)
+  else check('权重',base.source?.weightsDigest,current.source?.weightsDigest)
+  for (const k of ['python','torch','device']) check(`环境 ${k}`,base.environment?.[k],current.environment?.[k])
+  check('输出',base.outputDigest,current.outputDigest,false)
+  if (base.status!=='completed'||current.status!=='completed') { changes.push('存在不完整的运行记录'); comparable=false }
+  if (!base.outputDigest || !current.outputDigest) comparable=false
+  function firstIssue(record) {
+    const event = record.events.find(e => e.kind==='error' || [e.inputs,e.outputs].some(side =>
+      side?.some(t => t.stats.nan || t.stats.posInf || t.stats.negInf)))
+    if (!event) return '未观测到'
+    const mod = record.modules.find(m => m.id===event.moduleId)
+    return `${mod.path || mod.type} 第 ${event.occurrence ?? '?'} 次 · 事件 ${event.seq}`
+  }
+  const before = firstIssue(base), after = firstIssue(current)
+  if (before !== after) changes.push(`首次可见异常　${before} → ${after}`)
+  if (base.events.length!==current.events.length) changes.push(`事件数量 ${base.events.length} → ${current.events.length}`)
+  return {changes,comparable}
+}
+
+// 仅从明确采集过的完整小张量生成候选。仅一次、仅一个字段；禁止拼接切片补全授权。
+function shareCandidates(record, selectedCall) {
+  const candidates=[]
+  let size=0
+  for (const e of record.events) {
+    const raw=e.parentCallId==null && e.kind==='enter'
+    if (!raw && e.kind!=='exit') continue
+    const fields=(raw ? e.inputs : e.outputs) ?? []
+    for (let index=0; index<fields.length; index++) {
+      const t=fields[index], slice=t.slice
+      if (!slice || slice.start!==0 || !slice.values.length || slice.values.length>128 ||
+          slice.values.length!==t.shape.reduce((a,b)=>a*b,1) || t.shape.length>12 ||
+          !slice.values.every(v => typeof v==='boolean' || (Number.isFinite(v) && (!Number.isInteger(v)||Number.isSafeInteger(v))))) continue
+      const entry={kind:raw?'input':'tensor',callId:e.callId,index,shape:t.shape,values:slice.values}
+      size += JSON.stringify(entry).length
+      if (size>16384 || candidates.length>=32) return candidates
+      if (selectedCall==null || selectedCall===e.callId) candidates.push(entry)
+    }
+  }
+  return candidates
+}
+
+// 只接受声明式数据。项目选中的能力不能执行脚本，也不接收原始张量。
+const extensionId = /^[a-z][a-z\d-]{1,63}$/
+function extensionLabel(v) {
+  if (typeof v !== 'string' || !v.length || v.length > 128 || /[\u0000-\u001f]/u.test(v)) throw new Error('扩展声明缺少有效的名称或字段。')
+  return v
+}
+
+function axisDefinition(axis) {
+  if (!Number.isSafeInteger(axis?.size) || axis.size < 1) throw new Error('维度长度无效。')
+  if (axis.labels && (!Array.isArray(axis.labels) || axis.labels.length !== axis.size)) throw new Error('坐标数量与维度不符。')
+  return {name:extensionLabel(axis.name),size:axis.size,labels:axis.labels?.map(extensionLabel)}
+}
+
+// 同一登记表可以供多个项目使用，选用关系按项目隔离。登记后显式启用。
+function createExtensionRegistry() {
+  const catalog = new Map(), enabled = new Map()
+  function register(raw) {
+    if (!raw || raw.apiVersion !== 1 || !extensionId.test(raw.id) || typeof raw.id !== 'string' ||
+        typeof raw.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(raw.version)) throw new Error('扩展接口不兼容或版本无效。')
+    if (catalog.has(raw.id)) throw new Error('此扩展已登记，请先移除旧版本。')
+    if (raw.access !== 'metadata' || raw.viewer !== 'axes' || !Array.isArray(raw.tensors) ||
+        raw.tensors.length===0 || raw.tensors.length>12) throw new Error('首版只接受读取元信息的维度查看扩展。')
+    const item = {id:raw.id,version:raw.version, title:extensionLabel(raw.title),
+      dataset:extensionLabel(raw.dataset),viewer:raw.viewer,
+      tensors:raw.tensors.map(t=>{
+        if (!['inputs','outputs'].includes(t?.side) || !Number.isSafeInteger(t.index) || t.index<0 ||
+          !Array.isArray(t.axes) || t.axes.length>16) throw new Error('扩展输入输出映射无效。')
+        return {side:t.side,index:t.index,axes:t.axes.map(axisDefinition)}
+      })}
+    catalog.set(item.id,item)
+    return item.id
+  }
+  function lookup(id) {
+    if (!catalog.has(id)) throw new Error('扩展未登记。')
+    return catalog.get(id)
+  }
+  function toggle(project,id,on) {
+    const item = lookup(id)
+    if (!project) throw new Error('请先选择项目。')
+    const choices = enabled.get(project) ?? new Set()
+    if (on) {
+      for (const previous of choices) {
+        const other=lookup(previous)
+        if (previous!==id && other.tensors.some(x=>item.tensors.some(y=>x.side===y.side && x.index===y.index))) {
+          throw new Error(`与已启用的“${other.title}”指向相同张量，请先停用其中一个。`)
+        }
+      }
+      choices.add(id)
+    } else choices.delete(id)
+    if (choices.size) enabled.set(project,choices); else enabled.delete(project)
+  }
+  function remove(id) {
+    lookup(id)
+    for (const project of enabled.keys()) toggle(project,id,false)
+    catalog.delete(id)
+  }
+  function describe(record) {
+    // 只给模型根调用的输入与输出贴标签，不解释任何隐藏层。
+    const top = record.events.find(e=>e.kind==='enter' && e.parentCallId==null)
+    const end = record.events.find(e=>e.callId===top?.callId && e.kind==='exit')
+    return Array.from(enabled.get(record.projectId) ?? []).flatMap(id=>{
+      const item = lookup(id)
+      return item.tensors.map(t=>{
+        const tensor = (t.side==='inputs'?top:end)?.[t.side]?.[t.index]
+        const matches = tensor && tensor.shape.length===t.axes.length && t.axes.every((a,i)=>tensor.shape[i]===a.size)
+        return {id,version:item.version,dataset:item.dataset,side:t.side,index:t.index,
+          axes:matches?structuredClone(t.axes):[],available:Boolean(matches)}
+      })
+    })
+  }
+  return {register,toggle,remove,describe,list(project){
+    return Array.from(catalog.values(),({id,version,title,dataset})=>({id,version,title,dataset,active:!!enabled.get(project)?.has(id)}))
+  }}
+}
+
+// Ports are local to a call. In a frame the owner is both the input source
+// and the output sink. Other endpoints are direct children, never descendants.
+const index = n => Number.isSafeInteger(n) && n >= 0
+const positive = n => index(n) && n > 0
+const fact = (shape, evidence) => ({shape:shape ?? null, evidence:shape ? evidence : 'unknown'})
+const measured = t => fact(Array.isArray(t?.shape) ? t.shape : null, 'measured')
+const axis = (v,i) => Array.isArray(v) ? v[i] : v
+const spatial = /^(ConvTranspose|Conv|(?:Adaptive)?(?:Max|Avg)Pool)([123])d$/
+const preserves = /^(Identity|ReLU6?|LeakyReLU|PReLU|GELU|ELU|SELU|SiLU|Sigmoid|Tanh|Softmax|LogSoftmax|Dropout[123]?d?|LayerNorm|RMSNorm|(?:Instance|Batch)Norm[123]d|GroupNorm)$/
+const supported = kind => preserves.test(kind) || spatial.test(kind) || ['Linear','Flatten','Embedding','MultiheadAttention','Permute','Transpose','Movedim','PatchMergingPad','Reshape','Unsqueeze','Squeeze','TransformerEncoder','TransformerDecoder','TransformerEncoderLayer','TransformerDecoderLayer'].includes(kind)
+
+function studioFlowOperator(m) {
+  const op=m?.operator || {}
+  if(op.kind==='StochasticDepth' && /^(?:torchvision\.)?ops\.stochastic_depth\.StochasticDepth$/.test(m.external))return {kind:'Identity'}
+  if(op.kind==='MLP' && /^(?:torchvision\.)?ops\.misc\.MLP$/.test(m.external) && positive(op.outFeatures))return {...op,kind:'Linear'}
+  return op
+}
+
+function declared(op, port, output=false) {
+  let width
+  if (op.kind==='Linear') width=output ? op.outFeatures : op.inFeatures
+  if (op.kind==='MultiheadAttention') width=output || port===0 ? op.embedDim : [null,op.kdim,op.vdim][port]
+  if (output && op.kind==='Embedding') width=op.embeddingDim
+  if (positive(width)) return fact(['…',width],'declared')
+  const dims=spatial.exec(op.kind)?.[2], channels=output ? op.outChannels : op.inChannels
+  if (dims && positive(channels)) return fact(['…',channels,...Array(Number(dims)).fill('?')],'declared')
+  if (Array.isArray(op.normalizedShape)) return fact(['…',...op.normalizedShape],'declared')
+  return fact(null)
+}
+
+function spatialSize(op,size,i) {
+  if (op.kind.startsWith('Adaptive')) {
+    const out=axis(op.outputSize,i)
+    return positive(out) ? out : '?'
+  }
+  const k=axis(op.kernelSize,i), s=axis(op.stride,i), d=axis(op.dilation,i)
+  const p=op.padding==='valid' ? 0 : axis(op.padding,i)
+  if (op.padding==='same' && s===1) return size
+  if (![k,s,d].every(positive) || !index(p)) return '?'
+  const receptive=d*(k-1)+1
+  if (!positive(size)) {
+    if (!size || size==='?' || typeof size!=='string' || size.length>48 || op.ceilMode ||
+        op.kind.startsWith('ConvTranspose') || (op.kind.includes('Pool') && op.ceilMode!==false)) return '?'
+    const shift=2*p-receptive+s
+    const numerator=shift ? `${size}${shift>0?'+':''}${shift}` : size
+    if (s===1) return shift ? `(${numerator})` : size
+    if (shift===s-1) return `⌈${size}/${s}⌉`
+    return `⌊${shift?`(${numerator})`:size}/${s}⌋`
+  }
+  let result
+  if (op.kind.startsWith('ConvTranspose')) {
+    const extra=axis(op.outputPadding,i)
+    if (!index(extra)) return '?'
+    result=(size-1)*s-2*p+receptive+extra
+  } else {
+    if (op.kind.includes('Pool') && typeof op.ceilMode!=='boolean') return '?'
+    result=Math.floor((size+2*p-receptive+(op.ceilMode ? s-1 : 0))/s)+1
+    if (op.ceilMode && (result-1)*s>=size+p) result--
+  }
+  return positive(result) ? result : '?'
+}
+
+function studioFlowProduct(dims) {
+  if(dims.includes('?'))return '?'
+  const n=dims.reduce((v,d)=>index(d)?v*d:v,1)
+  if(!index(n))return '?'
+  const factors=dims.filter(d=>!index(d))
+  if(!factors.length || !n)return n
+  if(n!==1)factors.unshift(n)
+  const product=factors.join('·')
+  return product.length<=64 ? product : '?'
+}
+
+function studioFlowBroadcast(a,b) {
+  if(!a || !b || a.includes('…') || b.includes('…'))return null
+  const out=[]
+  for(let i=1;i<=Math.max(a.length,b.length);i++) {
+    const left=a.at(-i) ?? 1, right=b.at(-i) ?? 1
+    if(left===right || right===1)out.unshift(left)
+    else if(left===1)out.unshift(right)
+    else return null
+  }
+  return out
+}
+
+function studioFlowTransform(x,op) {
+  const {kind,dims}=op, rank=x.length
+  const dim=(i,n=rank)=>Number.isInteger(i) && i>=-n && i<n ? i<0 ? n+i : i : null
+  if(kind==='PatchMergingPad' && rank>=3) {
+    const half=d=>index(d) ? Math.ceil(d/2) : d==='?' || d.length>48 ? '?' : `⌈${d}/2⌉`
+    return [...x.slice(0,-3),half(x.at(-3)),half(x.at(-2)),studioFlowProduct([4,x.at(-1)])]
+  }
+  if(kind==='Flatten') {
+    const a=dim(op.startDim), b=dim(op.endDim)
+    if(a===null || b===null || b<a)return null
+    return [...x.slice(0,a),studioFlowProduct(x.slice(a,b+1)),...x.slice(b+1)]
+  }
+  if(kind==='Unsqueeze' || kind==='Squeeze') {
+    const insert=kind==='Unsqueeze', i=dim(op.dim,rank+Number(insert))
+    if(i===null || (!insert && !index(x[i])))return null
+    const out=x.slice()
+    if(insert)out.splice(i,0,1)
+    else if(x[i]===1)out.splice(i,1)
+    return out
+  }
+  if(!Array.isArray(dims) || dims.length>64)return null
+  if(kind==='Reshape') {
+    if(!dims.every(d=>positive(d) || d===-1) || dims.filter(d=>d===-1).length>1)return null
+    const size=studioFlowProduct(x), divisor=studioFlowProduct(dims.filter(d=>d!==-1))
+    if(!positive(divisor))return null
+    if(!dims.includes(-1))return index(size) && size!==divisor ? null : dims.slice()
+    if(index(size) && size%divisor)return null
+    const known=x.filter(index).reduce((v,d)=>v*d,1)
+    const quotient=index(known) && known%divisor===0 ? studioFlowProduct([known/divisor,...x.filter(d=>!index(d))]) : '?'
+    return dims.map(d=>d===-1 ? quotient : d)
+  }
+  const axes=dims.map(i=>dim(i))
+  if(axes.includes(null))return null
+  if(kind==='Permute' && axes.length===rank && new Set(axes).size===rank)return axes.map(i=>x[i])
+  if(kind==='Transpose' && axes.length===2) {
+    const [i,j]=axes
+    return x.map((v,k)=>k===i?x[j]:k===j?x[i]:v)
+  }
+  if(kind==='Movedim' && axes.length===2) {
+    const out=x.slice(), [i,j]=axes
+    out.splice(j,0,...out.splice(i,1))
+    return out
+  }
+  return null
+}
+
+function studioFlowGridSample(x,grid) {
+  const n=x.length
+  if(![4,5].includes(n) || grid?.length!==n || grid.at(-1)!==n-2 || grid.includes('…'))return null
+  if(index(x[0]) && index(grid[0]) && x[0]!==grid[0])return null
+  return [...x.slice(0,2),...grid.slice(1,-1)]
+}
+
+function infer(op,inputs,warn) {
+  const x=inputs.get(0)?.shape, fallback=declared(op,0,true)
+  // The length of attention's context is determined by Q, never by K/V.
+  if (!x || x.includes('…')) return preserves.test(op.kind) && x ? fact(x,'inferred') : fallback
+  const inferred = shape => fact(shape,'inferred')
+  if (preserves.test(op.kind) || /^Transformer(Encoder|Decoder)(Layer)?$/.test(op.kind)) return inferred(x)
+  if (op.kind==='Embedding' && positive(op.embeddingDim)) return inferred([...x,op.embeddingDim])
+  if (op.kind==='Linear' || op.kind==='MultiheadAttention') {
+    const width=op.inFeatures ?? op.embedDim
+    if (!x.length || (positive(width) && index(x.at(-1)) && width!==x.at(-1))) {
+      warn('输入末维与声明不符')
+      return fact(null)
+    }
+    return inferred([...x.slice(0,-1),op.outFeatures ?? op.embedDim ?? '?'])
+  }
+  const dims=Number(spatial.exec(op.kind)?.[2])
+  if (dims) {
+    const c=x.length-dims-1
+    if ((c!==0 && c!==1) || (positive(op.inChannels) && index(x[c]) && op.inChannels!==x[c])) {
+      warn('维数或通道数与声明不符')
+      return fact(null)
+    }
+    const channels=op.kind.includes('Pool') ? x[c] : op.outChannels ?? '?'
+    return inferred([...x.slice(0,c),channels,...x.slice(c+1).map((n,i)=>spatialSize(op,n,i))])
+  }
+  return inferred(studioFlowTransform(x,op))
+}
+
+function inputsOf(call, parent, isStatic, known) {
+  const ports=call.inputs || [], op=call.m?.operator || {}
+  let count=Math.max(ports.length,known?.length || 0)
+  if (isStatic) {
+    if (op.kind==='MultiheadAttention') count=Math.max(count,3)
+    else if (supported(op.kind) && !call.portEdges) count=Math.max(count,1)
+    for (const e of parent?.portEdges || []) if (e.to===call.id && index(e.toPort)) count=Math.max(count,e.toPort+1)
+    for (const e of call.portEdges || []) if (e.from===call.id && index(e.fromPort)) count=Math.max(count,e.fromPort+1)
+  }
+  return Array.from({length:Math.min(count,4096)},(_,i)=>{
+    const label=op.kind==='MultiheadAttention' && ['query','key','value'][i]
+    const name=isStatic ? ports[i] || label : ports[i]?.path
+    return {index:i,name:name || `输入 ${i+1}`,...(isStatic ? known?.[i] || declared(op,i) : measured(ports[i]))}
+  })
+}
+
+// Resolve identities only within one boundary. Duplicate producers, aliases
+// and missing lifetimes cannot be disambiguated with shapes or event order.
+function observedEdges(owner,children,warn) {
+  const sources=new Map(), edges=[]
+  function offer(t,from,fromPort) {
+    if (!index(t?.tensorId)) return
+    sources.set(t.tensorId,sources.has(t.tensorId) ? null : {from,fromPort})
+  }
+  function accept(t,to,toPort) {
+    const origin=sources.get(t?.tensorId)
+    if (origin===null) warn('同一张量有多个来源，已停止该处追踪')
+    if (origin) edges.push({...origin,to,toPort})
+  }
+  owner.inputs?.forEach((t,i)=>offer(t,owner.id,i))
+  for (const child of children) {
+    child.inputs?.forEach((t,i)=>accept(t,child.id,i))
+    child.outputs?.forEach((t,i)=>offer(t,child.id,i))
+  }
+  owner.outputs?.forEach((t,i)=>accept(t,owner.id,i))
+  return edges
+}
+
+function markEdge(keys,owner,{from,fromPort,to,toPort}) {
+  const a=from===owner ? `${owner}:in:${fromPort}` : from
+  const b=to===owner ? `${owner}:out:${toPort}` : to
+  keys.add(`${a}/${b}`)
+  keys.add(`${from===owner ? a : `${a}:${fromPort}`}/${to===owner ? b : `${b}:${toPort}`}`)
+}
+
+function put(map,port,value) {
+  const prior=map.get(port)
+  if (!prior) map.set(port,value)
+  else {
+    const same=JSON.stringify(prior.shape)===JSON.stringify(value.shape)
+    map.set(port,{...(same ? prior : fact(null)),conditional:prior.conditional || value.conditional})
+  }
+}
+
+// All-port inference and single-port tracing share the same scheduling,
+// call-site separation, transform rules and missing-evidence semantics.
+function studioShapeFlow(graph,shapes=[]) {
+  const nodes={}, calls=new Map(), root=graph.nodes[0]
+  if(!root)return {nodes,gaps:[]}
+  for(const m of graph.nodes)calls.set(m.id,{...m,m})
+  const signature=root.signature?.inputs || []
+  const count=Math.max(signature.length,root.inputs?.length||0)
+  const seeds=Array.from({length:count},(_,i)=>{
+    const entry=signature[i], given=shapes?.[i], dims=given===undefined ? entry?.shape??entry?.recommendedShape : given
+    const shape=Array.isArray(dims) ? dims.map(d=>index(d) || (typeof d==='string' && d.length) ? d : '?') : null
+    return {name:entry?.name || root.inputs?.[i] || `输入 ${i+1}`,...fact(shape,Array.isArray(given)?'given':entry?.shape?'declared':'recommended'),
+      ...(given===null && (!entry?.kind || ['tensor','unknown'].includes(entry.kind)) ? {isNone:true} : {})}
+  })
+  const flow={nodes,gaps:[]}
+  const save=(call,values,outputs,conditional)=>{
+    const prior=nodes[call.id], op=studioFlowOperator(call.m)
+    function ports(field,map) {
+      const names=call[field] || [], previous=prior?.[field], output=field==='outputs'
+      let size=Math.max(names.length,previous?.length || 0,output ? 1 : 0)
+      for(const i of map.keys())size=Math.max(size,i+1)
+      if(!output && op.kind==='MultiheadAttention')size=Math.max(size,3)
+      else if(!output && supported(op.kind))size=Math.max(size,1)
+      return Array.from({length:Math.min(size,4096)},(_,i)=>{
+        const label=output ? '输出' : '输入'
+        const role=!output && op.kind==='MultiheadAttention' && ['query','key','value'][i]
+        const name=(!output && call.id===root.id && seeds[i]?.name) || names[i] || role || `${label} ${i+1}`
+        const value=map.get(i) || (output && (i || call.portEdges) ? fact(null) : declared(op,i,output))
+        // A reused module has one card. Differing invocations must not make
+        // that card silently show the last invocation's dimensions.
+        if(prior && JSON.stringify(previous[i]?.shape)!==JSON.stringify(value.shape))return {name,...fact(null)}
+        return {name,shape:value.shape,evidence:value.evidence,...(value.isNone ? {isNone:true} : {})}
+      })
+    }
+    nodes[call.id]={inputs:ports('inputs',values),outputs:ports('outputs',outputs),conditional:!!(conditional || prior?.conditional)}
+  }
+  flow.gaps=studioFlowTrace({static:true},{calls},root.id,null,null,null,{seeds,save}).gaps
+  for(const call of calls.values())if(!nodes[call.id])save(call,new Map(),new Map(),call.conditional)
+  const bindings=new Map()
+  for(const [i,port] of signature.entries())if(Array.isArray(shapes?.[i])){
+    port.shape?.forEach((axis,j)=>{if(typeof axis==='string'&&axis!=='?'&&index(shapes[i][j]))bindings.set(axis,shapes[i][j])})
+  }
+  for(const [i,out] of (root.signature?.outputs||[]).entries()){
+    const port=nodes[root.id].outputs[i]
+    if(port && !port.shape && Array.isArray(out.recommendedShape)){
+      Object.assign(port,{name:out.name||port.name,...fact(out.recommendedShape.map(d=>bindings.get(d)??d),'recommended')})
+    }
+  }
+  return flow
+}
+
+// scopeId always identifies a call (a source node for static records). A null
+// selection lists the available ports. Optional dimensions apply only to source.
+function studioFlowTrace(record,ix,scopeId,inputIndex,shape,flow,all) {
+  const scope=ix.calls.get(scopeId), isStatic=!!record.static
+  const inputs=scope ? inputsOf(scope,ix.calls.get(scope.parent),isStatic,all?.seeds || flow?.nodes[scopeId]?.inputs) : []
+  const steps=[], nodeIds=new Set(), edgeIds=new Set(), gaps=[]
+  const result={inputs,steps,nodeIds,edgeIds,gaps}
+  if (!all && inputIndex==null) return result
+  if (!all && (!index(inputIndex) || !inputs[inputIndex])) {
+    gaps.push('所选输入端口不存在')
+    return result
+  }
+  const children=new Map()
+  for (const c of ix.calls.values()) {
+    if (!children.has(c.parent)) children.set(c.parent,[])
+    children.get(c.parent).push(c)
+  }
+  const seed=inputs[inputIndex]
+  if (isStatic && Array.isArray(shape) && shape.every(d=>index(d) || d==='?')) Object.assign(seed,fact(shape,'declared'))
+  let budget=50000, edgeBudget=250000
+  function visit(call,values,callIndex,depth,merge=false) {
+    const {id,m}=call, op=studioFlowOperator(m), outputs=new Map()
+    const warn=text=>{
+      const message=`${m?.path || m?.type || id} · ${text}`
+      if (gaps.length<64 && !gaps.includes(message)) gaps.push(message)
+    }
+    if (depth>64 || --budget<0) { warn('达到追踪上限'); return outputs }
+    const ports=[...values.keys()].sort((a,b)=>a-b), first=ports[0]
+    for (const i of ports) {
+      const v=values.get(i)
+      if (isStatic && !v.shape) Object.assign(v,declared(op,i))
+    }
+    const input=values.get(first) || fact(null), conditional=!!call.conditional || [...values.values()].some(v=>v.conditional)
+    const step={id,callIndex,layerNumber:m?.layerNumber,inputIndex:first,inputIndices:ports,
+      inputShape:input.shape,inputEvidence:input.evidence,conditional,branch:false,merge:merge || ports.length>1}
+    if(!all) {
+      steps.push(step)
+      nodeIds.add(id)
+    }
+    const nested=children.get(id) || []
+    if(isStatic && op.windowAttention===true) {
+      // The verified operator restores the unpadded layout. Its functional
+      // weight references are not module invocations or this boundary shape.
+      const x=values.get(0)?.shape, c=x?.at(-1)
+      const ok=x?.length===4 && !x.includes('…') && !(index(c) &&
+        ((positive(op.embedDim) && op.embedDim!==c) || (positive(op.numHeads) && c%op.numHeads!==0)))
+      if(!ok)warn('窗口注意力的输入维数或通道无法确认')
+      outputs.set(0,{...fact(ok?x:null,'inferred'),conditional})
+    } else if (isStatic ? Array.isArray(call.portEdges) : nested.length>0) {
+      const edges=isStatic ? call.portEdges : observedEdges(call,nested,warn)
+      route(call,values,outputs,edges,step,depth,warn)
+    } else if (!isStatic) {
+      const list=call.outputs || []
+      const attention=op.kind==='MultiheadAttention'
+      for (const [i,t] of list.entries()) {
+        const aliases=call.inputs.flatMap((x,j)=>index(t.tensorId) && x.tensorId===t.tensorId ? [j] : [])
+        if (aliases.length ? aliases.length===1 && values.has(aliases[0]) : list.length===1 || (attention && (!i || ports.some(p=>p!==2)))) {
+          outputs.set(i,measured(t))
+        }
+      }
+      if (!outputs.size) warn('输出未采集或多输出依赖不明确')
+    } else if (supported(op.kind)) {
+      const context=new Map(values)
+      const query=flow?.nodes[id]?.inputs[0]
+      if(!context.has(0) && query)context.set(0,query)
+      outputs.set(0,{...infer(op,context,warn),conditional})
+      if (op.kind==='MultiheadAttention' && ports.some(p=>p!==2)) {
+        // need_weights may be false. Only expose the optional return if used.
+        const used=ix.calls.get(call.parent)?.portEdges?.some(e=>e.from===id && e.fromPort===1 && (e.fromCall ?? 0)===callIndex)
+        if (used) outputs.set(1,{...fact(null),conditional})
+      }
+    } else warn('缺少可确认的算子或端口依赖')
+    step.outputIndices=[...outputs.keys()].sort((a,b)=>a-b)
+    const output=outputs.get(step.outputIndices[0]) || fact(null)
+    step.outputShape=output.shape
+    step.outputEvidence=step.evidence=output.evidence
+    all?.save(call,values,outputs,step.conditional)
+    return outputs
+  }
+
+  // Schedule sibling invocations by their local dependencies, including
+  // unselected predecessors. Each invocation has a separate input/output map.
+  function route(owner,values,outputs,edges,step,depth,warn) {
+    edgeBudget-=edges.length
+    if (edgeBudget<0) { warn('达到端口追踪上限'); return }
+    const jobs=new Map(), ready=[], returns=new Map(), operands=new Map()
+    const entry={id:owner.id,outs:values,next:[]}
+    const context=port=>values.get(port) || flow?.nodes[owner.id]?.inputs[port]
+    function job(id,n=0) {
+      if (id===owner.id) return entry
+      const key=`${id}/${n}`
+      if (!jobs.has(key)) jobs.set(key,{id,n,pending:0,values:new Map(),next:[],incoming:0})
+      return jobs.get(key)
+    }
+    for (const e of edges) {
+      if (![e.fromPort,e.toPort].every(index)) continue
+      if ([e.from,e.to].some(id=>id!==owner.id && ix.calls.get(id)?.parent!==owner.id)) continue
+      if(e.when) {
+        const arg=context(e.when.port)
+        const none=arg?.isNone ? true : arg?.evidence==='given' ? false : undefined
+        if(none!==undefined && none!==e.when.isNone)continue
+      }
+      const a=job(e.from,e.fromCall), b=job(e.to,e.toCall)
+      a.next.push({e,b})
+      if (b!==entry) { b.pending++; b.incoming++ }
+      else returns.set(e.toPort,(returns.get(e.toPort) || 0)+1)
+    }
+    function forward(a) {
+      const targets=new Map()
+      for (const {e,b} of a.next) {
+        // The global table includes every possible producer. A missing
+        // branch must not make a different branch look definitive.
+        const gridPort=e.transforms?.find(t=>t?.kind==='GridSample')?.gridPort
+        const viaGrid=!all && a===entry && index(gridPort) && !a.outs.has(e.fromPort) && values.has(gridPort)
+        const src=a.outs.get(e.fromPort) || (all ? fact(null) : viaGrid ? context(e.fromPort) || fact(null) : null)
+        if (src) {
+          if(!all)markEdge(edgeIds,owner.id,viaGrid ? {...e,fromPort:gridPort} : e)
+          let conditional=!!(src.conditional || e.conditional || owner.conditional || e.when)
+          if (b===entry) {
+            step.conditional ||= conditional
+            step.merge ||= returns.get(e.toPort)>1
+          }
+          let v
+          if (!isStatic) v=measured(b===entry ? owner.outputs?.[e.toPort] : ix.calls.get(b.id).inputs?.[e.toPort])
+          else if(e.transforms?.length===1 && e.transforms[0]?.kind==='Broadcast') {
+            // Only the joint pass sees both operands. A single-input trace
+            // can use the result without adding the other operand's path.
+            if(all) {
+              const key=`${b.id}/${b.n}/${e.toPort}`
+              if(!operands.has(key))operands.set(key,[])
+              const group=operands.get(key), count=e.transforms[0].count ?? 2
+              group.push({shape:src.shape,conditional,count})
+              if(!index(count) || count<2 || count>64 || group.length>count)v=fact(null)
+              else if(group.length===count) {
+                conditional ||= group.some(p=>p.conditional)
+                const dims=group.every(p=>p.count===count) ? group.map(p=>p.shape).reduce(studioFlowBroadcast) : null
+                v=fact(dims,'inferred')
+              }
+            } else {
+              const port=flow?.nodes[b.id]?.[b===entry ? 'outputs' : 'inputs'][e.toPort]
+              v=port || fact(null)
+            }
+            if(v && !v.shape)warn('缺少可确认的广播维度')
+          } else if(e.modified || e.transforms?.length) {
+            v=fact(null)
+            if(Array.isArray(e.transforms) && e.transforms.length>0 && e.transforms.length<=32) {
+              v=src
+              for(const op of e.transforms) {
+                if(!v.shape || v.shape.includes('…') || !op){v=fact(null);break}
+                if(op.kind==='GridSample' && index(op.gridPort))v=fact(studioFlowGridSample(v.shape,context(op.gridPort)?.shape),'inferred')
+                else if(supported(op.kind))v=infer(op,new Map([[0,v]]),warn)
+                else {v=fact(null);break}
+              }
+            }
+            if(!v.shape)warn('中间表达式改变了值，无法沿用形状')
+          } else v=src
+          if(v)put(b===entry ? outputs : b.values,e.toPort,{...v,conditional})
+          if (!targets.has(e.fromPort)) targets.set(e.fromPort,new Set())
+          targets.get(e.fromPort).add(b)
+        }
+        if (b!==entry && --b.pending===0) ready.push(b)
+      }
+      if (a.step && [...targets.values()].some(set=>set.size>1)) a.step.branch=true
+      if (a!==entry && a.outs.size && !targets.size) {
+        const module=ix.calls.get(a.id).m
+        warn(`${module?.path || a.id} 的输出没有后续端口证据`)
+      }
+    }
+    entry.step=step
+    forward(entry)
+    for (const j of jobs.values()) if (!j.incoming) ready.push(j)
+    for (const j of ready) {
+      const c=ix.calls.get(j.id)
+      const pos=steps.length
+      j.outs=j.values.size ? visit(c,j.values,isStatic ? j.n : (c.occurrence || 1)-1,depth+1,j.incoming>1) : new Map()
+      j.step=steps[pos]
+      forward(j)
+    }
+    if (ready.length!==jobs.size) warn('存在无法区分调用的循环依赖')
+    if (!outputs.size) warn(isStatic ? '没有可确认的输出端口路径' : '张量身份缺失或变化，未追踪到模块输出')
+  }
+  visit(scope,new Map(all ? inputs.map((v,i)=>[i,{...v}]) : [[inputIndex,{...seed}]]),(scope.occurrence || 1)-1,0)
+  if (!isStatic) steps.sort((a,b)=>ix.calls.get(a.id).first-ix.calls.get(b.id).first)
+  return result
+}
+
+// 浏览器与宿主共用。入口及约束来自宿主重新解析的签名，客户只提交具体值。
+const studioDtypes = Object.freeze({float32:4,float64:8,float16:2,bfloat16:2,int64:8,int32:4,int16:2,int8:1,uint8:1,bool:1})
+const studioReserved = new Set(('False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield __proto__ constructor prototype').split(' '))
+const studioName = s => typeof s==='string' && s.length<=128 && /^[_\p{ID_Start}]\p{ID_Continue}*$/u.test(s) && !studioReserved.has(s)
+const studioFile = s => typeof s==='string' && s.length<=1024 && s.endsWith('.py') && !/[:\\\x00-\x1f]/.test(s) &&
+  s.split('/').every(part=>part && !/[. ]$/.test(part) && part.toLowerCase()!=='.dlstudio')
+const studioPositive = n => Number.isSafeInteger(n) && n>0
+function studioRequire(ok,message){ if(!ok)throw new Error(message) }
+function studioList(value,max,label){
+  studioRequire(Array.isArray(value) && value.length<=max && Reflect.ownKeys(value).length===value.length+1 &&
+    Object.keys(value).length===value.length && Object.keys(value).every((key,index)=>key===String(index)),`${label}列表无效，最多 ${max} 项`)
+}
+function studioFields(value,keys,label){
+  studioRequire(value && typeof value==='object' && [Object.prototype,null].includes(Object.getPrototypeOf(value)) &&
+    Reflect.ownKeys(value).length===keys.length && keys.every(k=>Object.hasOwn(value,k)),`${label}字段缺失或含未许可的字段`)
+}
+function studioEntry(raw,params){
+  studioRequire(raw && ['class','instance','preset','factory','configFactory'].includes(raw.kind),raw?.reason || '无法构造此入口，请改用诊断配置')
+  const {file,name,line,kind,required=[],preset}=raw
+  studioRequire(studioName(name) && studioFile(file) && studioPositive(line) && line<=2*1024*1024,'模型入口名称或源码位置无效')
+  const entry={file,name,line,kind}
+  if(kind==='preset'){
+    studioFields(preset,['file','name','param'],'预设')
+    studioRequire(studioName(preset.name) && studioName(preset.param) && studioFile(preset.file),'预设名称或文件无效')
+    entry.preset={file:preset.file,name:preset.name,param:preset.param}
+  }else studioRequire(preset===undefined,'入口不接受预设')
+  studioList(required,128,'必填参数')
+  studioRequire(kind!=='instance' || !required.length,'现有实例不能再传入构造参数')
+  studioRequire(required.every(studioName) && new Set(required).size===required.length && !required.includes(preset?.param),'构造参数名称无效')
+  studioFields(params,required,`构造参数（${required.join('、') || '无'}）`)
+  for(const key of required){
+    const n=params[key]
+    studioRequire(typeof n==='boolean' || (Number.isInteger(n) && Math.abs(n)<=2147483647),`构造参数 ${key} 仅支持布尔值或范围 ±2147483647 内的整数`)
+  }
+  if(raw.required)entry.required=[...required]
+  return entry
+}
+function studioBind(bindings,symbol,n,name){
+  studioRequire(studioPositive(n),`${name} 的尺寸必须为正整数`)
+  if(symbol==null || symbol==='?')return
+  if(typeof symbol==='number')studioRequire(symbol===n,`${name} 固定为 ${symbol}，当前为 ${n}`)
+  else {
+    studioRequire(studioName(symbol),`${name} 符号无效`)
+    studioRequire(!bindings.has(symbol) || bindings.get(symbol)===n,`${name} 与共享维 ${symbol}=${bindings.get(symbol)} 冲突`)
+    bindings.set(symbol,n)
+  }
+}
+function studioPortShape(port,inputs){
+  const alt=port.whenNone
+  return alt && inputs.some(row=>row?.name===alt.param && row.kind==='none') ? alt.shape : port.shape
+}
+function studioPortKind(port){
+  return port.kind==='unknown' && (port.shape || port.divisible || port.dtype || port.whenNone)?'tensor':port.kind
+}
+function validateStudioInputs(signature,inputs,params){
+  const entry=studioEntry(signature?.entry,params)
+  const ports=signature.inputs, names=new Set(), symbols=new Map()
+  studioList(ports,128,'入口')
+  studioList(inputs,128,'输入')
+  studioRequire(inputs.length===ports.length,'输入数量与入口签名不符')
+  let bytes=0
+  const concrete=inputs.map((item,i)=>{
+    const port=ports[i], name=port?.name
+    studioRequire(studioName(name) && !names.has(name) && item?.name===name,`第 ${i+1} 个输入名称或顺序不符`)
+    names.add(name)
+    const kind=item.kind
+    studioFields(item,kind==='tensor'?['name','kind','shape','dtype','fill']:['name','kind','value'],name)
+    if(kind==='none'){
+      studioRequire(port.optional===true && port.default==null && item.value===null,`${name} 不允许传入 None`)
+      return {name,kind,value:null}
+    }
+    const expected=studioPortKind(port)
+    studioRequire(['tensor','scalar','bool'].includes(kind) && (expected===kind || expected==='unknown'),`${name} 输入类型不符`)
+    if(kind!=='tensor'){
+      const value=item.value
+      studioRequire(kind==='bool'?typeof value==='boolean':Number.isFinite(value),`${name} 需要${kind==='bool'?'布尔值':'有限数值'}`)
+      return {name,kind,value}
+    }
+    const {shape,dtype,fill}=item
+    studioList(shape,16,`${name} 轴`)
+    const template=studioPortShape(port,inputs)
+    studioRequire(shape.length && (template==null || (Array.isArray(template) && template.length===shape.length)),`${name} 需要 ${template?.length ?? '1 至 16'} 个轴`)
+    studioRequire(typeof dtype==='string' && Object.hasOwn(studioDtypes,dtype),`${name} 数据类型不支持`)
+    studioRequire(!port.dtype || dtype===port.dtype || (!port.dtypeFixed && ((port.dtype==='float32' && dtype.includes('float')) || (port.dtype==='int64' && dtype==='int32'))),`${name} 数据类型与 ${port.dtype} 不符`)
+    studioRequire(fill==='ones' || fill==='zeros' || (fill==='randn' && dtype.includes('float')),`${name} 填充方式不适用`)
+    let size=studioDtypes[dtype]
+    shape.forEach((n,j)=>{
+      studioBind(symbols,template?.[j],n,`${name} 第 ${j+1} 轴`)
+      size*=n
+      studioRequire(size+bytes<=64*1024*1024,'合成输入总计超过 64 MiB，请缩小尺寸')
+    })
+    for(const [axis,factor] of Object.entries(port.divisible || {})){
+      studioRequire(/^(0|[1-9]\d*)$/.test(axis) && studioPositive(factor) && shape[axis]%factor===0,`${name} 第 ${Number(axis)+1} 轴须能被 ${factor} 整除`)
+    }
+    bytes+=size
+    return {name,kind,shape:[...shape],dtype,fill}
+  })
+  studioRequire(bytes>0,'请至少提供一个张量输入')
+  return {entry,inputs:concrete,params:{...params},seed:17}
+}
+
+// 表单文本仅在本地解析。先收集具体轴，再跨端口替换符号，不从示例隐式推断。
+function resolveStudioDraft(signature,rows,bindingsText,params){
+  const bindings=new Map(), used=new Set()
+  if(bindingsText.trim())for(const pair of bindingsText.trim().replace(/\s*=\s*/g,'=').split(/[,，\s]+/u)){
+    const [key,n,...extra]=pair.split('=')
+    studioRequire(studioName(key) && /^\d+$/.test(n) && !extra.length,'请按 B=1, H=224 填写维度绑定')
+    studioBind(bindings,key,Number(n),key)
+  }
+  const values=rows.map((row,i)=>{
+    const {name,kind,dtype,fill}=row
+    if(kind==='none')return {name,kind,value:null}
+    if(kind==='bool')return {name,kind,value:row.value}
+    if(kind==='scalar'){
+      studioRequire(/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(row.value.trim()),`请填写 ${name} 数值`)
+      return {name,kind,value:Number(row.value)}
+    }
+    studioRequire(kind==='tensor',`请确认 ${name} 的输入类型`)
+    studioRequire(!row.suggestedShape || row.shape!==row.suggestedShape,`请确认或修改 ${name} 的类型和形状建议`)
+    studioRequire(!row.suggestedDtype || dtype!==row.suggestedDtype,`请确认或修改 ${name} 的数据类型建议`)
+    const text=row.shape.trim(), template=studioPortShape(signature.inputs[i],rows)
+    studioRequire(text && text.startsWith('[')===text.endsWith(']'),`请补全 ${name} 的形状`)
+    const shape=(text.startsWith('[')?text.slice(1,-1):text).split(/[,，×]/u).map((token,j)=>{
+      const dim=token.trim(), declared=template?.[j], label=`${name} 第 ${j+1} 轴`
+      if(studioName(declared))used.add(declared)
+      if(/^\d+$/.test(dim)){
+        studioBind(bindings,declared,Number(dim),label)
+        return Number(dim)
+      }
+      studioRequire(studioName(dim),`请补全 ${label} 的正整数尺寸`)
+      used.add(dim)
+      return dim
+    })
+    return {name,kind,shape,dtype,fill}
+  })
+  for(const key of bindings.keys())studioRequire(used.has(key),`输入中没有维度 ${key}`)
+  for(const row of values)if(row.shape)row.shape=row.shape.map(dim=>{
+    if(typeof dim==='number')return dim
+    studioRequire(bindings.has(dim),`请填写 ${dim} 的尺寸，例如 ${dim}=1`)
+    return bindings.get(dim)
+  })
+  const args=Object.fromEntries(Object.entries(params).map(([k,v])=>{
+    const text=v.trim()
+    return [k,text==='true' || text==='false'?text==='true':/^[+-]?\d+$/.test(text)?Number(text):null]
+  }))
+  return validateStudioInputs(signature,values,args)
+}
+
+// Both functions are self-contained so the offline atlas can reuse them verbatim.
+function studioOverview(graph,scopeId,flow,options={}) {
+  const {topic=false,measured=false,selectedId}=options
+  const all=graph.nodes, byId=new Map(all.map(n=>[n.id,n])), children=new Map()
+  for(const n of all){
+    const p=n.parent??0
+    if(!children.has(p))children.set(p,[])
+    children.get(p).push(n)
+  }
+  const root=byId.get(scopeId??all[0]?.id), local=root && root.parent!=null && root.parent!==0
+  const items=children.get(root?.id??0) || (root?[root]:[])
+  const leaf=items[0]===root, nodes=[], owner=new Map(), edges=[], pairs=new Map()
+  const last=n=>String(n.path||'').split('.').pop()
+  const shape=value=>Array.isArray(value?.shape)?`[${value.shape.join(',')}]`:
+    typeof value==='string' && /^\[.*\]$/.test(value)?value:''
+  function dims(n,side,i=0){
+    const value=flow?.nodes?.[n.id]?.[side]?.[i]
+    if(measured)return value?.evidence==='measured'?shape(value):''
+    if(topic)return shape(n[side]?.[i])
+    if(value?.evidence==='recommended' && shape(value))return '推荐 '+shape(value)
+    return shape(value)||shape(n[side]?.[i])
+  }
+  const portName=(value,i)=>typeof value==='string'?value:value?.name||`输入 ${i+1}`
+  const inputNodes=[],outputNodes=[]
+  const topicSources=topic?new Set((graph.edges||[]).map(e=>e.to)):null
+  const topicSinks=topic?new Set((graph.edges||[]).map(e=>e.from)):null
+  const sources=topic?items.filter(n=>!topicSources.has(n.id)):[]
+  const sinks=topic?items.filter(n=>!topicSinks.has(n.id)):[]
+  const clean=(name,fallback)=>!name || /^\[.*\]$|^未知$|^inputs?\[\d+\]$|^outputs?\[\d+\]$/.test(name)?fallback:name
+  if(root){
+    const signature=measured||local?[]:root.signature?.inputs||graph.signature?.inputs||[]
+    const facts=flow?.nodes?.[root.id]?.inputs||[]
+    const count=topic?sources.length:Math.max(signature.length,root.inputs?.length||0,facts.length,
+      ...(root.inRefs||[]).map(([i])=>Number.isInteger(i)&&i<128?i+1:0),1)
+    for(let i=0;i<count;i++){
+      const entry=signature[i], origin=sources[i]
+      const label=topic?clean(origin.inputLabel||origin.type,`输入 ${i+1}`):entry?.name||clean(portName(root.inputs?.[i]??facts[i],i),`输入 ${i+1}`)
+      const hint=shape({shape:entry?.recommendedShape}), value=facts[i]
+      const size=topic?shape(origin.inputs?.[0])||origin.inputHint||'':dims(root,'inputs',i)||shape(entry)||(hint?`推荐 ${hint}`:'')
+      const dtype=entry?.dtype||(entry?.recommendedDtype?
+        (size.startsWith('推荐 ')?'':'推荐 ')+entry.recommendedDtype:'')
+      const detail=value?.isNone?'None':[size,dtype].filter(Boolean).join(' · ')||
+        (entry?.kind==='bool'?'布尔开关':entry?.kind==='scalar'?'标量':measured?'未采集形状':'维度待核对')
+      const n={id:`input-${i}`,port:i,kind:'input',label,members:[],conditional:!!entry?.optional||!!origin?.conditional,
+        detail,selected:i===options.selectedPort}
+      inputNodes.push(n); nodes.push(n)
+    }
+  }
+  // Only fold indexed siblings. Similar names in two parallel branches do not
+  // imply repeated layers. A call record and a topic always keep their own IDs.
+  const parts=n=>(children.get(n.id)||[]).map(c=>[last(c),c.type])
+  const same=(a,b)=>a.type===b.type && a.source?.file===b.source?.file && a.source?.line===b.source?.line &&
+    /^\d+$/.test(last(a)) && +last(b)===+last(a)+1 && /^\d+$/.test(last(b)) &&
+    a.path.replace(/\d+$/,'')===b.path.replace(/\d+$/,'') && JSON.stringify(parts(a))===JSON.stringify(parts(b))
+  const fold=!topic&&!measured
+  for(let i=0;i<items.length;){
+    let end=i+1
+    while(fold && end<items.length && same(items[end-1],items[end]))end++
+    const group=items.slice(i,end), m=group.find(n=>n.id===selectedId)||group[0]
+    i=end
+    const sub=children.get(m.id)||[], repeated=fold && sub.length>1 && sub.every((n,j)=>!j||same(sub[j-1],n))
+    const count=group.length>1?group.length:repeated?sub.length:fold && m.layers>1?m.layers:1
+    const name=last(m), named=name && !/^\d+$/.test(name), type=m.type||name||`模块 ${m.id}`
+    let label=topic||!named?type:name.replace(/_/g,' ')
+    if(repeated && named)label=label.replace(/\bblocks?$/i,'阶段').replace(/\bpixel\b/i,'像素').replace(/^patch\b/i,'Patch').replace('像素 阶段','像素阶段')
+    const ownInputs=topic?[...new Set((m.inputs||[]).map(shape).filter(Boolean))].join(' + '):dims(m,'inputs')
+    const detail=topic||leaf?[ownInputs,dims(m,'outputs')].filter(Boolean).join(' → '):
+      [repeated?sub[0].type:label!==type?type:'',dims(m,'outputs')].filter(Boolean).join(' · ')
+    const node={kind:'module',id:m.id,members:group.map(v=>v.id),label,detail,count,expandable:!!sub.length,
+      selected:m.id===selectedId,conditional:!!m.conditional,output:false,path:m.path||'',type}
+    nodes.push(node)
+    for(const v of group)owner.set(v.id,node)
+  }
+  if(root){
+    const facts=flow?.nodes?.[root.id]?.outputs||[]
+    const outputs=local||measured?[]:root.signature?.outputs||graph.signature?.outputs||[]
+    const count=topic?sinks.length:Math.max(outputs.length,root.outputs?.length||0,facts.length,
+      ...(root.outRefs||[]).map(([i])=>Number.isInteger(i)&&i<128?i+1:0),1)
+    for(let i=0;i<count;i++){
+      const sink=sinks[i],fallback=count>1?`输出 ${i+1}`:local?'模块输出':'模型输出'
+      const name=topic?sink.outputLabel||(count>1?sink.type:fallback):outputs[i]?.name||root.outputs?.[i]||facts[i]?.name
+      const label=clean(name==='output'?null:name,fallback)
+      const size=topic?shape(sink.outputs?.[0]):dims(root,'outputs',i)||shape(outputs[i])
+      const producers=(root.outRefs||[]).filter(r=>r[0]===i).map(r=>byId.get(r[1])).filter(Boolean)
+      const lastShape=(!measured&&!topic&&producers.length===1)?dims(producers[0],'outputs'):''
+      const detail=size || (lastShape?`上游 ${lastShape}`:measured?'未采集形状':'维度待核对')
+      const conditional=!!sink?.conditional||!!root.conditionalOutRefs?.some(r=>r[0]===i)
+      const node={id:`output-${i}`,port:i,kind:'output',output:true,label,detail,conditional,members:[],selected:i===options.selectedOutput}
+      outputNodes.push(node);nodes.push(node)
+    }
+  }
+  // Collapse evidence only at this scope's boundary. No inferred adjacency,
+  // transitive closure, or rewiring through an invisible intermediate node.
+  function link(a,b,conditional){
+    if(!a||!b||a===b)return
+    const key=`${a.id}/${b.id}`, prior=pairs.get(key)
+    if(prior){prior.conditional&&=!!conditional;return}
+    const edge={from:a.id,to:b.id,conditional:!!conditional}
+    edges.push(edge);pairs.set(key,edge)
+  }
+  for(const e of graph.edges||[])link(owner.get(e.from),owner.get(e.to),e.conditional)
+  if(root&&topic){
+    sources.forEach((node,i)=>link(inputNodes[i],owner.get(node.id),node.conditional))
+    sinks.forEach((node,i)=>link(owner.get(node.id),outputNodes[i],node.conditional))
+  }else if(root && !leaf){
+    const optional=new Set((root.conditionalInRefs||[]).map(([i,id])=>`${i}/${id}`))
+    const outputConditions=new Set((root.conditionalOutRefs||[]).map(([i,id])=>`${i}/${id}`))
+    for(const [i,id] of root.inRefs||[])link(inputNodes[i],owner.get(id),optional.has(`${i}/${id}`))
+    for(const [i,id] of root.outRefs||[])if(owner.has(id)){
+      owner.get(id).output=true
+      link(owner.get(id),outputNodes[i],outputConditions.has(`${i}/${id}`))
+    }
+    for(const e of root.portEdges||[]){
+      if(e.to===root.id){
+        if(owner.has(e.from))owner.get(e.from).output=true
+        link(e.from===root.id?inputNodes[e.fromPort]:owner.get(e.from),outputNodes[e.toPort],e.conditional)
+        continue
+      }
+      link(e.from===root.id?inputNodes[e.fromPort]:owner.get(e.from),owner.get(e.to),e.conditional)
+    }
+  }
+  if(leaf && root){
+    const card=owner.get(root.id)
+    for(const n of inputNodes)link(n,card,n.conditional)
+    for(const n of outputNodes)link(card,n,n.conditional)
+  }
+  const lookup=new Map(nodes.map(n=>[n.id,n])), incoming=new Map(), outgoing=new Map()
+  for(const n of nodes){incoming.set(n,[]); outgoing.set(n,[]); n.rank=n.kind==='input'||!inputNodes.length?0:1}
+  for(const e of edges){
+    const a=lookup.get(e.from), b=lookup.get(e.to)
+    incoming.get(b).push(a);outgoing.get(a).push(b)
+  }
+  // Longest predecessor distance on the DAG. Cyclic reuse stays in the last
+  // unresolved band and retains explicit references instead of invented order.
+  const pending=new Map(nodes.map(n=>[n,incoming.get(n).length])), queue=nodes.filter(n=>!pending.get(n))
+  for(const a of queue)for(const b of outgoing.get(a)){
+    b.rank=Math.max(b.rank,a.rank+1)
+    pending.set(b,pending.get(b)-1)
+    if(!pending.get(b))queue.push(b)
+  }
+  // Keep all returns in a dedicated last band even when an untraced transform
+  // leaves their producers unknown. Missing evidence never creates a wire.
+  const lastBand=nodes.reduce((r,n)=>n.kind==='module'?Math.max(r,n.rank):r,0)+1
+  for(const n of outputNodes)n.rank=lastBand
+  // Place a short independent branch beside the stage that consumes it.
+  for(let i=queue.length-1;i>=0;i--){
+    const n=queue[i], next=outgoing.get(n)
+    if(n.kind==='input'||!next.length||next.some(m=>pending.get(m)))continue
+    n.rank=next.reduce((rank,m)=>Math.min(rank,m.rank-1),Infinity)
+  }
+  const ranks=[]
+  for(const n of nodes)(ranks[n.rank]??=[]).push(n)
+  const levels=ranks.filter(Boolean)
+  // Order branches by neighbouring positions in both directions to align
+  // matching input lanes, fan-in and fan-out without modifying any edges.
+  function align(rows,adj){
+    for(const row of rows){
+      for(const n of row){
+        const other=adj.get(n).filter(m=>m.rank!==n.rank)
+        if(other.length)n.order=other.reduce((v,m)=>v+m.order,0)/other.length
+      }
+      row.sort((a,b)=>a.order-b.order)
+      row.forEach((n,i)=>n.order=(i+.5)/row.length)
+    }
+  }
+  for(const row of levels)row.forEach((n,i)=>n.order=(i+.5)/row.length)
+  align(levels,incoming);align([...levels].reverse(),outgoing);align(levels,incoming)
+  const available=Math.min(1440,Math.max(320,Number(options.width)||1120))
+  const capacity=Math.max(1,Math.floor((available-36)/200)), across=levels.length<=capacity && levels.length>1
+  const folded=!across && capacity>=2 && levels.length>=4 && levels.slice(1).every(row=>row.length===1) && levels[0].length<=capacity
+  const rows=[]
+  if(folded){
+    const skip=levels[0].length>1?1:0
+    if(skip)rows.push(levels[0])
+    const perRow=Math.max(levels[0].length,Math.ceil((levels.length-skip)/Math.ceil((levels.length-skip)/capacity)))
+    for(let i=skip;i<levels.length;i+=perRow)rows.push(levels.slice(i,i+perRow).flat())
+  }else for(const row of levels){
+    const size=across?row.length:capacity
+    for(let i=0;i<row.length;i+=size)rows.push(row.slice(i,i+size))
+  }
+  const cols=across?rows.length:Math.max(1,...rows.map(row=>row.length))
+  const card=Math.min(272,Math.floor((available-36)/cols)-32), heightCard=88
+  const width=Math.max(Math.min(available,480),cols*(card+32)+36), maxRows=Math.max(1,...rows.map(row=>row.length))
+  const height=40+(across?maxRows*104+76:Math.max(1,rows.length)*146+24)
+  const bands=[]
+  let serial=0
+  rows.forEach((row,r)=>{
+    const first=row[0], inputs=first.kind==='input', output=row.every(n=>n.kind==='output')
+    const fusion=row.some(n=>incoming.get(n).length>1), repeated=row.some(n=>n.count>1)
+    const title=folded&&!row.every(n=>n.kind==='input')?`步骤 ${serial+1}～${serial+row.length}`:inputs?'输入数据':output?'输出数据':repeated?'重复层组':fusion?'多路汇合':topic?'处理步骤':local?'模块内部':r===(inputNodes.length?1:0)?'特征处理':'中间特征'
+    const x=across?26+r*(card+32):20, y=across?50:50+r*146
+    bands.push({x,y,width:across?card+12:width-40,height:across?height-60:128,title})
+    row.forEach((n,i)=>{
+      n.serial=++serial;n.row=r;n.width=card;n.height=heightCard
+      n.x=across?x+6:Math.round(width/2+(i-(row.length-1)/2)*(card+24)-card/2)
+      if(folded)n.x=Math.round(width/2+((r%2?cols-1-i:i)-(cols-1)/2)*(card+24)-card/2)
+      n.y=across?Math.round(86+(i+.5)*maxRows*104/row.length-heightCard/2):y+31
+      n.fusion=incoming.get(n).length>1;n.references=[]
+    })
+  })
+  const offsets=new Map()
+  for(const [node,peers] of incoming){
+    const sources=peers.filter(p=>p.row===node.row-1).sort((a,b)=>a.serial-b.serial)
+    sources.forEach((p,i)=>offsets.set(pairs.get(`${p.id}/${node.id}`),Math.round((i-(sources.length-1)/2)*Math.min(16,54/sources.length))))
+  }
+  for(const e of edges){
+    const a=lookup.get(e.from), b=lookup.get(e.to), active=a.selected||b.selected
+    e.active=active
+    // Secondary dependencies are indexed at the receiving card. Selection
+    // exposes the original link via the outside margin, never through cards.
+    const adjacent=folded?b.rank===a.rank+1:b.row===a.row+1, offset=offsets.get(e)||0
+    if(!adjacent && !active){b.references.push(a.serial);e.hidden=true;continue}
+    if(folded&&adjacent&&a.row===b.row){
+      const right=a.x<b.x
+      e.direction=right?'right':'left'
+      e.points=[[right?a.x+card:a.x,a.y+44],[right?b.x:b.x+card,b.y+44]]
+      continue
+    }
+    if(across){
+      const x=a.x+card,y=a.y+44,u=b.x,v=b.y+44+offset
+      e.points=adjacent?[[x,y],[x+13,y],[u-14,v],[u-7,v],[u,v]]:
+        [[x,y],[x+12,y],[x+12,height-5],[u-12,height-5],[u-12,v],[u,v]]
+    }else{
+      const x=a.x+card/2,y=a.y+heightCard,u=Math.max(120,b.x+card/2+offset),v=b.y
+      e.points=adjacent?[[x,y],[x,y+18],[u,y+6],[u,y+26],[u,v]]:
+        [[x,y],[x,y+15],[9,y+15],[9,v-36],[u,v-36],[u,v]]
+    }
+  }
+  const boundary=[]
+  return {width,height,nodes,edges,bands,across,topic,measured,boundary,title:topic?graph.title||graph.name:root?.type||graph.name||'模型结构'}
+}
+
+function studioOverviewSvg(scene){
+  const esc=v=>String(v??'').replace(/[\u0000-\u001f]/g,' ').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]))
+  const num=v=>Number.isFinite(v)?v:0
+  const number=i=>String(i).padStart(2,'0')
+  function crop(value,width,size){
+    let out='',used=0
+    for(const c of String(value||'')){
+      const next=used+size*(/[^\x00-\xff]/.test(c)?1:/[MW@]/.test(c)?.93:.61)
+      if(next>width)return Array.from(out).slice(0,-1).join('')+'…'
+      used=next;out+=c
+    }
+    return out
+  }
+  const text=(x,y,s,size,fill,bold=false,anchor='start')=>`<text x="${x}" y="${y}" fill="${fill}" font-size="${size}" font-weight="${bold?650:450}" text-anchor="${anchor}">${esc(s)}</text>`
+  const svg=[`<svg xmlns="http://www.w3.org/2000/svg" class="ov8" width="${num(scene.width)}" height="${num(scene.height)}" viewBox="0 0 ${num(scene.width)} ${num(scene.height)}" aria-label="${esc(scene.title)}" font-family="Segoe UI,Microsoft YaHei,sans-serif">`,
+    '<style>.ov8 g[tabindex]{cursor:pointer}.ov8 g[tabindex]:is(:hover,:focus) rect{stroke:#215fb4;stroke-width:2.5}.ov8 text{pointer-events:none}</style>',
+    '<rect width="100%" height="100%" fill="#fff"/>']
+  const provenance=scene.topic?'对话补充 · 非实测':scene.measured?'实测调用':'源码结构 · 非实测'
+  const heading=[scene.title,...scene.boundary].join('    ')
+  svg.push(`<title>${esc(heading)}</title>`,text(26,30,crop(heading,num(scene.width)-175,16),16,'#223b55',true),
+    text(num(scene.width)-26,30,provenance,13,'#4e667f',false,'end'))
+  for(const [i,b] of scene.bands.entries()){
+    const x=num(b.x),y=num(b.y)
+    svg.push(`<rect x="${x}" y="${y}" width="${num(b.width)}" height="${num(b.height)}" rx="12" fill="#f7f9fc" stroke="#dce5ed" stroke-dasharray="4 4"/>`,text(x+10,y+21,`${number(i+1)}  ${b.title}`,13,'#51637a',true))
+  }
+  for(const e of scene.edges){
+    if(e.hidden)continue
+    const points=e.points.map(([x,y])=>[num(x),num(y)]), [u,v]=points.at(-1)
+    const color=e.active?'#1663ae':e.conditional?'#a16b2c':'#627d94'
+    const path=points.length===5?`M${points[0]}C${points[1]} ${points[2]} ${points[3]}L${points[4]}`:'M'+points.join('L')
+    svg.push(`<path d="${path}" stroke="${color}" fill="none" stroke-width="${e.active?2.5:1.6}" stroke-linejoin="round"${e.conditional?' stroke-dasharray="5 4"':''}/>`,
+      `<path fill="${color}" d="M${u} ${v}${e.direction==='left'?'l8 -4v8':scene.across||e.direction==='right'?'l-8 -4v8':'l-4 -8h8'}z"/>`)
+  }
+  for(const n of scene.nodes){
+    const x=num(n.x),y=num(n.y),w=num(n.width),h=num(n.height),input=n.kind==='input',output=n.kind==='output'
+    const [bg,line,ink]=input?['#e8f3ff','#85afd6','#194f7d']:output?['#fff1df','#d8a468','#864920']:
+      n.count>1||n.fusion?['#f0ecfc','#ab99d6','#543b85']:n.conditional?['#f1f3f6','#a3afbf','#47566d']:['#e5f5f0','#75b3a4','#165f55']
+    const badge=n.count>1?` ×${n.count}`:'',refs=n.references.map(number).join('、')
+    const flags=[input?'输入数据':output?'输出数据':'',n.conditional?'条件':'',n.fusion?'汇合':'',refs?`另接 ${refs}`:''].filter(Boolean).join(' · ')
+    const full=[n.label+badge,n.detail,n.path,flags].filter(Boolean).join(' · ')
+    const labelWidth=w-16-badge.length*10
+    const size=crop(n.label,labelWidth,16)===n.label?16:14
+    const lines=crop(n.detail,w-16,13)===n.detail?[n.detail]:n.detail.split(/ (?=→ |· )/u)
+    svg.push(`<g ${input?`data-port="${esc(n.port)}"`:output?`data-output="${esc(n.port)}"`:`data-id="${esc(n.id)}"`} role="button" tabindex="0" aria-label="${esc(full)}"><title>${esc(full)}</title>`,
+      `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="9" fill="${bg}" stroke="${n.selected?'#145eae':line}" stroke-width="${n.selected?2.8:1.4}"/>`,
+      text(x+10,y+18,number(n.serial)+'  '+crop(flags,w-60,12),12,ink),
+      text(x+w-10,y+18,n.expandable?'展开 ›':'',12,ink,true,'end'),
+      text(x+w/2,y+(n.detail?42:53),crop(n.label,labelWidth,size)+badge,size,ink,true,'middle'),
+      text(x+w/2,y+(lines.length>1?61:69),crop(lines[0],w-16,13),13,'#34495d',false,'middle'),
+      lines.length>1?text(x+w/2,y+78,crop(lines.slice(1).join(' ').replace(/^· /,''),w-16,13),13,'#34495d',false,'middle'):'','</g>')
+  }
+  return svg.join('')+'</svg>'
+}
+
+// 选区只存在于当前工作台实例。代码坐标为从 1 开始的 Unicode 字符位置，末端不含。
+function sameCodeSelection(text, selection) {
+  if(typeof text!=='string' || !selection || typeof selection.text!=='string' || !selection.text.trim()) return false
+  const {startLine,startColumn,endLine,endColumn}=selection
+  if(![startLine,startColumn,endLine,endColumn].every(n=>Number.isSafeInteger(n)&&n>0) || startLine>endLine) return false
+  const lines=text.split(/(\r\n|\r|\n)/)
+  const a=2*(startLine-1), b=2*(endLine-1)
+  if(b>=lines.length) return false
+  const start=[...lines[a]],end=a===b?start:[...lines[b]]
+  if(startColumn>start.length+1||endColumn>end.length+1) return false
+  const value=a===b ? start.slice(startColumn-1,endColumn-1).join('') :
+    start.slice(startColumn-1).join('')+lines.slice(a+1,b).join('')+end.slice(0,endColumn-1).join('')
+  return selection.text===value
+}
+
+function studioCodeReference(record,snippet) {
+  if(!snippet?.text?.trim() || !snippet.file || !snippet.sha256 || record.source?.files?.[snippet.file]!==snippet.sha256) return null
+  const {startLine,endLine,startColumn,endColumn}=snippet
+  const title=`${snippet.file} · ${startLine}:${startColumn}–${endLine}:${endColumn}`
+  if(snippet.text.length>15500) return {kind:'code',title,runId:record.runId,projectId:record.projectId,tooLong:true,text:'选区过长，请缩短后再引用。'}
+  const fence='`'.repeat(Math.max(3,...Array.from(snippet.text.matchAll(/`+/g),m=>m[0].length+1)))
+  return {kind:'code',runId:record.runId,projectId:record.projectId,snippet,title,
+    text:`代码选区 · ${title}\n${record.static?'源码分析':'诊断'} ${record.runId.slice(0,12)} · 文件 SHA-256 ${snippet.sha256.slice(0,12)}\n${fence}python\n${snippet.text}\n${fence}`}
+}
+
+function studioModuleReference(record,call,makeSummary) {
+  if(!call?.m) return null
+  const m=call.m
+  const shortName=String(m.type).replace(/[^A-Za-z0-9_]/g,'').slice(0,64)
+  const title=`${m.path||m.type} · 调用 #${call.id}`
+  // 路径只在本地标题中展示。默认草稿收录标准算子名、调用编号及受控摘要。
+  const role = /^(?:Encoder|Decoder|TransformerEncoder|TransformerDecoder|TransformerEncoderLayer|TransformerDecoderLayer)$/.test(shortName) ? shortName : ''
+  const descriptor=m.operator?.kind===shortName ? shortName : `${role || '模块'} ${typeof m.id==='number'?m.id:'（自定义）'}`
+  return {kind:'module',title,runId:record.runId,projectId:record.projectId,
+    text:`模型选区 · ${descriptor} · 第 ${call.occurrence ?? '?'} 次调用\n${makeSummary(record,call.id)}`}
+}
+
+async function appendStudioReference(api,record,reference,current) {
+  if(!reference || reference.tooLong || reference.text.length>16000 || !reference.text.trim()) throw new Error('请选取更短的代码片段。')
+  const session=api.context().sessionId
+  if(!session || typeof api.appendDraft!=='function') throw new Error('请先在右侧连接当前项目会话。')
+  await api.verifyReference(record,reference)
+  if (session!==api.context().sessionId || current()!==reference) throw new Error('项目、选区或会话已变化，未加入草稿。')
+  if (!await api.appendDraft(reference.text)) throw new Error('当前草稿暂不可编辑，请检查会话状态。')
+}
+
+// Configuration only. A shift can be disabled at runtime by input geometry.
+function windowAttentionLabel(operator) {
+  if (!['WindowAttention','ShiftedWindowAttention','ShiftedWindowAttentionV2'].includes(operator?.kind)) return null
+  const vector=(values,min,join)=>Array.isArray(values) && values.length &&
+    values.every(v=>Number.isSafeInteger(v) && v>=min) ? values.join(join) : '未知'
+  return `窗口 ${vector(operator.windowSize,1,'×')} · 配置位移 ${vector(operator.shiftSize,0,'、')}`
+}
+
+// This diagram is a mathematical expansion of one call. Its parts are local
+// diagram keys only and never enter the execution tree, replay, or AI grants.
+function attentionStructure(call, detail=false, heads=0) {
+  const m=call?.m
+  if (m?.type!=='MultiheadAttention' || (m.operator && m.operator.kind!==m.type)) return null
+  const source=!!call.static
+  if (source && !m.operator) return null
+  const verified=!source && m.operator?.kind===m.type
+  const inputs=call.inputs || []
+  const arg=(index,key)=>inputs.find(t=>t.path===`args[${index}]` || t.path===`kwargs['${key}']`)
+  const mask=verified && (arg(5,'attn_mask') || arg(3,'key_padding_mask'))
+  const shape=t=>Array.isArray(t?.shape)?t.shape.join('×')||'标量':'未采集'
+  const bindings=['query','key','value'].map((k,i)=>verified ? shape(arg(i,k)) : '未核实')
+  const output=shape(call.outputs?.find(t=>['outputs[0]','outputs'].includes(t.path)))
+  const nodes=[],wires=[]
+  const add=(id,kind,title,subtitle,x,y,w,h,tone)=>{
+    const module=kind && {id:`illustration.${id}`,path:subtitle,type:kind,operator:{kind,...(kind==='Softmax'?{dim:-1}:{})}}
+    if (source && module) module.static=true
+    nodes.push({id,module,title,subtitle,x,y,w,h,tone})
+  }
+  // Coordinates are centres. Increased height is reserved only by the nested
+  // scaled dot-product panel. Both levels keep exactly the same outer ports.
+  const wire=(from,to,x,y,endY,via)=>wires.push({from,to,d:`M${x} ${y}${via||''}V${endY}`})
+  const upper=221, lower=detail?634:309, height=lower+170
+  const count=(source || verified) && Number.isSafeInteger(heads) && heads>0 ? heads : null
+  add('out',null,'输出',source ? call.outputs?.join(', ') || '形状未知' : output,280,47,174,38,'mint')
+  add('output-projection','Linear','Linear','输出投影',280,109,224,46,'sky')
+  add('concat','Concat','Concat','拼接各头',280,177,224,46,'gold')
+  wire('output-projection','out',280,86,68)
+  wire('concat','output-projection',280,154,134)
+  wire('attention','concat',280,upper,202)
+  const xs=[101,280,459]
+  for (const [i,key] of ['Q','K','V'].entries()) {
+    const x=xs[i]
+    add(key,null,key,source ? ['查询','键','值'][i] : bindings[i],x,lower+132,148,46,'mint')
+    add(`proj-${key}`,'Linear','Linear',`${key} 投影`,x,lower+56,148,50,'sky')
+    wire(key,`proj-${key}`,x,lower+109,lower+83)
+    wire(`proj-${key}`,'attention',x,lower+31,lower+2)
+  }
+  if(detail){
+    add('value','ValueMatMul','MatMul','注意力权重与 V 相乘',280,upper+83,254,48,'lilac')
+    add('softmax','Softmax','Softmax','沿键的维度归一化',190,upper+153,232,48,'mint')
+    add('mask','Mask','Mask',mask?`掩码输入 ${shape(mask)}`:'可选掩码',190,upper+223,232,48,'rose')
+    add('scale','Scale','Scale','按每头键维数缩放',190,upper+293,232,48,'gold')
+    add('score','ScoreMatMul','MatMul','Q 与转置后的 K 相乘',190,upper+363,232,48,'lilac')
+    wire('value','attention-output',280,upper+59,upper+46)
+    wire('softmax','value',190,upper+129,upper+109)
+    wire('mask','softmax',190,upper+199,upper+179)
+    wire('scale','mask',190,upper+269,upper+249)
+    wire('score','scale',190,upper+339,upper+319)
+    wire('head-Q','score',101,lower,upper+389)
+    wire('head-K','score',280,lower,upper+389)
+    wire('head-V','value',459,lower,upper+109,`V${upper+121}H366`)
+  }
+  const name=m.path||m.type
+  const owner=!source && m.instances?.length>1?`${name} · #${call.id}`:name
+  return {width:560,height,links:[],nodes:[],attention:{owner,nodes,wires,upper,lower,detail,count,verified,mask:!!mask,call}}
+}
+
+function drawStudioAttention(model,ui) {
+  const {h,t,action,arrow,onDetail,openLeaf,current}=ui
+  const {upper,lower,nodes,wires,count,detail,verified,owner}=model
+  const connected=new Set()
+  const lit=w=>!!current && (w.from===current || w.to===current)
+  for(const w of wires)if(lit(w)){connected.add(w.from);connected.add(w.to)}
+  const label=(x,y,value,cls)=>h('text',{x,y,className:cls,textAnchor:'middle'},value)
+  const card=(node)=>{
+    const {id,x,y,w,h:height,tone,title,subtitle,module}=node
+    const props=module ? action(`${t('查看公式')} ${owner} · ${t(subtitle)}`,()=>openLeaf(node),{'aria-pressed':current===id}) : {}
+    const long=Array.from(subtitle).length>17
+    return h('g',{key:id,className:'arch-part','data-tone':tone,'data-flow':current===id?'selected':connected.has(id)?'linked':undefined,transform:`translate(${x} ${y})`,...props},
+      h('title',null,`${title} · ${t(subtitle)}`),
+      id.startsWith('proj-') && count>1 && h('rect',{x:-w/2+5,y:-height/2-5,width:w,height,rx:8,className:'arch-echo'}),
+      h('rect',{x:-w/2,y:-height/2,width:w,height,rx:module?8:height/2,className:'arch-body'}),
+      label(0,-2,t(title),'arch-op'),
+      label(0,14,long?`${Array.from(subtitle).slice(0,16).join('')}…`:t(subtitle),'arch-caption'),
+      module && label(w/2-14,5,'ƒ','arch-fn'))
+  }
+  const groupLabel=`${t(detail?'收起':'展开')} ${owner} · ${t('缩放点积注意力')}`
+  const heads=count?`${count}× ${t('头')}`:t('头数未知')
+  const top=detail?upper+22:(upper+lower)/2
+  return h('g',{className:'arch-attention'},
+    label(280,16,model.call.static?t('源码算子 · 数学结构示意 · 形状未知'):verified?t('数学结构示意 · 仅边界形状来自记录'):t('同名参考结构 · 算子身份未核实'),'arch-note'),
+    h('g',{'data-tone':'lilac'},
+      !detail && count>1 && h('rect',{x:28,y:upper-6,width:516,height:lower-upper,rx:13,className:'arch-echo'}),
+      h('rect',{x:22,y:upper,width:516,height:lower-upper,rx:13,className:detail?'arch-frame':'arch-body'}),
+      h('g',{className:'arch-attention-title','data-flow':connected.has('attention')?'linked':undefined,...action(groupLabel,onDetail,{'aria-expanded':detail})},
+        h('title',null,groupLabel),
+        h('rect',{x:22,y:upper,width:516,height:detail?44:lower-upper,rx:12,className:'arch-body'}),
+        h('rect',{x:33,y:top-13,width:84,height:26,rx:13,className:'arch-pill'}),label(75,top+5,heads,'arch-count'),
+        label(285,detail?top+6:top-1,'Scaled Dot-Product Attention','arch-title'),
+        !detail && label(285,top+19,t('缩放点积注意力'),'arch-caption'),
+        h('rect',{x:495,y:top-14,width:28,height:28,rx:7,className:'arch-pill'}),label(509,top+7,detail?'−':'+','arch-disclosure'))),
+    h('g',{className:'arch-wires'},wires.map(w=>h('path',{key:`${w.from}/${w.to}`,d:w.d,className:'arch-link','data-lit':lit(w),markerEnd:`url(#${arrow}${lit(w)?'-lit':''})` }))),
+    detail && ['Q','K','V'].map((key,i)=>h('text',{key,x:[85,264,443][i],y:lower-6,className:'arch-variable'},key)),
+    nodes.map(card))
+}
+
+// Intern child signatures bottom up. Each registered path contributes once,
+// including descendants that were never entered (e.g. fused projections).
+function studioLayerMembers(modules) {
+  const paths = new Map()
+  for (const m of modules.values()) {
+    for (const path of new Set([m.path, ...(m.aliases || [])])) {
+      paths.set(path, {path, m, children:new Map()})
+    }
+  }
+  for (const node of paths.values()) {
+    if (!node.path) continue
+    const dot = node.path.lastIndexOf('.')
+    node.parent = paths.get(node.path.substring(0, dot))
+    node.parent?.children.set(node.path.slice(dot + 1), node)
+  }
+
+  const signatures = new Map(), members = new Map()
+  for (const node of [...paths.values()].sort((a,b)=>b.path.length-a.path.length)) {
+    const {m, children} = node
+    const key = JSON.stringify([m.type, m.source?.file, m.source?.line, m.directParams, m.params,
+      m.operator, Array.from(children, ([name, child])=>[name, child.signature])])
+    if (!signatures.has(key)) signatures.set(key, signatures.size)
+    node.signature = signatures.get(key)
+
+    if (children.size < 2 || !children.has('0')) continue
+    const first = children.get('0')
+    if (!first.m.type) continue
+    const layers = []
+    for (let i=0; i<children.size; i++) {
+      const layer = children.get(String(i))
+      // An alias cannot identify which registered slot was invoked.
+      if (!layer || layer.signature !== first.signature || layer.m.aliases?.length > 1) break
+      layers.push(layer.m)
+    }
+    if (layers.length !== children.size) continue
+    layers.forEach((layer, index)=>members.set(layer.id, {container:node, index}))
+  }
+  return members
+}
+
+function studioCounts(record, ix) {
+  // Source stacks carry explicit layers/ordinal metadata, never execution counts.
+  const members = record.static ? new Map() : studioLayerMembers(ix.modules)
+  const totals = new Map(), groups = new Map(), result = new Map()
+  for (const event of record.events) {
+    if (event.kind !== 'enter') continue
+    const call = ix.calls.get(event.callId)
+    if (!call?.m || call.m.id !== event.moduleId) continue
+    totals.set(call.m.id, (totals.get(call.m.id) || 0) + 1)
+    const member = members.get(call.m.id)
+    if (!member) continue
+    const {container, index} = member
+    const parent = ix.calls.get(call.parent)?.m
+    // ModuleList often has no forward call. Its owner invokes each layer directly.
+    if (!parent || (parent.id !== container.m.id &&
+        !(container.m.type === 'ModuleList' && parent.id === container.parent?.m.id))) continue
+    if (!groups.has(call.parent)) groups.set(call.parent, new Map())
+    const byContainer = groups.get(call.parent)
+    if (!byContainer.has(container)) byContainer.set(container, new Map())
+    const slots = byContainer.get(container)
+    slots.set(index, slots.has(index) ? null : call.id)
+  }
+
+  for (const {id, m} of ix.calls.values()) {
+    const count = totals.get(m?.id)
+    const kind=m?.operator?.kind
+    const heads = kind==='MultiheadAttention' || (record.static && /^(?:Shifted)?WindowAttention(?:V2)?$/.test(kind)) ? m.operator.numHeads : 0
+    const item = {layers:0, calls:count > 1 ? count : 0,
+      heads:Number.isSafeInteger(heads) && heads > 0 ? heads : 0, layerIds:[]}
+    for (const [container, slots] of groups.get(id) || []) {
+      if (slots.size !== container.children.size || [...slots.values()].includes(null)) continue
+      // One badge has room for one unambiguous stack only.
+      if (item.layers) {
+        item.layers = 0
+        item.layerIds = []
+        break
+      }
+      item.layers = slots.size
+      item.layerIds = Array.from({length:slots.size}, (_,i)=>slots.get(i))
+    }
+    result.set(id, item)
+  }
+  return result
+}
+
+// The shared views look up modules by path and locations by node ID. Keep the
+// cyclic view index separate from the serializable, event-free source record.
+function studioSourceIndex(graph) {
+  const modules = new Map(), paths = new Map(), branches = new Set(), calls = new Map()
+  const record = {
+    static:true, runId:graph.id, name:graph.name, source:{files:graph.files},
+    modules:[], events:[], edges:graph.edges, warnings:[...graph.warnings]
+  }
+  for (const node of graph.nodes) {
+    const {id,parent,path,type,source,operator,layers,layerNumber,site,inputs=[],outputs=[]} = node
+    const {external,conditional,conditionalSite,inRefs=[],outRefs=[],conditionalInRefs=[],conditionalOutRefs=[]}=node
+    const item = {static:true,id,path,type,source,operator,layers,layerNumber,external,conditional}
+    record.modules.push(item)
+    const m = {...item,instances:[]}
+    modules.set(id,m)
+    paths.set(path,m)
+    const functionalSite=node.functionalSite
+    const location = {static:true,id,parent,m,source:site||conditionalSite||functionalSite||null,conditional,conditionalSite,functionalSite,
+      inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges:node.portEdges,up:[],down:[]}
+    calls.set(id,location)
+    m.instances.push(location)
+  }
+  const children=new Map()
+  for (const {parent,m} of calls.values()) {
+    if (modules.has(parent)) branches.add(modules.get(parent).path)
+    if(!children.has(parent))children.set(parent,[])
+    children.get(parent).push(m)
+  }
+  for (const [id,nodes] of children) {
+    const m=modules.get(id), only=nodes[0]
+    if(m?.path && !m.layers && nodes.length===1 && only.type==='ModuleList' && only.layers>1 && calls.get(only.id).source) {
+      m.layers=only.layers
+    }
+  }
+  for (const {from,to} of record.edges) {
+    if (!calls.has(from) || !calls.has(to)) continue
+    calls.get(from).down.push(to)
+    calls.get(to).up.push(from)
+  }
+  const ix = {static:true,graph,modules,paths,branches,calls,markers:[],actual:[],symbolic:[]}
+  return {record,ix}
+}
+
+
+// Share the canvas's complete source pass when tracing one input. Replay
+// always uses the original call tensors, even if a source view is still open.
+function traceStudioInput(record,ix,scopeId,inputIndex,shape,flow) {
+  if(record.static && !flow && ix.graph?.nodes[0]?.signature)flow=studioShapeFlow(ix.graph)
+  return studioFlowTrace(record,ix,scopeId,inputIndex,shape,record.static ? flow : null)
+}
+
+// Observe only the foreground session. Expansion and tab selection belong to DSH.
+function createProjectTabs(React, ctx, t, workspaceSession = studioWorkspaceSession) {
+  const listeners = new Set()
+  let right
+  const mounted = () => right?.mounted.getSnapshot() || ''
+  const notify = () => { for (const fn of listeners) fn() }
+  function subscribe(fn) {
+    listeners.add(fn)
+    return () => listeners.delete(fn)
+  }
+  ctx.inject(['sidebarRight'], injected => {
+    const service = injected.get('sidebarRight')
+    right = service
+    const unsubscribe = service.mounted.subscribe(notify)
+    notify()
+    return () => {
+      unsubscribe()
+      if (right === service) { right = undefined; notify() }
+    }
+  })
+  // Only explicit compact-page gestures can change expansion.
+  function setExpanded(id, value, fullscreen = false) {
+    if (!id || mounted() !== id || right.isExpanded() === value) return
+    if (value && fullscreen) right.enterFullscreen()
+    else right.toggleExpanded()
+  }
+  async function openFile(sessionId, workspace, relativePath, line, tab) {
+    tab?.signal.throwIfAborted()
+    if (!sessionId || mounted() !== sessionId || (tab && !tab.visible)) throw new Error(t('该会话尚未在前台挂载。'))
+    const row = workspaceSession(ctx.sessions.list.getSnapshot(), null, sessionId)
+    if (!row || row.path !== workspace) throw new Error(t('当前会话目录已变化，请重新加载项目资料。'))
+    const path = typeof relativePath === 'string' && relativePath.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
+    if (!path || /[:\x00-\x1f]/.test(path) || path.split('/').some(part => !part || part === '.' || part === '..')) {
+      throw new Error(t('请选择项目内的相对文件路径。'))
+    }
+    if (line != null && (!Number.isSafeInteger(line) || line < 1)) throw new Error(t('原文行号必须为正整数。'))
+    const address = 'dsh-resource://file/session/' + [sessionId, ...path.split('/')].map(encodeURIComponent).join('/')
+    try {
+      const owner = tab ? tab.actions : right
+      owner.openResource(address, { destination: 'sidebar', ...(line == null ? {} : { params: { line } }) })
+    } catch (cause) { throw new Error(t('原生侧栏打开失败，请检查相应的查看器是否可用。'), { cause }) }
+    if (mounted() !== sessionId || right.active()?.contentId !== address) throw new Error(t('原文预览未能打开。'))
+    return true
+  }
+  return { mounted, subscribe, setExpanded, openFile }
+}
+
+// 只持有本面板申请的引用。相同 ID 重新打开后也必须核对绑定对象。
+function retainStudioChat(ctx, sessionId, onReady, onFailure) {
+  const ref = ctx.sessions.retain(sessionId, {source:'dlStudio', facets:{conversation:true}})
+  let disposed = false
+  function close() {
+    if (disposed) return
+    disposed = true
+    ref.release()
+  }
+  ref.ready.then(binding => {
+    if (disposed) return
+    if (ref.sessionId !== sessionId || ref.binding !== binding || binding.sessionId !== sessionId ||
+        ctx.sessions.binding(sessionId) !== binding || binding.session.getSnapshot().openState !== 'open' ||
+        binding.session.getSnapshot().removed) {
+      close()
+      onFailure()
+      return
+    }
+    onReady(ref)
+  }).catch(() => {
+    if (disposed) return
+    close()
+    onFailure()
+  })
+  return close
+}
+
+function appendStudioDraft(ctx, api, ref, text) {
+  const {sessionId} = api.context()
+  const binding = ref?.binding
+  if (!sessionId) throw new Error(api.t('请先选择项目会话。'))
+  if (!binding) throw new Error(api.t('对话尚未就绪，请稍后重试。'))
+  if (ref.sessionId !== sessionId || binding.sessionId !== sessionId || ctx.sessions.binding(sessionId) !== binding) {
+    throw new Error(api.t('会话已变化，请重新选择引用内容。'))
+  }
+  const state = binding.session.getSnapshot()
+  if (state.sessionId !== sessionId || state.removed || state.openState !== 'open') {
+    throw new Error(api.t('会话已关闭或正在重新连接。'))
+  }
+  if (typeof text !== 'string' || !text.trim()) throw new Error(api.t('请先选择要引用的内容。'))
+  const input = ctx.conversation.input
+  const editor = input.for(binding.ctx)
+  if (editor.state.getSnapshot().phase !== 'plain' || !editor.canInsertReferences()) {
+    throw new Error(api.t('输入框正忙或不可编辑，请稍后重试。'))
+  }
+  const result = input.requestDraftInitialization(binding, {prompt:text, whenDraftExists:'append'})
+  if (result !== 'applied') throw new Error(api.t('未能追加引用，原草稿已保留。'))
+  return true
+}
+
+const studioSkillPrompt='/algorithm-development 请检查当前新建算法项目的代码、配置、测试、Git 和研发目录。结合我补充的研究目标梳理需求、基线和评价方法，保留现有成果，按规范分阶段确认。不要自动安装依赖、训练、提交或推送。'
+
+async function prepareStudioSkill(ctx,api,reference,valid) {
+  const {sessionId}=api.context()
+  if(!sessionId || reference?.sessionId!==sessionId || !valid()) throw new Error('新项目会话尚未就绪。')
+  const binding=reference.binding
+  if(!await api.skillsAvailable()) throw new Error('新项目会话中没有可用的 algorithm-development 技能，未写入草稿。')
+  if(!valid() || ctx.sessions.binding(sessionId)!==binding || api.context().sessionId!==sessionId) throw new Error('目标会话已改变，未写入草稿。')
+  const editor=ctx.conversation.input.for(binding.ctx)
+  if(editor.state.getSnapshot().draft?.includes(studioSkillPrompt))return true
+  return appendStudioDraft(ctx,api,reference,studioSkillPrompt)
+}
+
+// Borrow only the input facade. The original main conversation owns the
+// transcript, approval controls, editor, attachments and draft throughout.
+function studioChatBinding(ctx,api,tabs) {
+  let active = null
+  const sessionId=api.context().sessionId
+  const valid=ref=>!!ref && ref===active && tabs.mounted()===sessionId
+  api.appendDraft = text => appendStudioDraft(ctx,api,valid(active)?active:null,text)
+  api.prepareSkill = ()=>{
+    const target=active
+    return prepareStudioSkill(ctx,api,target,()=>valid(target))
+  }
+  return {
+    attach(){
+      const release=retainStudioChat(ctx,sessionId,ref=>{
+        if(tabs.mounted()!==sessionId)return
+        active=ref
+        api.onChatReady?.()
+      },()=>{active=null;api.onChatFailure?.()})
+      return ()=>{active=null;release()}
+    }
+  }
+}
+
+// Static expressions only. Record data goes into text nodes, never into markup.
+function dlsMathNode(tag, ...args) {
+  return { tag, args }
+}
+const dlsMathFrac = (a, b) => dlsMathNode('mfrac', a, b)
+const dlsMathRoot = x => dlsMathNode('msqrt', x)
+const dlsMathRow = (...items) => dlsMathNode('mrow', ...items)
+const dlsMathSoftmax = [
+  'm = max_j x_j',
+  dlsMathRow('y_i =', dlsMathFrac('exp ( x_i − m )', '∑_j exp ( x_j − m )'))
+]
+
+function formulaFor(module, { concept = false } = {}) {
+  const op = module?.operator ?? {}
+  if (module?.static && !module.operator) return null
+  const verified = !concept && !module?.static && module?.operator != null
+  const kind = module?.operator != null ? op.kind : module?.type
+  const params = []
+  function result(title, equations, note) {
+    return { kind, verified, concept, title, equations, note, params }
+  }
+  if (concept) {
+    switch (kind) {
+      case 'Linear':
+        return result('线性投影', ['Y = X W^T + b'], 'X 和 Y 分别代表当前投影的输入和输出。W 的每行对应一个输出特征，偏置 b 可省略。')
+      case 'Concat':
+        return result('拼接各头', ['H = Concat ( H_1 , … , H_n )'], '将 n 个注意力头的输出沿最后的特征轴拼接。')
+      case 'ScoreMatMul':
+        return result('查询与转置键相乘', [dlsMathRow('R_h = Q_h', dlsMathNode('msup', 'K_h', 'T'))], '对第 h 个头，查询矩阵乘以键矩阵的转置。结果每行对应一个查询，每列对应一个键。')
+      case 'Scale':
+        return result('分数缩放', [dlsMathRow('S_h =', dlsMathFrac('R_h', dlsMathRoot('d_k')))], '将原始分数 Rₕ 除以 √dₖ。dₖ 表示每个头的键向量维数。')
+      case 'Mask':
+        return result('可选掩码', ['Z_h = S_h + M'], 'M 为可选的加性掩码。布尔屏蔽位置等效于加上 −∞，无掩码时 M 取零。' + (module.static ? '' : '此示意不表示本次调用已执行掩码操作。'))
+      case 'Softmax':
+        params.push(['归一化轴 dim', '-1'])
+        return result('指数归一化', dlsMathSoftmax, 'x 表示一个查询对应的分数。i、j 沿最后一轴遍历各键，y 为归一化权重。减去有限的行最大值 m 可避免指数上溢。')
+      case 'ValueMatMul':
+        return result('与值矩阵相乘', ['H_h = A_h V_h'], '对第 h 个头，用权重矩阵 Aₕ 的每一行加权汇总 Vₕ 中的值向量。若训练时启用 Dropout，Aₕ 表示应用 Dropout 后的权重。')
+      default:
+        return null
+    }
+  }
+  if (typeof op.bias === 'boolean') params.push(['偏置', op.bias ? '启用' : '关闭'])
+  function field(key, label, valid = x => Number.isSafeInteger(x) && x > 0) {
+    const value = op[key]
+    if (valid(value)) params.push([label, Array.isArray(value) ? `[${value.join(', ')}]` : String(value)])
+  }
+  const dimensions = x => Array.isArray(x) && x.length > 0 && x.every(n => Number.isSafeInteger(n) && n > 0)
+  switch (kind) {
+    case 'Softmax':
+    case 'LogSoftmax': {
+      field('dim', '归一化轴 dim', Number.isSafeInteger)
+      const axis = Number.isSafeInteger(op.dim) ? (op.dim < 0 ? `倒数第 ${-op.dim} 轴` : `索引 ${op.dim}，从 0 开始`) : '具体轴未核实'
+      const log = kind === 'LogSoftmax'
+      return result(log ? '对数归一化' : '指数归一化', log ? ['m = max_j x_j', 'y_i = x_i − m − ln ( ∑_j exp ( x_j − m ) )'] : dlsMathSoftmax,
+        `固定其余维度，i、j 沿 dim 轴取值（${axis}）。减去同一切片的最大值 m 可避免指数上溢。`)
+    }
+    case 'Linear':
+      field('inFeatures', '输入特征数')
+      field('outFeatures', '输出特征数')
+      return result('线性映射', [op.bias === false ? 'Y = X W^T' : 'Y = X W^T + b'], '对最后一轴做映射。W 的行对应输出特征，列对应输入特征。未启用偏置时省略 b。')
+    case 'ReLU':
+      return result('整流线性单元', ['y = max ( 0 , x )'], '逐元素保留正值，其余置零。')
+    case 'GELU': {
+      field('approximate', '近似方式', x => x === 'none' || x === 'tanh')
+      if (op.approximate === 'tanh') return result('高斯误差线性单元', [dlsMathRow('u =', dlsMathRoot(dlsMathFrac('2', 'π')), '( x + 0.044715 x^3 )'), dlsMathRow('y =', dlsMathFrac('x', '2'), '( 1 + tanh ( u ) )')], '这里采用双曲正切近似。')
+      return result('高斯误差线性单元', ['y = x Φ ( x )'], 'Φ 是标准正态分布的累积分布函数。' + (op.approximate === 'none' ? '' : '此处列出精确定义，近似方式未核实。'))
+    }
+    case 'LayerNorm':
+      field('normalizedShape', '归一化形状', dimensions)
+      field('eps', '稳定项 ε', Number.isFinite)
+      return result('层归一化', ['μ = mean ( x )', dlsMathRow('σ^2 = mean (', dlsMathNode('msup', '( x − μ )', '2'), ')'), dlsMathRow('y_i = γ_i', dlsMathFrac('x_i − μ', dlsMathRoot('σ^2 + ε')), '+ β_i')], '在 normalized_shape 指定的末尾若干轴求均值和总体方差。ε 稳定分母。无缩放时 γ 取 1，无偏置时 β 取 0。')
+    case 'Sigmoid':
+      return result('逻辑函数', [dlsMathRow('y =', dlsMathFrac('1', '1 + exp ( − x )'))], '逐元素将有限实数映射到 (0, 1)。')
+    case 'Tanh':
+      return result('双曲正切', [dlsMathRow('y =', dlsMathFrac('exp ( x ) − exp ( − x )', 'exp ( x ) + exp ( − x )'))], '逐元素将有限实数映射到 (−1, 1)。')
+    case 'SiLU':
+      return result('自门控激活', [dlsMathRow('y =', dlsMathFrac('x', '1 + exp ( − x )'))], '逐元素将输入乘以其 Sigmoid 值。')
+    case 'Dropout':
+      field('p', '丢弃概率 p', x => Number.isFinite(x) && x >= 0 && x <= 1)
+      return result('随机失活', ['r_i ∼ Bernoulli ( 1 − p )', dlsMathRow('y_i =', dlsMathFrac('r_i x_i', '1 − p'), '( p < 1 )')], '上式用于训练，r 为独立采样的保留标记。训练时 p = 1 则全部置零。评估时直接返回输入。')
+    case 'Embedding':
+      field('numEmbeddings', '词表大小')
+      field('embeddingDim', '向量维数')
+      return result('嵌入查表', ['Y_i = W [ x_i , : ]'], 'xᵢ 是整数索引，取嵌入表 W 中对应的一整行作为向量。')
+    case 'Conv2d':
+      field('inChannels', '输入通道')
+      field('outChannels', '输出通道')
+      field('groups', '分组数')
+      field('kernelSize', '核尺寸', dimensions)
+      field('stride', '步幅 s', dimensions)
+      field('dilation', '膨胀率 d', dimensions)
+      field('padding', '填充', x => ['same', 'valid'].includes(x) || (Array.isArray(x) && x.length === 2 && x.every(n => Number.isSafeInteger(n) && n >= 0)))
+      return result('二维卷积', ['q = s ⊙ p + d ⊙ k', 'Y_o ( p ) = b_o + ∑_c ∑_k W_oc ( k ) X_c ( q )'], 'PyTorch 计算互相关。p 为输出位置，k 为核内偏移，⊙ 表示逐坐标乘法。X 已按配置填充，c 遍历输出通道 o 所属组的输入通道。b 为可选偏置。')
+    default:
+      return null
+  }
+}
+
+function createFormula(React, api) {
+  const h = React.createElement
+  const t = text => api?.t?.(text) || text
+  // Expressions use space-delimited atoms and single-level scripts. Nested
+  // fractions, roots and scripts are represented by explicit MathML nodes.
+  function math(expr) {
+    if (typeof expr !== 'string') return h(expr.tag, null, ...expr.args.map(math))
+    if (expr.includes(' ')) return h('mrow', null, ...expr.split(' ').map(math))
+    const script = expr.match(/^(.+)([_^])(.+)$/)
+    if (script) return h(script[2] === '_' ? 'msub' : 'msup', null, math(script[1]), math(script[3]))
+    if (/^[0-9.]+$/.test(expr)) return h('mn', null, expr)
+    if (/^\p{L}+$/u.test(expr)) return h('mi', null, expr)
+    return h('mo', null, expr)
+  }
+  const display = equations => h('div', { className: 'dls-formula-equations', tabIndex: 0, role: 'group', 'aria-label': t('数学表达式') },
+    ...equations.map(expr => h('math', { display: 'block' }, math(expr))))
+  return function Formula({ module, call, onClose, concept = false }) {
+    const def = formulaFor(module, { concept })
+    if (!def) return null
+    const fromSource = module.static || call?.static
+    const source = fromSource ? (concept ? t('注意力数学示意 · 未执行') : `${t('源码算子 · 标准数学定义')} · PyTorch nn.${def.kind}`)
+      : concept ? t('数学示意 · 不代表独立的实测调用')
+      : `${t(def.verified ? '标准数学定义' : '同名参考通式 · 算子身份未核实')} · PyTorch nn.${def.kind}`
+    const path = concept ? call?.m?.path : module.path
+    return h('section', { className: 'dls-formula', key: JSON.stringify([module.id, call?.id, def.kind]), 'aria-label': `${def.kind} ${t('数学公式')}` },
+      h('div', { className: 'dls-formula-heading' }, h('strong', null, concept ? module.path || t(def.title) : def.kind, ' · ', concept ? def.kind : t(def.title)),
+        onClose && h('button', { type: 'button', onClick: onClose, 'aria-label': t('关闭公式') }, '×')),
+      call && h('code', null, concept && t('父级模块') + ' ', path == null ? t('路径未知') : path || t('根模块'), !fromSource && ` · ${t('调用')} #${call.id}`),
+      h('div', { className: 'dls-formula-source' }, source),
+      display(def.equations), h('p', null, t(def.note)),
+      def.params.length > 0 && h('div', { className: 'dls-formula-params' },
+        ...def.params.map(([name, value]) => h('span', null, t(name), ' ', h('code', null, value)))))
+  }
+}
+
+
+
+// Each frame owns a local diagram. A nested edge is routed once, at the
+// lowest visible frame containing both calls, never through a child label.
+function archTone(c) {
+  const key = `${c.m?.type} ${c.m?.path?.split('.').pop()}`.toLowerCase()
+  if (/attn|attention/.test(key)) return 'gold'
+  if (/decoder|conv|linear|projection|feedforward|ffn/.test(key)) return 'peach'
+  if (/norm|pool|check|add/.test(key)) return 'mint'
+  if (/softmax|relu|sigmoid|dropout|tanh|activation/.test(key)) return 'lilac'
+  return 'sky'
+}
+function archShape(t) {
+  return Array.isArray(t?.shape) ? t.shape.join('×') || '标量' : '未采集'
+}
+function archExtent(s) {
+  return Array.from(s).reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 16 : 9), 0)
+}
+function archPorts(call, field, flow, boundary=false) {
+  const list = call[field]
+  if (call.static) {
+    const known=flow?.nodes[call.id]?.[field]
+    if(known?.length)return known.map((port,i)=>{
+      const name=boundary || list[i] || known.length>1 ? port.name : ''
+      const dims=port.shape ? archShape(port) : '未知'
+      return name ? `${name} · ${dims}` : dims
+    })
+    if(field==='inputs' && call.m.operator?.kind==='MultiheadAttention' && list.length<3)
+      return ['query','key','value'].map((name,i)=>list[i] || name)
+    if(list.length)return list
+    const op=call.m.operator
+    const dim=field==='inputs'?op?.inFeatures:op?.outFeatures
+    if(op?.kind==='Linear' && Number.isSafeInteger(dim) && dim>0)return [`…×${dim}`]
+    return ['未知']
+  }
+  return list?.length ? list.map(archShape) : [list ? '无张量' : '未采集']
+}
+function archSpan(labels) {
+  return labels.length * Math.max(...labels.map(s => archExtent(s) + 18)) + 30
+}
+function archCard(call, children, inside, counts, fused, flow) {
+  const type = String(call.m?.type || '未登记模块').split('.').pop()
+  const path = call.m?.path || type, repeated = !call.static && call.m?.instances?.length > 1
+  const name = path + (repeated ? ` 第 ${call.occurrence} 次` : '')
+  const inputs = archPorts(call,'inputs',flow), outputs = archPorts(call,'outputs',flow)
+  const short = path.length > 24 ? '…' + path.slice(-23) : path
+  const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
+  const badges=[], details=[]
+  const windowLabel=call.static && windowAttentionLabel(call.m.operator)
+  if(windowLabel)details.push(windowLabel)
+  if(call.static && call.m.external){
+    const ext=call.m.external.split('.').pop()
+    details.push(`${ext===type?'外部模块':'外部父类'} · ${ext}`)
+  }
+  if(call.static && call.conditional)details.push('条件调用')
+  else if(call.static && flow?.nodes[call.id]?.conditional)details.push('条件路径')
+  if(call.static && call.functionalSite)details.push('参数引用')
+  const layers=call.static ? call.m.layers : counts?.layers
+  if(layers>1 || (call.static && layers===1))badges.push([layers,'层'])
+  else if(call.static && type==='ModuleList' && !children && layers==null)badges.push([null,'层数未知'])
+  if(!call.static && counts?.calls>1)badges.push([counts.calls,'调用'])
+  if(counts?.heads>0)badges.push([counts.heads,'头'])
+  else if(fused || windowLabel)badges.push([null,'头数未知'])
+  const badgeWidth=badges.length?Math.max(...badges.map(([number,key])=>archExtent((number?`${number}× `:'')+key)))+20:0
+  const title = call.m?.layerNumber ? `${type}  ${call.m.layerNumber}` : type
+  const width = Math.max(216, ...details.map(s=>archExtent(s)+90+badgeWidth), archExtent(title) + 92+badgeWidth, archExtent(caption) + 90+badgeWidth, archSpan(inputs), archSpan(outputs), (inside?.width || 0) + 36)
+  const header=Math.max(50+details.length*18,10+badges.length*25)
+  const height=inside ? inside.height+header+16 : Math.max(94,header+40)
+  return { id:call.id, call, name, type, caption, details, inputs, outputs, children, inside, width, height, header, badges,badgeWidth,fused, tone:archTone(call) }
+}
+function archEnds(parent, field, flow) {
+  const input = field === 'inputs', label = input ? '输入' : '输出'
+  return archPorts(parent,field,flow,true).map((shape, i, all) => ({
+    id:field + i, field, port:i, call:parent, shape, name:label + (all.length > 1 ? ` ${i + 1}` : ''),
+    path:parent[field]?.[i]?.path, width:Math.max(136, archExtent(shape) + 36), height:46,
+    inputs:[''], outputs:[''], tone:input ? 'sky' : 'mint'
+  }))
+}
+
+// Group port evidence by lifetime. Two producers (including a passed-through
+// input) make the source ambiguous. Explicit call edges remain authoritative.
+function archLinks(parent, nodes, inputs, outputs, explicit) {
+  const sources = new Map(), links = [], connected = new Set()
+  const valid = t => Number.isSafeInteger(t?.tensorId) && t.tensorId >= 0
+  function offer(t, node, port) {
+    if (valid(t)) sources.set(t.tensorId, sources.has(t.tensorId) ? null : { node, port })
+  }
+  function accept(t, b, input) {
+    const origin = valid(t) && sources.get(t.tensorId)
+    if (!origin) return
+    const { node:a, port:output } = origin
+    links.push({ a, b, input, output, tensorId:t.tensorId })
+    connected.add(`${a.id}/${b.id}`)
+  }
+  parent?.inputs?.forEach((t,i) => offer(t, inputs[i], 0))
+  for (const node of nodes) {
+    const call = node.call
+    call.inputs?.forEach((t,i) => accept(t, node, i))
+    call.outputs?.forEach((t,i) => offer(t, node, i))
+  }
+  parent?.outputs?.forEach((t,i) => accept(t, outputs[i], 0))
+  for (const {a,b,from,to} of explicit) {
+    const key = `${a.id}/${b.id}`
+    if (connected.has(key)) continue
+    connected.add(key)
+    // Legacy edges have call-level precision. Use a common junction, not
+    // any particular tensor slot, when one side has multiple ports.
+    links.push({a,b,from,to})
+  }
+  return links
+}
+function archPort(node, output, index) {
+  if (index == null) return node.x + node.width / 2
+  const count = (output ? node.outputs : node.inputs).length
+  return node.x + 15 + (node.width - 30) * (index + .5) / count
+}
+// Two streams that meet at a single cross-link can stand side by side. The
+// bridge bends through the gap between them, preserving its exact target port.
+function archColumns(nodes, inputs, links, streams, widths) {
+  const columns = [[],[]]
+  for (const node of nodes) columns[streams.get(node)].push(node)
+  const bridges = links.filter(e=>streams.get(e.a)!==streams.get(e.b))
+  if (bridges.length!==1 || columns.some(col=>col.length<2)) return null
+  const bridge=bridges[0]
+  if (bridge.a.field || bridge.b.field || columns[streams.get(bridge.a)].at(-1)!==bridge.a ||
+      columns[streams.get(bridge.b)][1]!==bridge.b) return null
+  for(const col of columns) for(let i=1;i<col.length;i++) {
+    const parents = links.filter(e=>e.b===col[i] && e!==bridge)
+    if(parents.length!==1 || parents[0].a!==col[i-1])return null
+  }
+  const gap=86, clearance=38, width=widths[0]+widths[1]+gap
+  let height=0
+  for (const [side,col] of columns.entries()) {
+    let y=0
+    for (const n of col) {
+      n.x=(side===0 ? 0 : widths[0]+gap)+(widths[side]-n.width)/2
+      y+=n.height; n.y=y; y+=n.field==='inputs'?60:clearance
+    }
+    height=Math.max(height,y)
+  }
+  for (const n of nodes) n.y=height-n.y
+  const peer=inputs[streams.get(bridge.b)]
+  const peerEdge=links.find(e=>e.a===peer&&e.b===bridge.b)
+  const direction=streams.get(bridge.b)===1?1:-1
+  const far=(archPort(bridge.b,false,bridge.input)-archPort(bridge.b,false,peerEdge.input))*direction>0
+  const pad=far?Math.max(0,18-Math.min(peer.x,width-peer.x-peer.width)):0
+  if(pad)for(const n of nodes)n.x+=pad
+  for (const e of links) {
+    e.x1=archPort(e.a,true,e.output);e.x2=archPort(e.b,false,e.input)
+    const start=e.a.y, end=e.b.y+e.b.height
+    if (e===bridge) {
+      const lane=pad+widths[0]+gap/2
+      e.cross=true
+      // If the bridge enters the far port, go around the external input
+      // instead of drawing through its connection to the nearer port.
+      const outer=direction>0?Math.max(e.x2,peer.x+peer.width+18):Math.min(e.x2,peer.x-18)
+      const detour=far?`V${height+18}H${outer}`:''
+      e.path=`M${e.x1} ${start}V${start-22}H${lane}${detour}V${end+19}H${e.x2}V${end+3}`
+    } else {
+      e.path=`M${e.x1} ${start}V${(start+end)/2}H${e.x2}V${end+3}`
+    }
+  }
+  return {nodes,links,width:width+2*pad,height:height+(far?26:0)}
+}
+// Keep cards in model order for tracing and keyboard navigation. Only their
+// coordinates change. A late external input belongs beside its first producer
+// row, just below the port that reads it. Other rows keep a common centreline.
+function archPlaceInputs(rows,inputs,outputs,links) {
+  const feeds=new Map(inputs.map(p=>[p,[]])),returns=new Map(outputs.map(p=>[p,[]]))
+  for(const e of links){feeds.get(e.a)?.push(e);returns.get(e.b)?.push(e)}
+  const centre=n=>n.x+n.width/2
+  const middle=xs=>xs.sort((a,b)=>a-b)[Math.floor((xs.length-1)/2)]
+  // Order parallel branches by their receiving ports. Avoid moving independent
+  // siblings with no evidence, and keep back edges out of the ranking pass.
+  const next=new Map()
+  for(const e of links)if(!e.feedback && !e.a.field && !e.b.field){
+    if(!next.has(e.a))next.set(e.a,[])
+    next.get(e.a).push(e)
+  }
+  for(let i=rows.length-1;i>=0;i--){
+    const row=rows[i],items=row.items.filter(n=>!n.field)
+    if(items.length<2)continue
+    const aim=new Map(items.map(n=>[n,middle((next.get(n)||[]).map(e=>archPort(e.b,false,e.input)))??centre(n)]))
+    let x=items[0].x
+    for(const n of items.sort((a,b)=>aim.get(a)-aim.get(b))){n.x=x;x+=n.width+26}
+  }
+  const placements=new Map()
+  function add(n,rank,aim){
+    if(!placements.has(rank))placements.set(rank,[])
+    placements.get(rank).push({n,aim})
+  }
+  // Compare each delayed input to the other sources of the same consumer.
+  // The geometry of a receiving slot, not the signature index, determines which
+  // side it approaches from. Set these positions before aligning the first row.
+  const delayed=[]
+  for(const [p,targets] of feeds){
+    const first=targets.reduce((r,e)=>Math.min(r,e.b.rank),Infinity)
+    const edges=targets.filter(e=>e.b.rank===first)
+    if(edges.length&&first>1)delayed.push({p,edges,rank:first-1})
+    else add(p,0,centre(p))
+  }
+  const aimOf=edges=>{
+    const xs=edges.map(e=>archPort(e.b,false,e.input)).sort((a,b)=>a-b)
+    return (xs[0]+xs.at(-1))/2
+  }
+  for(const {p,edges,rank} of delayed.sort((a,b)=>b.rank-a.rank)){
+    const aim=aimOf(edges),fixed=rows[rank].items
+    if(fixed.length===1){
+      const other=fixed[0],shared=next.get(other)?.filter(e=>e.b===edges[0].b)
+      if(shared?.length){
+        const outside=aimOf(shared)-aim
+        if((centre(other)-aim)*outside<0)other.x=aim+Math.sign(outside)*48-other.width/2
+      }
+    }
+    add(p,rank,aim)
+  }
+  for(const item of placements.get(0)||[]){
+    const direct=feeds.get(item.n).filter(e=>e.b.rank===1)
+    if(direct.length)item.aim=aimOf(direct)
+  }
+  for(const [p,origins] of returns)if(origins.length)add(p,p.rank,middle(origins.map(e=>archPort(e.a,true,e.output))))
+  for(const [rank,plan] of placements){
+    const row=rows[rank],fixed=row.items.filter(n=>!n.field || (n.field==='outputs'&&!returns.get(n)?.length))
+    plan.sort((a,b)=>a.aim-b.aim)
+    // Pack simultaneous boundary inputs in receiver order, shifting a crowded
+    // cluster evenly rather than pushing every following input to one side.
+    if(!fixed.length){
+      const packs=[]
+      let x=0
+      for(const item of plan){
+        item.x=x
+        const pack={total:item.aim-x-item.n.width/2,count:1}
+        x+=item.n.width+26
+        while(packs.length && packs.at(-1).mean>pack.total/pack.count){
+          const last=packs.pop();pack.total+=last.total;pack.count+=last.count
+        }
+        pack.mean=pack.total/pack.count;packs.push(pack)
+      }
+      let i=0
+      for(const pack of packs)for(let k=0;k<pack.count;k++){
+        const {n,x}=plan[i++];n.x=x+pack.mean
+      }
+    }else{
+      let left=Math.min(...fixed.map(n=>n.x)),right=Math.max(...fixed.map(n=>n.x+n.width))
+      const mid=(left+right)/2
+      for(const {n,aim} of plan.filter(v=>v.aim<mid).reverse()){
+        n.x=Math.min(left-28-n.width,aim-n.width/2);left=n.x
+      }
+      for(const {n,aim} of plan.filter(v=>v.aim>=mid)){
+        n.x=Math.max(right+28,aim-n.width/2);right=n.x+n.width
+      }
+    }
+    for(const {n} of plan)if(rank!==n.rank){n.rank=rank;row.items.push(n)}
+  }
+  for(const [rank,row] of rows.entries()){
+    row.items=row.items.filter(n=>n.rank===rank)
+    row.height=row.items.reduce((h,n)=>Math.max(h,n.height),0)
+  }
+}
+
+// A horizontal branch is shared only by wires leaving the exact same port.
+// Reserve space for the arrow tips. Disjoint horizontal spans may reuse a row.
+function archTracks(row) {
+  const groups=new Map()
+  for(const segment of row.segments||[]){
+    const {from,to,key}=segment
+    if(!groups.has(key))groups.set(key,{from,lo:from,hi:from,segments:[]})
+    const g=groups.get(key)
+    g.lo=Math.min(g.lo,to);g.hi=Math.max(g.hi,to);g.segments.push(segment)
+  }
+  const bars=[...groups.values()].filter(g=>g.lo!==g.hi)
+  // When two left turns overlap, let the left-hand source turn first. Reverse
+  // the order for right turns so neither bar cuts through the other's stem.
+  bars.sort((a,b)=>{
+    const da=a.lo+a.hi-2*a.from,db=b.lo+b.hi-2*b.from
+    return (da>0)-(db>0)||(da>0?b.from-a.from:a.from-b.from)
+  })
+  const tracks=[]
+  for(const bar of bars){
+    let i=0
+    if(bars.length>256)i=tracks.length
+    else for(let j=0;j<tracks.length;j++)if(tracks[j].some(g=>bar.lo<g.hi+10&&bar.hi>g.lo-10))i=j+1
+    if(!tracks[i])tracks[i]=[]
+    tracks[i].push(bar)
+    for(const segment of bar.segments)segment.edge[segment.property]=i
+    const destinations=new Map(bar.segments.map(s=>[s.to,s]))
+    if(destinations.size<2)continue
+    // Only a genuine branch of a common source receives a junction dot.
+    const forks=[...destinations.keys()].filter(x=>x>bar.lo&&x<bar.hi)
+    if(bar.from>bar.lo&&bar.from<bar.hi&&!destinations.has(bar.from))forks.push(bar.from)
+    for(const x of forks){
+      const segment=destinations.get(x)||bar.segments[0]
+      const edge=segment.edge
+      if(!edge.forks)edge.forks=[]
+      edge.forks.push({x,atEnd:segment.property==='endTrack'})
+    }
+  }
+  row.tracks=tracks.length
+}
+
+function archRoute(nodes,rows,links){
+  const sides={left:[],right:[]}
+  let left=Infinity,right=-Infinity
+  for(const n of nodes){left=Math.min(left,n.x);right=Math.max(right,n.x+n.width)}
+  if(!nodes.length)return {nodes,links,width:0,height:0}
+  // Give long connections a lane on the side of their receiving port. Reuse
+  // the same lane for non-overlapping residuals and identical source ports.
+  const routes=new Map()
+  // When a legacy edge has only module-level evidence, a multi-output
+  // producer does not tell us which output it used. Keep these lines separate.
+  const origin=(e,i)=>`${e.a.id}/${e.output??(e.a.outputs.length===1?0:`unknown-${i}`)}/${!!e.conditional}`
+  for(const [i,e] of links.entries()){
+    e.x1=archPort(e.a,true,e.output);e.x2=archPort(e.b,false,e.input)
+    if(!e.feedback && e.b.rank<=e.a.rank+1)continue
+    const offset=e.x2-(e.b.x+e.b.width/2)
+    const side=e.feedback?'right':offset<0?'left':offset>0?'right':
+      e.x1+e.x2<left+right?'left':'right'
+    const key=`${origin(e,i)}/${side}`
+    if(!routes.has(key))routes.set(key,{side,edges:[],lo:e.a.rank,hi:e.a.rank})
+    const route=routes.get(key)
+    route.lo=Math.min(route.lo,e.b.rank);route.hi=Math.max(route.hi,e.b.rank);route.edges.push(e)
+  }
+  for(const route of [...routes.values()].sort((a,b)=>a.lo-b.lo||a.hi-b.hi)){
+    const lanes=sides[route.side]
+    let i=lanes.length>256?-1:lanes.findIndex(last=>last<route.lo)
+    if(i<0)i=lanes.length
+    lanes[i]=route.hi
+    const x=route.side==='left'?left-22-i*15:right+22+i*15
+    for(const e of route.edges)e.lane=x
+  }
+  const margin=lanes=>lanes.length?30+(lanes.length-1)*15:0
+  const dx=margin(sides.left)-left,width=right-left+margin(sides.left)+margin(sides.right)
+  for(const n of nodes)n.x+=dx
+  // A cycle closing at a first or last rank needs its own outer gutter.
+  const bottom={tracks:0},top=rows.at(-1)
+  const segment=(row,edge,from,to,key,property)=>{
+    if(!row.segments)row.segments=[]
+    row.segments.push({edge,from,to,key,property})
+  }
+  for(const [i,e] of links.entries()){
+    e.x1+=dx;e.x2+=dx
+    const key=origin(e,i)
+    if(e.lane!=null){
+      e.lane+=dx
+      segment(rows[e.b.rank-1]||bottom,e,e.lane,e.x2,`lane/${e.lane}/${key}`,'endTrack')
+    }
+    segment(rows[e.a.rank],e,e.x1,e.lane??e.x2,key,'track')
+  }
+  for(const row of [...rows,bottom])archTracks(row)
+  const gap=row=>row.tracks?44+(row.tracks-1)*14:30
+  let height=top.tracks?gap(top):0
+  for(let r=rows.length-1;r>=0;r--){
+    const row=rows[r]
+    row.top=height
+    for(const n of row.items)n.y=height+(n.field==='inputs'?0:(row.height-n.height)/2)
+    height+=row.height
+    if(r&&rows[r-1].items.length)height+=gap(rows[r-1])
+  }
+  if(bottom.tracks)height+=gap(bottom)
+  bottom.top=height
+  const level=(row,i=0)=>row.top-20-14*i
+  for(const e of links){
+    const bend=level(rows[e.a.rank],e.track),end=level(rows[e.b.rank-1]||bottom,e.endTrack)
+    const via=e.lane!=null?`H${e.lane}V${end}`:''
+    for(const f of e.forks||[])f.y=f.atEnd?end:bend
+    e.path=`M${e.x1} ${e.a.y}V${bend}${via}H${e.x2}V${e.b.y+e.b.height+3}`
+  }
+  return {nodes,links,width,height}
+}
+
+function archArrange(inputs, cards, outputs, links) {
+  const nodes = [...inputs,...cards,...outputs], rows = [], preceding = new Map()
+  for (const link of links) {
+    if (link.feedback) continue
+    if (!preceding.has(link.b)) preceding.set(link.b, [])
+    preceding.get(link.b).push(link.a)
+  }
+  function place(node, rank) {
+    node.rank = rank
+    const row = rows[rank] ||= { items:[], width:0, height:0, tracks:0 }
+    row.width += (row.items.length ? 26 : 0) + node.width
+    row.height = Math.max(row.height,node.height)
+    row.items.push(node)
+  }
+  for (const p of inputs) place(p,0)
+  let floor = inputs.length ? 1 : 0
+  for (const n of cards) {
+    let rank = floor
+    for (const a of preceding.get(n) || []) rank = Math.max(rank,a.rank+1)
+    while (rows[rank]?.items.length >= 3) rank++
+    place(n,rank)
+    while (rows[floor]?.items.length >= 3) floor++
+  }
+  const last = rows.length
+  for (const p of outputs) place(p,last)
+  let width = Math.max(0,...rows.map(row => row.width))
+  // Keep independent input streams in distinct columns when every layer
+  // has a unique column. A merge stays over its direct external input.
+  const streams = new Map(inputs.map((node,i)=>[node,i]))
+  const widths = inputs.map(n=>n.width)
+  let columns = inputs.length === 2 && !links.some(link=>link.feedback)
+  if (columns) for (const n of [...cards,...outputs]) {
+    const parents = preceding.get(n) || []
+    const boundary = parents.filter(p=>p.field==='inputs')
+    const sources = new Set((boundary.length ? boundary : parents).map(p=>streams.get(p)))
+    if (sources.size!==1 || sources.has(undefined)) { columns=false; break }
+    const [column] = sources
+    streams.set(n,column)
+    widths[column] = Math.max(widths[column],n.width)
+  }
+  if (columns) columns = rows.every(row=>new Set(row.items.map(n=>streams.get(n))).size===row.items.length)
+  if (columns && cards.some(node=>node.inside)) {
+    const split=archColumns(nodes,inputs,links,streams,widths)
+    if(split) return split
+  }
+  if (columns) width = widths[0]+widths[1]+48
+  for (const row of rows) {
+    let x = (width - row.width)/2
+    for (const n of row.items) {
+      const col = streams.get(n)
+      n.x = columns ? (col ? widths[0]+48 : 0) + (widths[col]-n.width)/2 : x
+      x += n.width + 26
+    }
+  }
+  archPlaceInputs(rows,inputs,outputs,links)
+  return archRoute(nodes,rows,links)
+}
+
+// Collapse parallel evidence at frame boundaries. Multiple descendants may
+// feed one sibling, but grouping never adds a dependency within a container.
+function archSourceLinks(parent,inputs,outputs,owner,edges) {
+  const links=new Map(), ports=new Map()
+  for(const e of parent?.portEdges||[]){
+    const a=e.from===parent.id?inputs[e.fromPort]:owner.get(e.from)
+    const b=e.to===parent.id?outputs[e.toPort]:owner.get(e.to)
+    if(!a||!b||a===b)continue
+    const key=`${a.id}/${b.id}`
+    const output=a.field?0:e.fromPort, input=b.field?0:e.toPort
+    if(!Number.isSafeInteger(output)||output<0||output>=a.outputs.length ||
+       !Number.isSafeInteger(input)||input<0||input>=b.inputs.length)continue
+    if(!ports.has(key))ports.set(key,new Map())
+    const slots=ports.get(key), point=`${output}/${input}`
+    slots.set(point,{input,output,exact:true,conditional:!!e.conditional && slots.get(point)?.conditional!==false})
+  }
+  function connect(a,b,props,conditional) {
+    if(!a || !b || a===b)return
+    const key=`${a.id}/${b.id}/${props.output??''}/${props.input??''}`
+    const link=links.get(key)
+    const evidence=conditional?{...props,conditional:true}:props
+    if(link) {
+      link.conditional &&= !!conditional
+      link.evidence.push(evidence)
+    } else links.set(key,{a,b,...props,conditional:!!conditional,evidence:[evidence]})
+  }
+  function add(a,b,props,conditional){
+    if(!a||!b||a===b)return
+    const slots=ports.get(`${a.id}/${b.id}`)
+    if(!slots)return connect(a,b,props,conditional)
+    for(const {input,output,exact,conditional:optional} of slots.values()){
+      connect(a,b,{...props,input,output,exact},conditional||optional)
+    }
+  }
+  for(const {a,b,from,to,conditional} of edges)add(a,b,{from,to},conditional)
+  for(const input of [true,false]) {
+    const refs=input?parent?.inRefs:parent?.outRefs
+    const conditions=input?parent?.conditionalInRefs:parent?.conditionalOutRefs
+    const optional=new Set(conditions?.map(([port,id])=>`${port}/${id}`))
+    for(const [port,id] of refs || []) {
+      const conditional=optional.has(`${port}/${id}`)
+      if(input)add(inputs[port],owner.get(id),{output:0,slot:true,to:id},conditional)
+      else add(owner.get(id),outputs[port],{input:0,slot:true,from:id},conditional)
+    }
+  }
+  return [...links.values()]
+}
+
+// Registration order can differ from forward dependencies.
+function archSourceOrder(cards, links) {
+  const next = new Map(cards.map(card=>[card,[]])), pending = new Map(cards.map(card=>[card,0]))
+  for (const {a,b} of links) {
+    next.get(a).push(b)
+    pending.set(b,pending.get(b)+1)
+  }
+  const order = cards.filter(card=>!pending.get(card))
+  for (const card of order) for (const b of next.get(card)) {
+    pending.set(b,pending.get(b)-1)
+    if (!pending.get(b)) order.push(b)
+  }
+  return order.concat(cards.filter(card=>pending.get(card)))
+}
+
+function architectureLayout(record, ix, opened = new Set(), counts=studioCounts(record,ix), scopeId=null, {flow}={}) {
+  const children = new Map(), roots = []
+  for (const c of ix.calls.values()) {
+    const p = ix.calls.get(c.parent)
+    if (!p || (!record.static && p.first >= c.first)) roots.push(c)
+    else {
+      if (!children.has(p)) children.set(p,[])
+      children.get(p).push(c)
+    }
+  }
+  const scope=ix.calls.get(scopeId)
+  if(scope) roots.splice(0,roots.length,scope)
+  const rootOperator=record.static && windowAttentionLabel(roots[0]?.m?.operator)
+  const flatten=scope || (!rootOperator && !roots[0]?.m?.layers && !counts.get(roots[0]?.id)?.layers)
+  const root = roots.length === 1 && children.has(roots[0]) && flatten ? roots[0] : null
+  const layerNumbers = new Map()
+  for (const info of counts.values()) info.layerIds.forEach((id,i)=>layerNumbers.set(id,`${i+1}/${info.layers}`))
+  const outgoing = new Map()
+  for (const edge of record.edges || []) {
+    if (!outgoing.has(edge.from)) outgoing.set(edge.from,[])
+    outgoing.get(edge.from).push(edge)
+  }
+  function frame(parent, list) {
+    const inputs = parent ? archEnds(parent,'inputs',flow) : []
+    const outputs = parent ? archEnds(parent,'outputs',flow) : []
+    const owner = new Map(), explicit = []
+    const cards = list.map(c => {
+      const kids = children.get(c) || []
+      const fused=!kids.length && c.m?.type==='MultiheadAttention' && ((!record.static && !c.m.operator) || c.m.operator?.kind===c.m.type)
+      const metric=counts.get(c.id)
+      let inside=null
+      if (opened.has(c.id)) {
+        if(kids.length) inside=frame(c,kids)
+        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads)
+      }
+      const card = archCard(c,kids.length,inside,metric,fused,flow)
+      if (record.static) card.layerNumber=c.m.layerNumber
+      else if (layerNumbers.has(c.id)) card.layerNumber=layerNumbers.get(c.id)
+      const queue = [c]
+      for (const child of queue) {
+        owner.set(child.id,card)
+        for (const sub of children.get(child) || []) queue.push(sub)
+      }
+      return card
+    })
+    for (const [from,a] of owner) for (const {to,conditional} of outgoing.get(from) || []) {
+      const b = owner.get(to)
+      if (record.static) {
+        if(b && a!==b)explicit.push({a,b,from,to,conditional})
+      } else if (b && a.call.first < b.call.first) explicit.push({a,b,from,to})
+    }
+    if (record.static) {
+      const links=archSourceLinks(parent,inputs,outputs,owner,explicit)
+      const order = archSourceOrder(cards,links.filter(e=>!e.slot))
+      const rank = new Map(order.map((card,i)=>[card,i]))
+      // Reusing a module at multiple sites may close a cycle. Route the
+      // returning edge around the frame rather than inventing another node.
+      for (const edge of links) if (!edge.slot && rank.get(edge.a)>rank.get(edge.b)) edge.feedback=true
+      return archArrange(inputs,order,outputs,links)
+    }
+    return archArrange(inputs,cards,outputs,archLinks(parent,cards,inputs,outputs,explicit))
+  }
+  let scene = frame(root,root ? children.get(root) : roots)
+  if (!root && roots.length===1) {
+    // A model may itself be a leaf operator. Its own boundary slots need
+    // no inferred relation to any other invocation.
+    const c = roots[0], node = scene.nodes[0]
+    const inputs = archEnds(c,'inputs',flow), outputs = archEnds(c,'outputs',flow)
+    const links = record.static ? [] : [
+      ...(c.inputs || []).map((_,input)=>({a:inputs[input],b:node,input,output:0,slot:true})),
+      ...(c.outputs || []).map((_,output)=>({a:node,b:outputs[output],input:0,output,slot:true}))
+    ]
+    scene = archArrange(inputs,[node],outputs,links)
+  }
+  const positions = new Map()
+  function locate(group,x,y) {
+    for (const n of group.nodes) if (!n.field) {
+      positions.set(n.id,{x:x+n.x+n.width/2,y:y+n.y+(n.inside ? n.header/2 : n.height/2),node:n})
+      if (n.inside) locate(n.inside,x+n.x+(n.width-n.inside.width)/2,y+n.y+n.header+4)
+    }
+  }
+  locate(scene,0,0)
+  return {...scene,positions,root,boundary:roots.length===1?roots[0]:null}
+}
+
+function architectureAncestors(ix,selected,root) {
+  const parents=[],seen=new Set([selected])
+  let call=ix.calls.get(selected)
+  while(call) {
+    const parent=ix.calls.get(call.parent)
+    if(!parent || parent===root || seen.has(parent.id))break
+    parents.push(parent.id)
+    seen.add(parent.id)
+    call=parent
+  }
+  return new Set(parents.reverse())
+}
+// atlas-layout-end
+
+
+
+function studioShapeHint(text) {
+  const value=text.trim()
+  if(!value)return undefined
+  const dims=value.split(/\s*[xX×,，]\s*|\s+/u)
+  if(dims.length>16||dims.some(s=>s!=='?'&&!/^(?:0|[1-9][0-9]{0,8})$/.test(s)))return null
+  return dims.map(s=>s==='?'?s:Number(s))
+}
+
+function studioInputRole(call,step){
+  if(call?.m?.operator?.kind!=='MultiheadAttention')return ''
+  return step.inputIndices.map(i=>['Q','K','V'][i]||'').filter(Boolean).join(' / ')
+}
+
+// Keep snapshots keyed by actual calls, including repeated uses of one module.
+function architectureDestination(ix,scopeId,id) {
+  if(!ix.calls.has(id))return null
+  const scope=ix.calls.get(scopeId)
+  if(scopeId!=null && !scope)return null
+  if(scope && scope.id!==id && !architectureAncestors(ix,id,null).has(scope.id))return null
+  return {id,opened:id===scopeId ? new Set() : architectureAncestors(ix,id,scope)}
+}
+
+function architectureReturn(history,level) {
+  const snapshot=history[level]
+  return snapshot ? {...snapshot,history:history.slice(0,level)} : null
+}
+
+function architectureTraceLink(edge,trace) {
+  const {a,b}=edge
+  // Project an exact link onto a collapsed frame only if that evidence exists.
+  return (edge.evidence || [edge]).some(({from,to,input,output,exact:byPort})=>{
+    const left=a.field ? `${a.call.id}:in:${a.port}` : String(from??a.id)
+    const right=b.field ? `${b.call.id}:out:${b.port}` : String(to??b.id)
+    const direct=`${left}/${right}`
+    const exact=`${a.field||output==null?left:left+':'+output}/${b.field||input==null?right:right+':'+input}`
+    return trace.edgeIds.has(exact) || (!byPort && edge.tensorId==null && trace.edgeIds.has(direct))
+  })
+}
+
+// Ports have frame-local ids. Match their actual scene objects so identically
+// numbered ports in another expanded block never inherit the active colour.
+function architectureSelection(group,selected,port,trace,related){
+  const current=new Set(),linked=new Set(),lit=new Set()
+  for(const n of group.nodes){
+    if(n.field){
+      if(port?.scopeId===n.call.id && port.field===n.field && port.index===n.port)current.add(n)
+    }else if(!port && n.id===selected)current.add(n)
+    else if(trace && related?.has(n.id))linked.add(n)
+  }
+  for(const edge of group.links){
+    const match=trace ? architectureTraceLink(edge,trace) : current.has(edge.a)||current.has(edge.b)
+    if(!match)continue
+    lit.add(edge);linked.add(edge.a);linked.add(edge.b)
+  }
+  return {lit,colour:n=>current.has(n)?'selected':linked.has(n)?'linked':undefined}
+}
+
+function createArchitecture(React, api, Formula) {
+  const {createElement:h,useMemo,useState,useRef,useLayoutEffect} = React
+  const t = text => api.t?.(text) || text
+  const at = (x,y) => `translate(${x} ${y})`
+  const text = (x,y,value,cls) => h('text',{x,y,className:cls,textAnchor:'middle'},value)
+  const btn = (name,label,onClick,disabled) => h('button',{type:'button','aria-label':t(name),title:t(name),onClick,disabled},t(label))
+  return function Architecture({record,ix,selected,select,active,locateToken,onSource,onScope,shapes,initialScope=null}) {
+    const [opened,setOpened] = useState(() => new Set())
+    const [history,remember]=useState(()=>{
+      const parents=[]
+      const seen=new Set()
+      for(let cursor=ix.calls.get(initialScope);cursor?.parent&&!seen.has(cursor.id);cursor=ix.calls.get(cursor.parent)){
+        seen.add(cursor.id)
+        const parent=ix.calls.get(cursor.parent)
+        parents.unshift({scopeId:parent?.parent?parent.id:null,opened:new Set(),view:null,input:null})
+      }
+      return parents
+    }), [scopeId,setScope]=useState(initialScope)
+    useLayoutEffect(()=>{onScope?.(scopeId)},[onScope,scopeId])
+    const [input,pickInput]=useState(null)
+    const [portFocus,markPort]=useState(null)
+    const activePort=portFocus?.atSelection===selected ? portFocus : null
+    useLayoutEffect(()=>{if(portFocus && portFocus.atSelection!==selected)markPort(null)},[portFocus,selected])
+    const [table,setTable]=useState(false)
+    const [page,setPage]=useState(0)
+    const [formula,show] = useState(null)
+    const [view,move] = useState({x:0,y:0,z:1})
+    const canvas = useRef(null), drag = useRef(null), focus = useRef(null), run = useRef(record)
+    const located=useRef(null), restore=useRef(null), previousSelection=useRef(selected), previousScene=useRef(null)
+    const arrow = 'arch-'+React.useId().replace(/[^\w-]/g,'')
+    const counts = useMemo(() => studioCounts(record,ix),[record,ix])
+    const flow=useMemo(()=>record.static && ix.graph ? studioShapeFlow(ix.graph,shapes) : null,[record,ix,shapes])
+    const scene = useMemo(() => architectureLayout(record,ix,opened,counts,scopeId,{flow}),[record,ix,opened,counts,scopeId,flow])
+    const scope=ix.calls.get(scopeId), chosen=ix.calls.get(selected)
+    const tableRows=useMemo(()=>table ? [...ix.calls.values()].filter(c=>!scope || c===scope || architectureAncestors(ix,c.id,null).has(scopeId)) : [],[ix,scope,scopeId,table])
+    const candidates=useMemo(()=>{
+      const roots=new Set([scene.boundary?.id,input?.scopeId])
+      if(!scene.boundary) for(const n of scene.nodes)roots.add(n.id)
+      return [...roots].filter(id=>ix.calls.has(id)).map(id=>({id,inputs:traceStudioInput(record,ix,id,null,undefined,flow).inputs}))
+    },[scene,record,ix,input?.scopeId,flow])
+    const seed=useMemo(()=>record.static && input ? studioShapeHint(input.hint||'') : undefined,[record,input])
+    const trace=useMemo(()=>input && ix.calls.has(input.scopeId) ? traceStudioInput(record,ix,input.scopeId,input.index,seed??undefined,flow) : null,[record,ix,input,seed,flow])
+    const related=useMemo(()=>{
+      const ids=new Set(trace?.nodeIds)
+      for(const id of trace?.nodeIds||[])for(const parent of architectureAncestors(ix,id,scene.root))ids.add(parent)
+      return ids
+    },[ix,scene.root,trace])
+    const ancestor=!scene.positions.has(selected) && [...architectureAncestors(ix,selected,scene.root)].reverse().find(id=>scene.positions.has(id))
+    const lastOpen=[...opened].reverse().find(id=>typeof id==='number' && scene.positions.get(id)?.node.inside)
+    const lastGroup=scene.positions.get(lastOpen)?.node
+    useLayoutEffect(()=>{ if(formula && (formula.callId!==selected || !active)) show(null) },[selected,formula,active])
+    const box = () => ({w:canvas.current.clientWidth,h:canvas.current.clientHeight})
+    function fit(all) {
+      const {w,h} = box()
+      if (!w || !h) return
+      const z = Math.max(all ? .00001 : .79,Math.min(1.18,(w-32)/(scene.width||1),(h-30)/(scene.height||1)))
+      move({x:(w-scene.width*z)/2,y:Math.min((h-scene.height*z)/2,h-16-scene.height*z),z})
+    }
+    function center(point) {
+      if (!point) return
+      const {w,h} = box()
+      move(v => {
+        const z = point.node.inside ? Math.max(.62,Math.min(1.18,(h-42)/point.node.height,(w-48)/point.node.width)) : Math.max(.88,Math.min(1.18,v.z))
+        const target = point.node.inside ? Math.min((h-point.node.height*z)/2,h-16-point.node.height*z)+point.node.header*z/2 : h/2
+        return {x:w/2-point.x*z,y:target-point.y*z,z}
+      })
+    }
+    function zoom(factor,x=box().w/2,y=box().h/2) {
+      move(v => {
+        const z = Math.min(4,Math.max(.00001,v.z*factor))
+        return {x:x-(x-v.x)*z/v.z,y:y-(y-v.y)*z/v.z,z}
+      })
+    }
+    function toggle(id, inner=false) {
+      show(null)
+      focus.current = id
+      const next = new Set(opened)
+      const key=inner?`dot:${id}`:id
+      if(inner){next.delete(id);next.add(id)}
+      if (next.has(key)) {
+        next.delete(key)
+        if(!inner){
+          next.delete(`dot:${id}`)
+          const c=ix.calls.get(id)
+          for (const child of ix.calls.values()) {
+            let descendant=child.first>c.first && child.first<(c.end??Infinity)
+            if (record.static) {
+              let parent=ix.calls.get(child.parent)
+              while(parent && parent!==c) parent=ix.calls.get(parent.parent)
+              descendant=parent===c
+            }
+            if(descendant){
+              next.delete(child.id); next.delete(`dot:${child.id}`)
+            }
+          }
+        }
+      } else next.add(key)
+      setOpened(next)
+    }
+    function enter() {
+      if(!chosen || selected===scopeId)return
+      remember([...history,{scopeId,opened,view,input}])
+      setScope(selected);setPage(0);setOpened(new Set());pickInput(null);markPort(null);show(null)
+    }
+    function back(level) {
+      const snapshot=architectureReturn(history,level)
+      if(!snapshot)return
+      restore.current=snapshot.view
+      markPort(snapshot.input?{...snapshot.input,field:'inputs',atSelection:selected}:null)
+      remember(snapshot.history);setScope(snapshot.scopeId);setPage(0);setOpened(snapshot.opened);pickInput(snapshot.input);show(null)
+    }
+    function locate(id=selected) {
+      if(!ix.calls.has(id))return
+      if(scene.positions.has(id))return center(scene.positions.get(id))
+      if(scene.root?.id===id)return fit(true)
+      let destination=architectureDestination(ix,scopeId,id), base=opened
+      // A debugger or tree selection may leave the current subtree.
+      if(!destination) {
+        const level=history.findLastIndex(frame=>architectureDestination(ix,frame.scopeId,id))
+        const frame=architectureReturn(history,level)
+        if(!frame)return
+        remember(frame.history);setScope(frame.scopeId);pickInput(frame.input)
+        base=frame.opened;destination=architectureDestination(ix,frame.scopeId,id)
+      }
+      focus.current=id
+      setOpened(new Set([...base,...destination.opened]))
+    }
+    function jump(id,source=false) {
+      if(!architectureDestination(ix,scopeId,id))return
+      markPort(null)
+      previousSelection.current=id
+      show(null);select(id);locate(id)
+      if(source)onSource?.()
+    }
+    function chooseInput(id,index) {
+      pickInput(index==null ? null : {scopeId:id,index})
+      markPort(index==null?null:{scopeId:id,index,field:'inputs',atSelection:selected})
+      show(null)
+    }
+    useLayoutEffect(() => {
+      if (run.current !== record) {
+        run.current = record
+        located.current = null
+        focus.current = null
+        previousSelection.current=selected
+        restore.current=null
+        remember([]);setScope(null);pickInput(null);markPort(null);setTable(false);setPage(0)
+        setOpened(new Set())
+        show(null)
+      }
+    },[record])
+    useLayoutEffect(() => {
+      if (!active) return
+      const el = canvas.current
+      let previous = box()
+      const target=focus.current
+      focus.current = null
+      function position({w,h}) {
+        const point=scene.positions.get(target)
+        if (record.static && target===scene.root?.id) fit(true)
+        else if (point && (record.static || point.node.inside?.attention)) center(point)
+        else if (scene.height < h * 1.45 && scene.width < w * 1.35) fit(true)
+        else if (point) center(point)
+        else fit(false)
+      }
+      if(restore.current) {
+        move(restore.current);restore.current=null
+      } else if(previous.w && previous.h && previousScene.current!==scene)position(previous)
+      previousScene.current=scene
+      const resize = new ResizeObserver(() => {
+        const {w,h} = box()
+        if (!w || !h) return
+        const dw = w-previous.w, dh = h-previous.h
+        if (!previous.w || !previous.h) {
+          if(record.static)position({w,h})
+          else fit(false)
+        }
+        else if (dw || dh) move(v => {
+          // An input trail can consume another row. Keep a previously fitted
+          // model in view, without overriding a manually panned or zoomed view.
+          const oldWidth=scene.width*v.z,oldHeight=scene.height*v.z
+          if(v.x>=0&&v.y>=0&&v.x+oldWidth<=w-dw+1&&v.y+oldHeight<=h-dh+1){
+            const z=Math.min(v.z,Math.max(.00001,(w-32)/(scene.width||1)),Math.max(.00001,(h-32)/(scene.height||1)))
+            return {x:(w-scene.width*z)/2,y:(h-scene.height*z)/2,z}
+          }
+          return {...v,x:v.x+dw/2,y:v.y+dh/2}
+        })
+        previous = {w,h}
+      })
+      resize.observe(el)
+      function wheel(e) {
+        e.preventDefault()
+        const b = el.getBoundingClientRect()
+        zoom(e.deltaY>0 ? .88 : 1/.88,e.clientX-b.left,e.clientY-b.top)
+      }
+      el.addEventListener('wheel',wheel,{passive:false})
+      return () => { resize.disconnect(); el.removeEventListener('wheel',wheel) }
+    },[scene,active])
+    useLayoutEffect(()=>{
+      if(!active || !ix.calls.has(selected))return
+      if(record.static ? !locateToken || located.current===locateToken : previousSelection.current===selected)return
+      located.current=locateToken
+      previousSelection.current=selected
+      show(null)
+      locate()
+    },[record,ix,active,locateToken,selected,scene.root])
+    function reveal(e) {
+      const el = e.currentTarget
+      if (!el.matches(':focus-visible')) return
+      const r = el.getBoundingClientRect(), b = canvas.current.getBoundingClientRect()
+      const dx = r.left<b.left || r.right>b.right ? b.left+b.width/2-r.left-r.width/2 : 0
+      const dy = r.top<b.top || r.bottom>b.bottom ? b.top+b.height/2-r.top-r.height/2 : 0
+      if (dx || dy) move(v=>({...v,x:v.x+dx,y:v.y+dy}))
+    }
+    const action = (label,fn,props) => ({role:'button',tabIndex:0,'aria-label':label,onClick:fn,onFocus:reveal,
+      onKeyDown:e=>{if (e.key==='Enter'||e.key===' ') { e.preventDefault(); e.stopPropagation(); fn() }},...props})
+    function ends(n,colour) {
+      const label = `${n.name} ${n.shape}`
+      const canTrace=n.field==='inputs' && (n.port<n.call.inputs?.length ||
+        (record.static && !!traceStudioInput(record,ix,n.call.id,null,undefined,flow).inputs[n.port]))
+      const pressed=colour==='selected'
+      return h('g',{key:n.id,className:'arch-end',transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,
+        ...action(`${t(canTrace?'追踪':'选择')}${label}`,()=>{
+          if(pressed)return chooseInput(null,null)
+          if(canTrace)return chooseInput(n.call.id,n.port)
+          pickInput(null);show(null)
+          markPort({scopeId:n.call.id,index:n.port,field:n.field,atSelection:n.call.id});select(n.call.id)
+        },{'aria-pressed':pressed})},
+        h('title',null,`${n.path||n.name} · ${n.shape}`),
+        h('rect',{width:n.width,height:n.height,rx:20}),text(n.width/2,18,n.name,'arch-port-title'),text(n.width/2,35,n.shape,'arch-shape'))
+    }
+    function ports(n,out) {
+      const y = out ? 16 : n.height-8
+      return h('g',{className:'arch-ports'},text(14,y,out?t('出'):t('入'),'arch-port-title'),
+        (out?n.outputs:n.inputs).map((s,i)=>{
+          const x = archPort(n,out,i)-n.x
+          return h('g',{key:i},h('title',null,(out?n.call.outputs:n.call.inputs)?.[i]?.path||s),
+            h('circle',{cx:x,cy:out?0:n.height,r:3}),text(x,y,s,'arch-shape'))
+        }))
+    }
+    function card(n,colour) {
+      if (n.field) return ends(n,colour)
+      const control = !!n.children || n.fused
+      const desc = !control && n.call.m && api.formulaFor?.(n.call.m)
+      const expanded = !!n.inside
+      const y = (n.inside ? n.header/2-2 : n.height/2-2)-n.details.length*9
+      const pick = () => {
+        // Picking the box requests all direct neighbours, including a second
+        // input of a merge. Navigating the trace step list stays on its route.
+        markPort(null);pickInput(null)
+        previousSelection.current=n.id;select(n.id);show(desc && formula?.callId!==n.id ? {callId:n.id} : null)
+      }
+      const open = () => toggle(n.id)
+      const label = `${t(expanded?'收起':'展开')} ${n.name}`
+      const header = n.inside ? n.header : n.height
+      const textX=n.width/2+(n.badgeWidth-(control?32:desc?24:0))/2
+      return h('g',{key:n.id,transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,'data-related':trace?!!colour:undefined,className:'arch-card'},
+        n.inside && h('rect',{className:'arch-frame',width:n.width,height:n.height,rx:16}),
+        h('g',{className:'arch-pick',...action(`${t('选择')} ${n.name}`,pick,{'aria-pressed':colour==='selected','data-containing':!activePort&&n.id===ancestor,'data-alert':!!n.call.alert})},
+          h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,`${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
+          h('rect',{className:'arch-body',width:n.width,height:header,rx:12}),
+          !n.inside && ports(n,true),
+          n.badges.map(([num,kind],i)=>h('g',{key:kind,transform:at(9,header/2+(i-(n.badges.length-1)/2)*25)},
+            h('rect',{className:'arch-pill',x:0,y:-11,width:n.badgeWidth,height:22,rx:7}),
+            text(n.badgeWidth/2,5,`${num?`${num}× `:''}${t(kind)}`,'arch-count'))),
+          text(textX,y+1,n.layerNumber?`${n.type}  ${n.layerNumber}`:n.type,'arch-title'),
+          text(textX,y+18,n.id!==ancestor ? n.caption : record.static ? t('内含选中模块') : `${t('内含当前调用')} #${selected}`,'arch-caption'),
+          n.details.map((value,i)=>h('text',{key:i,x:textX,y:y+36+i*18,className:'arch-detail',textAnchor:'middle'},value)),
+          !n.inside && ports(n,false),
+          !control && desc && text(n.width-18,y+9,'ƒ','arch-fn')),
+        control && h('g',{className:'arch-toggle',transform:at(n.width-33,y-12),...action(label,open,{'aria-expanded':expanded})},
+          h('title',null,label),h('rect',{width:27,height:27,rx:8}),h('path',{d:expanded?'M7 13.5h13':'M7 13.5h13M13.5 7v13'})),
+        n.inside && h('g',{transform:at((n.width-n.inside.width)/2,n.header+4)},draw(n.inside)))
+    }
+    function wireTitle(edge) {
+      if(!record.static)return edge.slot ? t('模型边界') : edge.tensorId!=null ? `Tensor #${edge.tensorId}` : `#${edge.from} → #${edge.to}`
+      const lines=edge.evidence.slice(0,8).map(({from,to,conditional})=>{
+        const a=ix.calls.get(from)?.m.path || edge.a.name
+        const b=ix.calls.get(to)?.m.path || edge.b.name
+        return `${conditional?t('条件依赖')+' · ':''}${a} → ${b}`
+      })
+      if(edge.evidence.length>lines.length)lines.push('…')
+      return lines.join('\n')
+    }
+    function draw(group) {
+      if(group.attention){
+        const id=group.attention.call.id
+        return drawStudioAttention(group.attention,{h,t,action,arrow,current:formula?.callId===id?formula?.leaf?.id:null,
+          onDetail:()=>toggle(id,true),openLeaf:leaf=>{
+            markPort(null);pickInput(null)
+            previousSelection.current=id
+            select(id)
+            show(formula?.callId===id && formula.leaf?.id===leaf.id?null:{callId:id,leaf})
+          }})
+      }
+      const {lit,colour}=architectureSelection(group,selected,activePort,trace,related)
+      // Draw the active route last, including its matching arrowhead.
+      const wires=[[],[]]
+      group.links.forEach((edge,i)=>{
+        const hot=lit.has(edge)
+        wires[Number(hot)].push(h('path',{key:i,className:'arch-link',d:edge.path,markerEnd:`url(#${arrow}${hot?'-lit':''})`,
+          'data-conditional':edge.conditional,'data-lit':hot},h('title',null,wireTitle(edge))))
+        for(const {x,y} of edge.forks||[])wires[Number(hot)].push(h('circle',{key:`fork-${i}-${x}-${y}`,cx:x,cy:y,r:hot?4.6:3.2,
+          className:'arch-head','data-lit':hot,pointerEvents:'none'}))
+      })
+      return h('g',null,...wires,group.nodes.map(n=>card(n,colour(n))))
+    }
+    function callName(id) {
+      const c=ix.calls.get(id)
+      return (c?.m?.path || c?.m?.type || t('模型')) + (record.static?'':` · #${id}`)
+    }
+    function shapeLabel(shape,evidence) {
+      if(!Array.isArray(shape))return t('未知')
+      return (shape.join('×') || t('标量'))+' '+t(({measured:'实测',declared:'声明',recommended:'推荐',inferred:'推导',given:'给定'})[evidence] || '未知')
+    }
+    function inputEvidence(id,i,evidence) {
+      return flow && id===ix.graph.nodes[0]?.id && Array.isArray(shapes?.[i]) ? 'given' : evidence
+    }
+    function shapeTable() {
+      const size=80, pages=Math.ceil(tableRows.length/size), currentPage=Math.min(page,Math.max(0,pages-1))
+      const rows=tableRows.slice(currentPage*size,(currentPage+1)*size)
+      function cell(call,field) {
+        const ports=record.static ? flow?.nodes[call.id]?.[field] : call[field]
+        return h('td',null,ports?.length ? ports.map((p,i)=>h('div',{key:i},
+          h('span',null,record.static ? p.name : p.path),' ',h('code',null,shapeLabel(p.shape,
+            !record.static ? 'measured' : field==='inputs' ? inputEvidence(call.id,i,p.evidence) : p.evidence)))) :
+          t(record.static ? '未知' : ports ? '无张量' : '未采集'))
+      }
+      return h('div',{className:'arch-table'},
+        pages>1 && h('div',{className:'arch-actions'},
+          btn('形状表上一页','上一页',()=>setPage(currentPage-1),!currentPage),`${currentPage+1} / ${pages}`,
+          btn('形状表下一页','下一页',()=>setPage(currentPage+1),currentPage+1===pages)),
+        h('table',{'aria-label':t('模块形状表')},
+          h('thead',null,h('tr',null,[record.static?'模块':'调用','输入','输出'].map(s=>h('th',{key:s,scope:'col'},t(s))))),
+          h('tbody',null,rows.map(c=>h('tr',{key:c.id,'data-selected':selected===c.id},
+            h('th',{scope:'row'},h('button',{type:'button',onClick:()=>jump(c.id)},callName(c.id)),
+              flow?.nodes[c.id]?.conditional && h('span',null,t('条件路径')),
+              onSource && (c.source || c.m?.source) && btn(`${t('查看源码')} ${callName(c.id)}`,'源码',()=>jump(c.id,true))),
+            cell(c,'inputs'),cell(c,'outputs'))))),
+        flow?.gaps.length>0 && h('details',{className:'arch-gaps'},h('summary',null,`${t('全图形状证据不足')} · ${flow.gaps.length}`),
+          flow.gaps.map((gap,i)=>h('div',{key:i},t(gap)))))
+    }
+    function tracePanel() {
+      const options=candidates.flatMap(({id,inputs})=>inputs.map(({name,shape},index)=>({id,index,
+        value:`${id}/${index}`,label:[candidates.length>1 && callName(id),name || `${t('输入')} ${index+1}`,
+          Array.isArray(shape) && shapeLabel(shape,inputEvidence(id,index,inputs[index].evidence))].filter(Boolean).join(' · ')})))
+      return h('div',{className:'arch-flow'},
+        h('div',{className:'arch-actions'},
+          scope && btn('返回上一级','上一级',()=>back(history.length-1)),
+          scope && btn('返回全图','返回全图',()=>back(0)),
+          scope && h('code',{title:callName(scopeId)},callName(scopeId)),
+          btn(record.static?'只看选中模块':'只看选中调用','只看内部',enter,!chosen || scopeId===selected),
+          h('button',{type:'button','aria-expanded':table,onClick:()=>setTable(!table)},t(table?'收起形状表':'形状表')),
+          h('select',{'aria-label':t('追踪输入'),value:input?`${input.scopeId}/${input.index}`:'',disabled:!options.length,
+            onChange:e=>{const item=options.find(o=>o.value===e.target.value);chooseInput(item?.id,item?.index)}},
+            h('option',{value:''},t(options.length?'追踪输入':'无可追踪输入')),
+            options.map(o=>h('option',{key:o.value,value:o.value},o.label))),
+          trace && record.static && !ix.graph?.nodes[0]?.signature && h('input',{className:'arch-shape-hint',type:'text','aria-label':t('给定输入形状'),
+            title:t('按轴顺序填写形状，未知维用 ?。仅作本地推导，不运行模型。'),maxLength:120,placeholder:t('可选形状，如 1×5×8'),
+            value:input.hint||'',onChange:e=>pickInput({...input,hint:e.target.value}),'aria-invalid':seed===null}),
+          trace && seed===null && h('span',{role:'alert'},t('形状应为整数或 ?，用 × 分隔。当前只用源码声明。')),
+          trace && btn('清除输入追踪','清除',()=>chooseInput(null,null)),
+          trace && h('span',{role:'status'},`${trace.steps.length} ${t('步')}`)),
+        trace && h('div',{className:'arch-steps',role:'region','aria-label':t('输入路径与形状变化'),key:`${input.scopeId}/${input.index}`},
+          trace.steps.map((step,i)=>{
+            const id=step.id,c=ix.calls.get(id),name=callName(id)
+            const flags=[studioInputRole(c,step),record.static && step.callIndex>0 && `${t('调用点')} ${step.callIndex+1}`,
+              step.branch && t('分支'),step.merge && t('合并'),step.conditional && t('条件路径')].filter(Boolean)
+            const detail=[name,...flags].join(' · ')
+            return h('div',{key:i,className:'arch-step'},
+              h('button',{type:'button',onClick:()=>jump(id),'aria-current':id===selected?'step':undefined,title:detail},
+                h('strong',null,`${i+1}  ${detail}`),
+                h('span',null,shapeLabel(step.inputShape,seed&&i===0?'given':inputEvidence(id,step.inputIndex,step.inputEvidence)),' → ',shapeLabel(step.outputShape,step.outputEvidence))),
+              onSource && (c?.source || c?.m?.source) && btn(`${t('查看源码')} ${name}`,'源码',()=>jump(id,true)))
+          })),
+        trace?.gaps.length>0 && h('details',{className:'arch-gaps'},h('summary',null,`${t('形状或路径证据不足')} · ${trace.gaps.length}`),trace.gaps.map((gap,i)=>h('div',{key:i},t(gap)))),
+        table && shapeTable())
+    }
+    const current = formula && formula.callId===selected && scene.positions.has(selected) ? ix.calls.get(selected) : null
+    return h('div',{className:'dls-arch',onKeyDown:e=>{if (e.key==='Escape') show(null)}},
+      h('div',{className:'arch-tools'},
+        btn('缩小结构图','−',()=>zoom(.8)),h('span',null,`${Math.round(view.z*100)}%`),btn('放大结构图','＋',()=>zoom(1.25)),
+        btn('适应全部结构',scope?'适应':'全图',()=>fit(true)),btn('居中结构图','居中',()=>fit(false)),
+        btn(record.static?'定位选中模块':'定位选中调用',ancestor?'展开并定位':'定位',()=>locate(),!chosen||selected===scene.root?.id),
+        btn('收起一级','收起一级',()=>toggle(lastOpen,opened.has(`dot:${lastOpen}`)),!lastGroup),
+        btn('收起全部模块','收起全部',()=>{show(null);setOpened(new Set())},!lastGroup&&!current),
+        record.static && h('span',{className:'arch-static'},t('静态源码 · 未执行')),
+        lastGroup && h('code',{className:'arch-location',title:lastGroup.name},lastGroup.name,opened.has(`dot:${lastOpen}`)?'  /  Scaled Dot-Product Attention':'')),
+      tracePanel(),
+      h('div',{className:'arch-area'},
+        h('svg',{className:'arch-svg',ref:canvas,width:'100%',height:'100%',tabIndex:0,'aria-label':t('模型结构图，方向键平移，加减键缩放'),
+          onPointerDown:e=>{
+            if (e.button!==0 || e.target.closest('[role=button]')) return
+            show(null)
+            e.currentTarget.setPointerCapture(e.pointerId)
+            drag.current = [e.clientX-view.x,e.clientY-view.y]
+          },
+          onPointerMove:e=>{if (drag.current) move({...view,x:e.clientX-drag.current[0],y:e.clientY-drag.current[1]})},
+          onLostPointerCapture:()=>{drag.current=null},
+          onKeyDown:e=>{
+            const delta = {ArrowLeft:[48,0],ArrowRight:[-48,0],ArrowUp:[0,48],ArrowDown:[0,-48]}[e.key]
+            if (delta) move(v=>({...v,x:v.x+delta[0],y:v.y+delta[1]}))
+            else if (e.key==='+'||e.key==='=') zoom(1.25)
+            else if (e.key==='-') zoom(.8)
+            else if (e.key==='0') fit(true)
+            else return
+            e.preventDefault()
+          }},
+          h('defs',null,[false,true].map(hot=>h('marker',{key:String(hot),id:arrow+(hot?'-lit':''),
+            markerWidth:hot?13:8,markerHeight:hot?12:8,refX:hot?12:7,refY:hot?6:4,orient:'auto',markerUnits:'userSpaceOnUse'},
+            h('path',{d:hot?'M0 0L13 6L0 12Z':'M0 0L8 4L0 8Z',className:'arch-head','data-lit':hot})))),
+          h('g',{transform:`${at(view.x,view.y)} scale(${view.z})`},draw(scene))),
+        !scene.nodes.length && h('div',{className:'arch-none'},t(record.static?'未识别到模块':'未采集到模块调用')),
+        current && h('div',{className:'arch-formula',role:'region','aria-label':t('数学定义')},
+          h(Formula,{key:`${selected}/${formula.leaf?.id||''}`,module:formula.leaf?.module||current.m,call:current,concept:!!formula.leaf,onClose:()=>show(null)}))),
+      h('div',{className:'arch-key'},h('span',{className:'arch-swatch','data-flow':'selected'},t('当前选中')),
+        h('span',{className:'arch-swatch','data-flow':'linked'},t('关联节点')),
+        h('span',null,t(record.static?'↑ 源码依赖':'↑ 实际传递')),record.static && h('span',null,t('点线箭头 · 条件依赖')),h('span',null,t('┄ 包含子层')),h('span',null,t('虚线箭头 · 数学示意')),h('span',null,t('ƒ 基本算子公式')),h('span',null,t(record.static?'端口按声明和填写值推导 · ? 表示未知维度':'形状来自实测 · 缺少传递证据时留空'))))
+  }
+}
+
+const dlsPyWords = new Set('and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield'.split(' '))
+const dlsPyBuiltins = new Set('abs all any bool bytes callable dict enumerate filter float getattr hasattr int isinstance issubclass len list map max min next object open print property range repr reversed round set slice sorted str sum super tuple type zip Exception ValueError RuntimeError TypeError'.split(' '))
+const dlsPyToken = /#[^\r\n]*|(?:br|rb|fr|rf|[rbfu])?(?:'''|"""|'|")|(?:0x[\da-f_]+|0b[01_]+|0o[0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:e[+-]?[\d_]+)?j?)|[_\p{ID_Start}][_\p{ID_Continue}]*|\s+|./iuy
+const dlsCodePage = 240
+
+// Only carry open triple quotes and escaped line continuations across physical lines.
+function dlsPythonLine(line, quote = '', emit = true) {
+  const parts = []
+  let i = 0, previous = '', decorator = false
+  while (i < line.length) {
+    const from = i
+    let kind = '', token = ''
+    if (!quote) {
+      dlsPyToken.lastIndex = i
+      token = dlsPyToken.exec(line)[0]
+      i += token.length
+      if (token.startsWith('#')) kind = 'comment'
+      else if (/["']$/.test(token)) quote = token.match(/["']+$/)[0]
+      else if (/^\.?\d/.test(token)) kind = 'number'
+      else if (/^[_\p{ID_Start}]/u.test(token)) {
+        if (previous === 'def' || previous === 'class') kind = 'definition'
+        else if (decorator) kind = 'decorator'
+        else if (dlsPyWords.has(token)) kind = 'keyword'
+        else if (['True','False','None'].includes(token)) kind = 'constant'
+        else if (['self','cls'].includes(token)) kind = 'receiver'
+        else if (previous !== '.' && dlsPyBuiltins.has(token)) kind = 'builtin'
+        else if (/^\s*\(/.test(line.slice(i))) kind = 'call'
+        else if (/^[A-Z]/.test(token)) kind = 'type'
+      } else if (token === '@' && !previous) {
+        decorator = true
+        kind = 'decorator'
+      } else if (/[+\-*/%=<>|&^~@:]/.test(token)) kind = 'operator'
+      if (token === '(') decorator = false
+      if (token.trim()) previous = token
+    }
+    if (quote) {
+      kind = 'string'
+      let continued = false
+      while (i < line.length) {
+        if (line.startsWith(quote, i)) {
+          i += quote.length
+          quote = ''
+          break
+        }
+        if (line[i++] === '\\') {
+          if (i === line.length) continued = true
+          else i++
+        }
+      }
+      if (quote.length === 1 && !continued) quote = ''
+    }
+    if (emit) {
+      const text = line.slice(from, i)
+      if (parts.at(-1)?.kind === kind) parts.at(-1).text += text
+      else parts.push({ kind, text })
+    }
+  }
+  return { parts, quote: !line && quote.length === 1 ? '' : quote }
+}
+
+// Keep the original separators for citations. DOM offsets are UTF-16, displayed
+// columns count code points, with a one-based exclusive end boundary.
+function dlsSourceIndex(data, file, sha256) {
+  const full = typeof data?.fullText === 'string'
+  const text = full ? data.fullText : data?.text
+  const first = full ? 1 : data?.startLine
+  if (typeof text !== 'string' || !Number.isSafeInteger(first) || first < 1 || !file || !sha256) throw new Error('缺少可核验的源码或版本信息。')
+  // Compact offsets also bound memory for newline-heavy uploads.
+  const chunks = [new Uint32Array(4096)]
+  let count = 1
+  for (const match of text.matchAll(/\r\n?|\n/g)) {
+    if (count % 4096 === 0) chunks.push(new Uint32Array(4096))
+    chunks.at(-1)[count++ % 4096] = match.index + match[0].length
+  }
+  function offset(n) {
+    const i = n - first
+    return i < count ? chunks[Math.floor(i / 4096)]?.[i % 4096] : undefined
+  }
+  function line(n) {
+    const i = n - first
+    if (!Number.isSafeInteger(n) || i < 0 || i >= count) return undefined
+    return text.slice(offset(n), offset(n + 1)).replace(/[\r\n]+$/, '')
+  }
+  return { file, sha256, text, first, last: first + count - 1, line, offset }
+}
+
+function dlsSourceSnippet(doc, a, b) {
+  if (!a || !b) return null
+  if (a.line > b.line || (a.line === b.line && a.offset > b.offset)) [a, b] = [b, a]
+  const column = p => {
+    const s = doc.line(p.line)
+    if (s == null || !Number.isInteger(p.offset) || p.offset < 0 || p.offset > s.length ||
+        (/[\uD800-\uDBFF]/.test(s[p.offset - 1]) && /[\uDC00-\uDFFF]/.test(s[p.offset]))) return 0
+    let count = 1
+    for (const c of s.slice(0, p.offset)) count++
+    return count
+  }
+  const startColumn = column(a), endColumn = column(b)
+  if (!startColumn || !endColumn) return null
+  const text = doc.text.slice(doc.offset(a.line) + a.offset, doc.offset(b.line) + b.offset)
+  return text ? { file: doc.file, line: a.line, startLine: a.line, endLine: b.line, startColumn, endColumn, text, sha256: doc.sha256 } : null
+}
+
+function dlsLineSelection(doc, anchor, n) {
+  const first = Math.min(anchor, n), last = Math.max(anchor, n)
+  return dlsSourceSnippet(doc, { line: first, offset: 0 }, { line: last, offset: doc.line(last)?.length })
+}
+
+function dlsDomPoint(root, node, offset) {
+  if (!node || !root.contains(node)) return null
+  if (node === root) {
+    const row = root.children[offset]
+    if (row) return { line: Number(row.dataset.line), offset: 0 }
+    return { line: Number(root.lastElementChild.dataset.line), offset: root.lastElementChild.textContent.length }
+  }
+  const row = (node.nodeType === 1 ? node : node.parentElement)?.closest('[data-line]')
+  if (!row || row.parentElement !== root) return null
+  const range = root.ownerDocument.createRange()
+  range.setStart(row, 0)
+  range.setEnd(node, offset)
+  return { line: Number(row.dataset.line), offset: range.toString().length }
+}
+
+function createCodeViewer(React, api) {
+  const { createElement: h, useState, useRef, useMemo, useEffect, useLayoutEffect } = React
+  const t = s => api.t?.(s) || s
+  const button = (label, onClick, props) => h('button', { type: 'button', onClick, ...props }, label)
+  const bar = (...items) => h('div', { className: 'dls-codeview-bar' }, ...items)
+  const title = m => m?.path || m?.type || t('未登记模块')
+
+  function Editor({ doc, target, jump, publish }) {
+    const [page, setPage] = useState(Math.floor((target - doc.first) / dlsCodePage))
+    const [selection, setSelection] = useState(null)
+    const root = useRef(null), viewport = useRef(null), anchor = useRef(null)
+    const first = doc.first + page * dlsCodePage, last = Math.min(doc.last, first + dlsCodePage - 1)
+    const quotes = useMemo(() => [''], [doc])
+    const rows = useMemo(() => {
+      let start = Math.min(page, quotes.length - 1), quote = quotes[start]
+      const result = []
+      let budget = 24000
+      for (let n = doc.first + start * dlsCodePage; n <= last; n++) {
+        const text = doc.line(n), visible = n >= first
+        const highlighted = visible && text.length <= 24000 && budget > 0
+        const parsed = dlsPythonLine(text, quote, highlighted)
+        quote = parsed.quote
+        if ((n + 1 - doc.first) % dlsCodePage === 0) quotes[(n + 1 - doc.first) / dlsCodePage] = quote
+        if (!visible) continue
+        budget -= parsed.parts.length
+        const content = highlighted ? parsed.parts.map(({ text, kind }, i) => kind ? h('span', { key: i, 'data-token': kind }, text) : text) : text
+        result.push(h('div', { key: n, 'data-line': n, 'data-target': n === target,
+          'data-selected': !!selection && n>=selection.startLine && n<=selection.endLine }, text ? content : h('br')))
+      }
+      return result
+    }, [first, last, doc, target, quotes, page, selection?.startLine, selection?.endLine])
+    useLayoutEffect(() => { setPage(Math.floor((target - doc.first) / dlsCodePage)) }, [jump, target, doc])
+    useLayoutEffect(() => {
+      const box = viewport.current, row = root.current.querySelector('[data-target=true]')
+      box.scrollTop = row ? row.offsetTop - box.clientHeight * .35 : 0
+    }, [first, jump, target])
+    function choose(value) {
+      setSelection(value)
+      publish.current?.(value)
+    }
+    function clear() {
+      anchor.current = null
+      const s = root.current.ownerDocument.getSelection()
+      if (s?.anchorNode && root.current.contains(s.anchorNode)) s.removeAllRanges()
+      choose(null)
+    }
+    useEffect(() => {
+      const body = root.current, owner = body.ownerDocument
+      function capture() {
+        const s = owner.getSelection()
+        if (!s || !body.contains(s.anchorNode)) return
+        if (s.isCollapsed) {
+          if (anchor.current == null) choose(null)
+          return
+        }
+        anchor.current = null
+        choose(dlsSourceSnippet(doc, dlsDomPoint(body, s.anchorNode, s.anchorOffset), dlsDomPoint(body, s.focusNode, s.focusOffset)))
+      }
+      owner.addEventListener('selectionchange', capture)
+      return () => owner.removeEventListener('selectionchange', capture)
+    }, [doc])
+    const numbers = []
+    for (let n = first; n <= last; n++) {
+      const selected = selection && n >= selection.startLine && n <= selection.endLine
+      numbers.push(button(String(n), e => {
+        const s = root.current.ownerDocument.getSelection()
+        if (s?.anchorNode && root.current.contains(s.anchorNode)) s.removeAllRanges()
+        if (!e.shiftKey || anchor.current == null) anchor.current = n
+        choose(dlsLineSelection(doc, anchor.current, n))
+      }, { key: n, 'aria-label': `${t('选择第')} ${n} ${t('行')}`, 'aria-pressed': !!selected, 'data-target': n === target }))
+    }
+    return h('div', { className: 'dls-codeview-editor', onKeyDown: e => { if (e.key === 'Escape') clear() } },
+      bar(h('span', null, `L${first}–${last} / ${doc.last}`), doc.last >= doc.first + dlsCodePage && h(React.Fragment, null,
+        button(t('上一页'), () => setPage(page - 1), { disabled: !page }), button(t('下一页'), () => setPage(page + 1), { disabled: last === doc.last })),
+        h('span', { role: 'status' }, selection ? `L${selection.startLine}:${selection.startColumn} → L${selection.endLine}:${selection.endColumn}` : t('拖选文字，或点行号后按 Shift 点另一行')),
+        button(t('取消选择'), clear, { disabled: !selection && anchor.current == null })),
+      h('div', { className: 'dls-codeview-viewport', ref: viewport, tabIndex: 0, 'aria-label': t('已核验源码') },
+        h('div', { className: 'dls-codeview-gutter' }, numbers),
+        h('div', { className: 'dls-codeview-text', ref: root, onPointerDown: e => { if (e.button === 0 && !e.shiftKey) clear() } }, rows)))
+  }
+
+  function VerifiedFile({ record, loc, trusted, jump, publish }) {
+    const [result, show] = useState(null)
+    const request = useRef(0)
+    const hash = record.source?.files?.[loc.file]
+    async function load(file) {
+      const id = ++request.current
+      show({ busy: true })
+      publish.current?.(null)
+      try {
+        const data = file ? await api.localSource(record, loc, file) : await api.source(record, loc.file, loc.line)
+        if (id !== request.current) return
+        const doc = dlsSourceIndex(data, loc.file, hash)
+        if (doc.line(loc.line) == null) throw new Error(t('源码行号不匹配。'))
+        show({ doc })
+      } catch (e) {
+        if (id === request.current) show({ error: String(e.message || e) })
+      }
+    }
+    useLayoutEffect(() => {
+      show(null)
+      if (trusted) load()
+      return () => { request.current++; publish.current?.(null) }
+    }, [record, trusted, loc.file, hash])
+    useLayoutEffect(() => { publish.current?.(null) }, [loc.line])
+    return h(React.Fragment, null,
+      bar(h('code', null, `${loc.file} · L${loc.line}`), result?.doc && h('small', { title: hash }, `✓ SHA-256 ${hash.slice(0, 12)}`),
+        trusted ? button(t('重新核验'), () => load(), { disabled: result?.busy }) : h('label', null, t('选择本地源码，仅在浏览器内核验'),
+          h('input', { type: 'file', accept: '.py', onChange: e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) load(file) } }))),
+      result?.busy && h('progress', { 'aria-label': t('正在核验源码') }),
+      result?.error && h('p', { role: 'alert' }, result.error, ' ', t('请重新核验原始文件。')),
+      result?.doc && (result.doc.line(loc.line) == null ? h('p', { role: 'alert' }, t('源码行号不匹配，请重新核验。')) :
+        h(Editor, { key: loc.line, doc: result.doc, target: loc.line, jump, publish })))
+  }
+
+  return function SourceView({ record, ix, m, call, go, select, trusted, onSelection }) {
+    const [definition, setDefinition] = useState(!!m?.source || !call?.source)
+    const [jump, setJump] = useState(0)
+    const publish = useRef(onSelection)
+    publish.current = onSelection
+    const loc = definition ? m?.source : call?.source
+    const same = x => x && x.file === loc.file && x.line === loc.line
+    const related = useMemo(() => !loc ? [] : [
+      ...(definition ? Array.from(ix.modules.values()).filter(x => same(x.source)).map(x => button(title(x), () => select(x), { key: `m${x.id}` })) : []),
+      ...Array.from(ix.calls.values()).filter(c => same(definition ? c.m?.source : c.source) && !(ix.static && definition)).map(c => button(ix.static ? title(c.m) : `#${c.id} ${title(c.m)}`, () => go(ix.static?c.id:c.first), { key: `c${c.id}`, 'aria-pressed': call?.id === c.id }))
+    ], [ix, definition, loc, call, go, select])
+    return h('section', { className: 'dls-codeview dls-scroll' },
+      bar([true, false].map(d => button(t(d ? '定义行' : '调用位置'), () => { setDefinition(d); setJump(prev => prev + 1) }, { key: String(d), 'aria-pressed': d === definition }))),
+      !loc ? h('p', null, t('当前选区没有对应的项目源码位置')) : h(React.Fragment, null,
+        h(VerifiedFile, { key: `${record.runId}/${trusted}/${loc.file}`, record, loc, trusted, jump, publish }),
+        h('div', { className: 'dls-codeview-related' }, h('strong', null, t(ix.static?'同一行的源码节点':'同一行的模块与调用')), related.length ? related : t('没有匹配的调用'))))
+  }
+}
+
+// 工作区成员可能已经切换到其他工作树。以会话实际目录作匹配，不能只看 sessionIds。
+function studioWorkspaceKey(path) {
+  if (typeof path !== 'string' || !path || /[\0\r\n]/.test(path)) return ''
+  const windows = /^[a-z]:[\\/]/i.test(path)
+  if (!windows && (!path.startsWith('/') || path.startsWith('//'))) return ''
+  const normalized = windows ? path.replaceAll('\\','/').toLowerCase() : path
+  if (normalized.split('/').some(part => part === '..' || part === '.')) return ''
+  return normalized.replace(/\/+$/, '') || '/'
+}
+
+function studioWorkspaceTarget(parent,name) {
+  if (!studioWorkspaceKey(parent) || typeof name !== 'string' || !/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,79}$/u.test(name) ||
+      /[. ]$/.test(name) || /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(name)) return ''
+  const sep = parent.includes('\\') && !parent.startsWith('/') ? '\\' : '/'
+  return parent + (parent.endsWith(sep) ? '' : sep) + name
+}
+
+function studioWsLocal(item) {
+  return item && !item.remote && !item.remoteWorkspace && !item.remoteMachineId && !item.isRemote && !item.machineId
+}
+
+function studioWorkspaceSession(list,registry,id) {
+  const row = list?.byId?.[id]
+  const archived = registry?.archivedSessionIds
+  const projection = list?.projectionsBySession?.[id]?.values
+  if (!studioWsLocal(row) || row.id !== id || !id || row.parentId || row.parentSessionId || row.subagent || row.archived ||
+      archived?.includes?.(id) || archived?.has?.(id) || row.projectionValues?.remoteWorkspace || projection?.remoteWorkspace) return null
+  const directory = row.projectionValues?.workingDirectory ?? projection?.workingDirectory
+  const path = directory?.path ?? row.cwd
+  if (directory?.host || projection?.workingDirectory?.host || (directory && !studioWsLocal(directory)) || !studioWorkspaceKey(path)) return null
+  return {id,path,title:row.displayTitle || row.title || id.slice(-8)}
+}
+
+function studioWorkspaceChoices(registry,list,automatic) {
+  const sessions = new Map()
+  for (const id of list?.ids ?? []) {
+    const session = studioWorkspaceSession(list,registry,id)
+    if (!session) continue
+    const key = studioWorkspaceKey(session.path)
+    if (!sessions.has(key)) sessions.set(key,[])
+    sessions.get(key).push(session)
+  }
+  const choices = []
+  for (const ws of registry?.items ?? []) {
+    const key = studioWorkspaceKey(ws.path)
+    if (!key || !ws.workspaceId || !studioWsLocal(ws)) continue
+    const members = new Set(ws.sessionIds)
+    const rank = s => s.id === automatic ? 0 : members.has(s.id) ? 1 : 2
+    const matches = [...(sessions.get(key) ?? [])].sort((a,b) => rank(a)-rank(b))
+    choices.push({...ws,title:ws.title || ws.path,sessions:matches})
+  }
+  const active = studioWorkspaceSession(list,registry,automatic)
+  let current = active && choices.find(ws => studioWorkspaceKey(ws.path) === studioWorkspaceKey(active.path))
+  if (active && !current) {
+    current = {path:active.path,title:active.path.split(/[\\/]/).filter(Boolean).pop() || active.path,sessions:[active]}
+  }
+  return {choices,current}
+}
+
+function createWorkspaceHome(React,ctx,t) {
+  const h = React.createElement
+  const icons = {
+    folder:'M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v2M3 7v12h16l3-9H6l-3 9',
+    plus:'M5 12h14M12 5v14', next:'M4 12h16m-6-6 6 6-6 6',
+    search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
+    stack:'m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5'
+  }
+  const icon = (name,size=17) => h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',
+    strokeWidth:1.7,strokeLinejoin:'round',strokeLinecap:'round','aria-hidden':true},h('path',{d:icons[name]}))
+  return function WorkspaceHome({registry,list,automatic,enter,offline,createProject,cancel}) {
+    const {choices,current} = React.useMemo(()=>studioWorkspaceChoices(registry,list,automatic),[registry,list,automatic])
+    const [query,search] = React.useState('')
+    const [selected,select] = React.useState({})
+    const [creating,showForm] = React.useState(false)
+    const [parent,setParent] = React.useState('')
+    const [name,setName] = React.useState('')
+    const [busy,wait] = React.useState('')
+    const [error,report] = React.useState('')
+    const [created,setCreated] = React.useState(null)
+    const request = React.useRef(null)
+    const latest = React.useRef(registry)
+    React.useLayoutEffect(()=>{ latest.current=registry },[registry])
+    React.useLayoutEffect(()=>()=>{ request.current=null },[])
+    const loading = list?.phase === 'pending' || registry?.phase === 'pending' || registry?.phase === 'loading'
+    const disabled = Boolean(busy) || loading
+    const target = studioWorkspaceTarget(parent,name)
+    const needle = query.trim().toLowerCase()
+    const visible = choices.filter(ws => [ws.title,ws.path,...ws.sessions.map(s=>s.title)].some(v=>v.toLowerCase().includes(needle)))
+    const chosen = ws => ws.sessions.find(s=>s.id === selected[ws.workspaceId]) ?? ws.sessions[0]
+
+    async function run(label,operation) {
+      if (request.current) return
+      const token = {}
+      request.current=token
+      const check = () => { if (request.current !== token) throw new Error(t('操作已取消')) }
+      report(''); wait(t(label))
+      try { await operation(check) }
+      catch (reason) {
+        if (request.current === token && reason?.name !== 'AbortError') report(String(reason?.message || reason))
+      } finally {
+        if (request.current === token) { request.current=null; wait('') }
+      }
+    }
+    async function bind(path,check,ws,preferred,fresh=false) {
+      check()
+      const registered = ws?.workspaceId ? ws : await ctx.workspaces.create({path})
+      check()
+      const key = studioWorkspaceKey(path)
+      if (!key || !studioWsLocal(registered) || !registered.workspaceId || studioWorkspaceKey(registered.path) !== key)
+        throw new Error(t('登记目录与所选本地路径不一致，请重新选择。'))
+      const snapshot = () => ctx.sessions.list.getSnapshot()
+      const matches = studioWorkspaceChoices({items:[registered],archivedSessionIds:latest.current?.archivedSessionIds},snapshot(),automatic).choices[0]
+      const sessionId = preferred || (!fresh && matches.sessions[0]?.id) || await ctx.uiWorkspace.connectWorkspace(registered.workspaceId)
+      check()
+      const session = studioWorkspaceSession(snapshot(),latest.current,sessionId)
+      if (!session || studioWorkspaceKey(session.path) !== key) throw new Error(t('会话目录已变更或尚未同步，请重新选择工作区。'))
+      return {sessionId,workspace:session.path,workspaceId:registered.workspaceId,title:registered.title || path}
+    }
+    const open = (ws,id,mode) => run('正在连接项目…',async check=>{
+      const binding = await bind(ws.path,check,ws,id)
+      check(); enter(mode ? {...binding,mode} : binding)
+    })
+    const pick = forParent => run('正在选择目录…',async check=>{
+      const path = await ctx.uiWorkspace.pickDirectory()
+      check()
+      if (!path) return
+      if (!studioWorkspaceKey(path)) throw new Error(t('请选择本地绝对路径。'))
+      if (forParent) return setParent(path)
+      const binding = await bind(path,check)
+      check(); enter(binding)
+    })
+    function confirm() {
+      if (!target || disabled) return
+      run(created ? '正在连接新项目…' : '正在创建项目…',async check=>{
+        let result = created
+        if (!result) {
+          const binding = await bind(parent,check)
+          check()
+          result = await createProject(binding.sessionId,name,parent)
+          check()
+          if (studioWorkspaceKey(result.path) !== studioWorkspaceKey(target)) throw new Error(t('创建结果与预览路径不一致，请检查目标目录。'))
+          setCreated(result)
+        }
+        const binding = await bind(result.path,check,null,null,true)
+        check(); enter({...binding,created:result})
+      })
+    }
+    function action(label,onClick,symbol,kind='',locked=disabled) {
+      return h('button',{type:'button',className:`dls-ws-btn ${kind}`,onClick,disabled:locked},symbol && icon(symbol),t(label))
+    }
+    const feedback = h(React.Fragment,null,
+      (busy || loading) && h('div',{className:'dls-ws-status',role:'status'},h('progress',{'aria-label':busy || t('载入工作区')}),busy || t('正在载入工作区…')),
+      error && h('div',{className:'dls-ws-error',role:'alert'},created && t('项目已创建，可以重试连接。'),error))
+    const newProject = () => h('section',{className:'dls-ws-card dls-ws-form'},
+      h('h2',null,t('新建算法项目')),
+      h('div',{className:'dls-ws-line'},h('strong',null,t('父目录')),action(parent?'更换目录':'选择目录',()=>pick(true),'folder','',disabled || !!created)),
+      parent && h('code',null,parent),
+      h('label',null,t('项目名称'),h('input',{autoFocus:true,value:name,placeholder:t('例如 vision-lab'),disabled:disabled || !!created,onChange:e=>setName(e.target.value)})),
+      name && !studioWorkspaceTarget('/',name) && h('small',{role:'alert'},t('用字母、汉字或数字开头，最多 80 个字符。可含空格、点、下划线和短横线。请避开设备名和末尾的点或空格。')),
+      h('div',{className:'dls-ws-preview'},h('strong',null,t('目标目录')),h('code',null,target || t('选择父目录并填写项目名称后可预览完整路径。')),
+        h('p',null,t('请选择 Git 仓库以外的父目录。新目录将初始化本地 Git 仓库，生成 PyTorch 示例模型、配置、测试、说明和研发目录。已有目录不会被覆盖。')),
+        h('code',null,'src/model.py · configs/studio.json · 测试/test_model.py'),
+        h('p',null,t('新会话会预备 algorithm-development 技能草稿，待你检查后手动发送。不会自动提交、安装依赖或训练。'))),
+      feedback,h('div',{className:'dls-ws-actions'},action(created?'重试连接':'确认创建',confirm,created?'next':'plus','dls-ws-primary',!target || disabled),
+        action(created?'返回工作区':'取消',()=>{showForm(false);report('');setCreated(null);setParent('');setName('')},null,'',!!busy)))
+    const row = ws => {
+      const session = chosen(ws)
+      return h('div',{className:'dls-ws-row',key:ws.workspaceId},
+        h('button',{type:'button',className:'dls-ws-link',disabled,onClick:()=>open(ws,session?.id),title:ws.path},icon('folder',20),
+          h('span',null,h('strong',null,ws.title),h('code',null,ws.path)),icon('next')),
+        h('div',{className:'dls-ws-options'},ws.sessions.length ? h('select',{'aria-label':`${ws.title} · ${t('项目会话')}`,disabled,value:session.id,
+          onChange:e=>select({...selected,[ws.workspaceId]:e.target.value})},ws.sessions.map(s=>h('option',{key:s.id,value:s.id},`${s.title} · ${s.id.slice(-8)}`))) : h('small',null,t('连接空白会话')),
+          session && action('诊断历史',()=>open(ws,session.id,'history'),null,'dls-ws-quiet')))
+    }
+    return h('main',{className:'dls-ws-home'},h('div',{className:'dls-ws-content'},
+      h('header',{className:'dls-ws-line'},h('div',{className:'dls-ws-heading'},icon('stack',24),t('深度学习工作台')),
+        cancel && !creating && action('返回当前项目',cancel,null,'dls-ws-quiet',!!busy)),
+      creating ? newProject() : h(React.Fragment,null,
+        h('section',{className:'dls-ws-card dls-ws-hero'},
+          h('h1',null,t('选择项目工作区')),
+          h('p',null,t('打开本地模型项目，自动从源码提取结构。分析只读取文件，不执行项目代码。')),
+          h('div',{className:'dls-ws-actions'},action('打开本地目录',()=>pick(false),'folder','dls-ws-primary'),action('新建项目',()=>{report('');showForm(true)},'plus')),
+          current && h('button',{className:'dls-ws-link dls-ws-current',type:'button',disabled,onClick:()=>open(current,automatic),title:current.path},
+            h('small',null,t('当前项目')),h('span',null,h('strong',null,current.title),h('code',null,current.path)),icon('next',20))),
+        feedback,
+        h('div',{className:'dls-ws-line'},h('h2',null,t('已有工作区'),' · ',visible.length),
+          h('label',{className:'dls-ws-search'},icon('search'),h('input',{type:'search','aria-label':t('搜索工作区'),placeholder:t('搜索项目、路径或会话'),value:query,onChange:e=>search(e.target.value)}))),
+        h('section',{className:'dls-ws-card'},visible.map(row),!visible.length && !loading && h('p',{className:'dls-ws-empty'},
+          registry?.phase === 'error' || registry?.state === 'error' ? t('工作区列表加载失败，请重试或直接打开本地目录。') : needle ? t('未找到匹配的工作区。请尝试其他名称或路径。') : t('暂无本地工作区。打开目录或新建项目后，可从这里再次进入。'))),
+        h('footer',{className:'dls-ws-line'},h('small',null,t('已有诊断记录？可直接离线查看。')),action('离线导入诊断记录',offline,null,'dls-ws-quiet',!!busy)))))
+  }
+}
+
+
+// Source views have no event stream. Never feed a static node into the inference
+// receipt, selection or raw-data grant operations.
+function studioStaticReference(record,node) {
+  if(!record?.static || !node?.m) return null
+  const m=node.m, location=node.source||m.source, sha=record.source.files?.[location?.file]
+  if(!location || typeof sha!=='string') return null
+  const title=`${m.path || m.type} · ${location.file} · L${location.line}`
+  const scope=node.conditional?'条件路径':node.functionalSite?'参数引用':m.external?'外部声明':'源码结构'
+  return {kind:'sourceModule',title,location,runId:record.runId,projectId:record.projectId,
+    text:`${scope} · ${m.type} · ${title}\n文件 SHA-256 ${sha.slice(0,12)}。这是静态源码节点，尚未实测运行路径或张量形状。`}
+}
+
+// Use call membership instead of a common textual prefix. A shared module may
+// have aliases and be called both inside and outside the selected invocation.
+function studioTreeScope(ix,scopeId){
+  const scope=ix.calls.get(scopeId)
+  if(!scope)return null
+  const children=new Map(),members=new Set(),calls=new Set(),queue=[scope]
+  for(const c of ix.calls.values()){
+    if(!children.has(c.parent))children.set(c.parent,[])
+    children.get(c.parent).push(c)
+  }
+  for(const c of queue){
+    if(calls.has(c.id))continue
+    calls.add(c.id);if(c.m)members.add(c.m)
+    for(const child of children.get(c.id)||[])queue.push(child)
+  }
+  return {members,calls,root:scope.m}
+}
+
+function studioDrawingTarget(list,requested,preferDrawing){
+  const pick=id=>list.models.find(m=>m.id===id)?.id
+  return (preferDrawing && pick(list.drawing?.model)) || pick(requested) || list.models[0]?.id || ''
+}
+
+// Reuse the overview drawing language for measured calls. The record supplies
+// identities, dimensions and dependencies. No static arithmetic runs here.
+function studioReplayOverview(record,ix){
+  if(!ix.calls.size||ix.calls.size>10000)return null
+  const nodes=[],flow={nodes:{},gaps:[]},children=new Map()
+  const ports=rows=>(rows||[]).map(t=>({name:t.path,shape:t.shape,evidence:'measured'}))
+  for(const c of ix.calls.values()){
+    if(!children.has(c.parent))children.set(c.parent,[])
+    children.get(c.parent).push(c)
+    const row=flow.nodes[c.id]={inputs:ports(c.inputs),outputs:ports(c.outputs)}
+    nodes.push({id:c.id,parent:c.parent??null,path:c.m?.path||'',type:c.m?.type||'模块',
+      inputs:row.inputs.map(p=>p.name),outputs:row.outputs.map(p=>p.name),source:c.source||c.m?.source})
+  }
+  if(nodes.filter(n=>n.parent==null).length!==1)return null
+  for(const node of nodes){
+    if(!children.has(node.id))continue
+    const calls=children.get(node.id)
+    node.portEdges=observedEdges(ix.calls.get(node.id),calls,msg=>{if(flow.gaps.length<64)flow.gaps.push(msg)})
+    node.inRefs=node.portEdges.filter(e=>e.from===node.id&&e.to!==node.id).map(e=>[e.fromPort,e.to])
+    node.outRefs=node.portEdges.filter(e=>e.to===node.id&&e.from!==node.id).map(e=>[e.toPort,e.from])
+  }
+  return {graph:{id:record.runId,revision:record.runId,name:nodes[0].type,nodes,edges:record.edges},flow}
+}
+
+function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) {
+  const {createElement:h,useState:state,useEffect:effect,useRef:ref}=React
+  const {t}=api
+  const div=(name,...items)=>h('div',{className:`dls-${name}`},...items)
+  const btn=(label,onClick,options)=>h('button',{type:'button',onClick,...options},t(label))
+  const note=message=>h('small',null,t(message))
+  const textOf=e=>String(e?.message || e)
+  const Forward=createForward(React,api)
+  const Overview=createStudioOverview(React,api)
+
+  function DiagramExport({graph,shapes,runId,disabled=false,initialTopic=0}) {
+    const [receipt,saved]=state(null), [pending,wait]=state(false), [error,report]=state('')
+    async function action(){
+      if(pending)return
+      wait(true);report('')
+      try{
+        saved(await api.exportGraph(graph,{shapes,runId,initialTopic}))
+      }catch(e){report(textOf(e))}
+      finally{wait(false)}
+    }
+    return div('diagram-export',btn(runId?'导出含实测形状的图解':'导出图解',action,{disabled:pending||disabled,
+      title:t('在本会话的 .dlstudio 目录另存当前完整图解，保留已有文件')}),
+      pending && h('progress',{'aria-label':t('正在处理结构图')}),
+      receipt?btn('查看已导出文件',async()=>{try{await api.showDiagram(receipt.path)}catch(e){report(textOf(e))}},
+        {title:receipt.path,disabled:pending||disabled}):runId&&note(`本次合成前向 ${runId.slice(0,8)} · 只含形状，不含张量值。`),
+      (receipt||graph.drawing?.topics?.length>0)&&note(`${receipt?'已导出 ':''}全网 + ${receipt?.topics??graph.drawing?.topics.length??0} 个专题`),
+      error&&h('span',{role:'alert'},error))
+  }
+
+  function SourceGraph({view,visible,setReference,shapes,topic,onTopic}) {
+    const {ix,record,graph}=view
+    const [active,setActive]=state(graph.nodes[0].id),[source,code]=state(false)
+    const [tree,toggle]=state(false),[width,resize]=state(210)
+    const [detail,mode]=state(false),[overviewScope,openGroup]=state(null)
+    const trail=React.useMemo(()=>({topic:0,steps:new Map()}),[graph])
+    const [entryScope,openDetail]=state(null)
+    const [locate,focus]=state(0)
+    const [scopeId,setScopeId]=state(null)
+    const current=ix.calls.get(active),m=current?.m
+    const select=id=>{
+      if(!ix.calls.has(id))return
+      setActive(id); setReference(source ? null : studioStaticReference(record,ix.calls.get(id)))
+    }
+    const pick=item=>{
+      select(item.id);focus(n=>n+1)
+      if(detail)return
+      onTopic(0)
+      const call=ix.calls.get(item.id)
+      const scope=graph.nodes.some(n=>n.parent===item.id)?item.id:call?.parent
+      openGroup(scope===graph.nodes[0].id?null:scope??null)
+    }
+    const showDetail=id=>{
+      const scope=id===graph.nodes[0].id?null:id
+      if(id!=null && ix.calls.has(id))setActive(id)
+      openDetail(scope);setScopeId(scope);mode(true);code(false);setReference(null)
+    }
+    const showSource=id=>{if(ix.calls.has(id))setActive(id);code(true);setReference(null)}
+    const location=current?.source||m?.source
+    return div('review',div('bar',btn('模块层级',()=>toggle(!tree),{'aria-pressed':tree}),
+      div('tabs',btn('简图',()=>{code(false);mode(false);setReference(null)},{'aria-pressed':!source&&!detail}),
+        btn('详细数据流',()=>detail?code(false):showDetail(topic?active:overviewScope??graph.nodes[0].id),{'aria-pressed':!source&&detail}),
+        btn('源码',()=>showSource(active),{'aria-pressed':source})),
+      h('small',{className:'dls-position',title:location?.file},location?`#${active} · ${location.file} · L${location.line}`:t('位置未解析'))),
+      h('div',{className:'dls-panes',style:{'--dls-left':width+'px'}},
+        tree && h(Tree,{ix,current:m,select:pick,scopeId:detail?scopeId:overviewScope}),tree && h(Resize,{side:'left',set:resize}),
+        div('center',h('div',{className:'dls-model-stage',hidden:source},
+          detail?h(api.panelBoundary,{key:'detail'},h(Architecture,{record,ix,shapes,initialScope:entryScope,selected:active,select,active:visible&&!source,locateToken:locate,
+            onScope:setScopeId,onSource:()=>{code(true);setReference(null)}})):
+            h(api.panelBoundary,{key:'summary'},h(Overview,{graph,shapes,topic,onTopic,trail,display:graph.drawing,selected:active,
+              active:visible&&!source,scopeId:overviewScope,onScope:openGroup,select,onDetail:showDetail,onSource:showSource}))),
+          source && h(api.panelBoundary,null,h(Source,{record,ix,m,call:current,select:pick,go:select,trusted:true,
+            onSelection:snippet=>setReference(studioCodeReference(record,snippet))})))),
+      div('static-status',h('span',null,t(graph.drawing?'会话重绘 · 未执行模型':'静态分析 · 未执行模型')),h('span',null,`${record.modules.length} ${t('个源码节点')} · ${record.edges.length} ${t('条依赖')}`),
+        h('span',null,current?.conditional?t('条件路径 · 执行情况待实测'):current?.functionalSite?t('通过函数引用参数'):m?.external?`${t('外部声明')} · ${m.external}`:t('需要重绘时，在会话输入 /dlstudio-model-graph 和具体需求。'))))
+  }
+
+  function ProjectModels({visible,setReference,onRecord,onForward,diagnose,forwardBusy,onPending}) {
+    const [catalog,models]=state(null),[view,publish]=state(null),[loading,wait]=state(''),[error,report]=state('')
+    const [python,interpreter]=state(''),[choice,choose]=state(api.binding.model || '')
+    const [manual,advanced]=state(false)
+    const [shapes,fill]=state([]),[observed,latest]=state(null)
+    const [topic,onTopic]=state(0),[incoming,queue]=state(null),[notice,announce]=state('')
+    const [dirty,onDirty]=state(false)
+    const handled=ref(''),checkRef=ref(null)
+    const token=ref(0),started=ref(false)
+    const start=async (requested,scan,preferDrawing=false)=>{
+      if(forwardBusy)return
+      const ticket=++token.current
+      fill([]);latest(null);queue(null);onDirty(false);announce('')
+      const alive=()=>ticket===token.current
+      setReference(null);publish(null);onRecord(null);report('');wait(t('正在扫描 Python 源码…'))
+      try {
+        const list=scan?await api.scan(python.trim()):catalog
+        if(!alive())return
+        models(list)
+        if(preferDrawing || !handled.current)handled.current=list.drawing?.id||''
+        const id=studioDrawingTarget(list,requested,preferDrawing)
+        choose(id||'')
+        if(!id)return
+        wait(t('正在生成模型结构…'))
+        const next=await api.structure(id,python.trim())
+        if(!alive())return
+        const drawing=next.graph.drawing
+        if(drawing){
+          handled.current=drawing.id
+          if(drawing.shapes?.length)fill(drawing.shapes)
+        }
+        onTopic(drawing?.topics?.length?1:0)
+        announce(next.graph.drawingNotice||list.drawingNotice||'')
+        publish(next);onRecord(next.record);advanced(false)
+      } catch(e) { if(alive()){report(textOf(e));advanced(true)} }
+      finally {if(alive())wait('')}
+    }
+    checkRef.current=async()=>{
+      if(!visible||!started.current)return
+      const now=token.current
+      try{
+        const hint=await api.canvasHint()
+        if(now!==token.current||!hint||hint.id===handled.current)return
+        queue(hint)
+      }catch{if(now===token.current)announce(t('未能同步会话重绘，请重新分析。'))}
+    }
+    effect(()=>{
+      if(!visible)return
+      const unsubscribe=api.watchDrawing(()=>checkRef.current?.())
+      if(!started.current){started.current=true;start(choice,true,!choice)}
+      else checkRef.current()
+      return unsubscribe
+    },[visible])
+    effect(()=>{
+      if(!incoming||!visible||forwardBusy||loading||dirty)return
+      if(incoming.id===handled.current){queue(null);return}
+      start(incoming.model,true,true)
+    },[incoming,visible,forwardBusy,loading,dirty])
+    effect(()=>()=>{started.current=false;token.current++},[])
+    const warnings=[...new Set([...(catalog?.warnings||[]),...(view?.graph?.warnings||[])])]
+    return h('section',{className:'dls-project-models',hidden:!visible},
+      div('project-options',
+        h('strong',null,t('源码模型')),view?.graph.nodes[0].framework&&note(view.graph.nodes[0].framework),
+        !!catalog?.models?.length && h('select',{'aria-label':t('选择模型入口'),value:choice,disabled:!!loading||forwardBusy,
+          onChange:e=>start(e.target.value,false)},catalog.models.map(x=>h('option',{key:x.id,value:x.id},`${x.name}   ·   ${x.file}  L${x.line}`))),
+        catalog && note(`${catalog.models.length} 个候选 · ${catalog.scanned} 个文件`),
+        btn('重新分析',()=>start(choice,true),{disabled:!!loading||forwardBusy}),
+        btn('解析设置',()=>advanced(!manual),{'aria-expanded':manual,disabled:forwardBusy}),
+        view&&h(DiagramExport,{key:JSON.stringify([view.graph.revision,view.graph.drawing?.id,shapes,topic]),graph:view.graph,shapes,initialTopic:topic,disabled:forwardBusy||!!incoming})),
+      incoming && dirty && div('drawing-notice',t('会话图解已更新。当前输入尚未保存。'),
+        btn('载入新图解',()=>start(incoming.model,true,true),{disabled:forwardBusy||!!loading})),
+      notice && h('div',{className:'dls-drawing-notice',role:'status'},notice),
+      h('section',{className:'dls-analysis-settings',hidden:!manual,'aria-label':t('本地解析设置')},
+        div('project-options',h('label',null,t('静态分析解释器（自动查找失败时填写）'),
+          h('input',{type:'text',value:python,placeholder:t('项目外的 Python 解释器'),onChange:e=>interpreter(e.target.value),disabled:!!loading||forwardBusy})),
+          note('默认只读分析源码，不执行项目。更换解释器后点“重新分析”。')),
+        view&&observed&&h(DiagramExport,{key:observed,graph:view.graph,runId:observed,disabled:forwardBusy}),
+        h('p',null,t('需要补画或复核时，在会话中输入 '),h('code',null,'/dlstudio-model-graph'),t('，再说明希望展开的模块和输入。'))),
+      view && h(api.panelBoundary,{key:`inputs-${view.graph.revision}`},h(Forward,{graph:view.graph,visible,python,onShapes:fill,onDirty,
+        suppliedShapes:view.graph.drawing?.shapes,displayId:view.graph.drawing?.id,
+        onInvalidate:latest,onPending,onRecord:record=>{if(record.status!=='failed')latest(record.runId);onForward(record,view.graph)}})),
+      warnings.length>0 && h('details',{className:'dls-scan-warnings'},h('summary',null,`${t('分析范围与提示')} · ${warnings.length}`),
+        warnings.slice(0,25).map((msg,i)=>h('p',{key:i},msg))),
+      loading && div('scan-result',h('progress',{'aria-label':loading}),h('strong',null,loading),note('只读分析，不加载模型或权重。')),
+      !loading&&!view && div('scan-result',h('strong',null,error || t('未找到可识别的模型定义')),
+        note(error?'检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。':'请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。'),
+        div('tools',btn('切换工作区',api.goHome),btn('打开诊断',diagnose))),
+      view && h(SourceGraph,{key:`graph-${view.graph.drawing?.id||view.graph.revision}`,view,visible,setReference,shapes,topic,onTopic}))
+  }
+
+  return {ProjectModels,DiagramExport}
+}
+
+
+const forwardShape = dims => dims ? `[${dims.map(n=>n??'?').join(', ')}]` : ''
+const forwardKinds = port => {
+  const kind=studioPortKind(port)
+  const kinds=kind==='unknown'?['tensor','bool','scalar']:[kind]
+  return port.optional && port.default==null ? ['none',...kinds] : kinds
+}
+const forwardTypes={tensor:'张量',bool:'布尔值',scalar:'数值',none:'不传张量（None）'}
+const forwardUnknown=axis=>axis==null || axis==='?'
+function forwardTemplate(port,rows,i){
+  if(!forwardKinds(port).includes('tensor'))return {shape:''}
+  const fixed=studioPortShape(port,rows)
+  const preferred=port.recommendedShape || port.example
+  // 未知轴使用独立符号，只有明确采纳后才参与绑定。未知秩仅展示可改写的示例布局。
+  const dims=(fixed || preferred || ['B','D']).map((axis,j)=>{
+    if(!forwardUnknown(axis))return axis
+    return preferred?.length===fixed?.length && !forwardUnknown(preferred?.[j])?preferred[j]:`D${i+1}_${j+1}`
+  })
+  const shape=forwardShape(dims)
+  return {shape,suggestedShape:!fixed || fixed.some(forwardUnknown)?shape:null}
+}
+function studioForwardRows(ports,suppliedShapes){
+  const rows=ports.map((port,i)=>{
+    const supplied=Array.isArray(suppliedShapes?.[i])
+    const suggestedDtype=port.dtype?null:port.recommendedDtype || null
+    return {name:port.name,kind:supplied?'tensor':forwardKinds(port)[0],dtype:port.dtype || suggestedDtype || 'float32',suggestedDtype,fill:'zeros',
+      value:typeof port.default==='boolean'?port.default:typeof port.default==='number'?String(port.default):''}
+  })
+  return rows.map((row,i)=>({...row,...(Array.isArray(suppliedShapes?.[i])?
+    {shape:forwardShape(suppliedShapes[i]),supplied:true}:forwardTemplate(ports[i],rows,i))}))
+}
+function studioForwardEdit(ports,rows,i,patch){
+  const next=rows.map((row,j)=>i===j?{...row,...patch}:row)
+  if('shape' in patch)Object.assign(next[i],{suggestedShape:null,supplied:false,edited:true})
+  if('dtype' in patch)next[i].suggestedDtype=null
+  for(const [j,port] of ports.entries()){
+    if(port.whenNone && !next[j].edited && !next[j].supplied && studioPortShape(port,rows)!==studioPortShape(port,next))
+      next[j]={...next[j],...forwardTemplate(port,next,j)}
+  }
+  return next
+}
+function studioForwardSummary(port,row,concrete,t=s=>s){
+  const off=row.kind==='none',kind=off?forwardKinds(port)[1]:row.kind
+  const parts=[row.name,off && 'None →',t(forwardTypes[kind])]
+  if(kind==='tensor'){
+    parts.push(row.dtype,forwardShape(concrete) || row.shape || t('待填写'))
+    if(row.suggestedShape || row.suggestedDtype)parts.push(t('建议待确认'))
+    if(row.supplied)parts.push(t('会话'))
+    const hint=off && port.recommendation?.split('。',1)[0]
+    if(hint && hint.length<=24)parts.push(`· ${hint}`)
+  }else if(!off && row.value!=='')parts.push(String(row.value))
+  return parts.filter(Boolean).join(' ')
+}
+function studioForwardGate(preview,trust){
+  return preview?.allowed===true && typeof preview.ticket==='string' && !!preview.ticket &&
+    (preview.partial===false || (preview.partial===true && trust===true))
+}
+function createForward(React,api){
+  const {createElement:h,useEffect,useMemo,useRef,useState}=React
+  const {t}=api
+  const button=(label,onClick,props)=>h('button',{type:'button',onClick,...props},t(label))
+  const note=text=>h('small',null,text)
+  const field=(label,value,change,props)=>h('label',null,t(label),h('input',{value,onChange:e=>change(e.target.value),autoComplete:'off',...props}))
+  const select=(label,value,options,change)=>h('label',null,t(label),h('select',{value,onChange:e=>change(e.target.value)},
+    ...options.map(([key,text])=>h('option',{key,value:key},t(text)))))
+  const formatSource=s=>s?.file?`${s.file} · L${s.line}`:typeof s==='string'?s:''
+  const showError=e=>String(e?.message || e)
+
+  function Editor({graph,visible,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes}){
+    const {entry,inputs:ports}=signature
+    const [rows,setRows]=useState(()=>studioForwardRows(ports,suppliedShapes))
+    // 会话形状已通过静态校验。缺少运行参数或超过合成预算时仍可用于图解。
+    const [initialShapes,retain]=useState(()=>suppliedShapes || [])
+    const [params,setParams]=useState(()=>Object.fromEntries((entry.required||[]).map(k=>[k,''])))
+    const [bindings,setBindings]=useState(''),[path,setPath]=useState(python || '')
+    const [open,expand]=useState(false),[preview,show]=useState(null),[trust,accept]=useState(false)
+    const [pending,wait]=useState(''),[error,report]=useState(''),[status,say]=useState('')
+    const request=useRef(null),resultPanel=useRef(null)
+    const validPath=/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(path.trim()) && !/[\x00-\x1f]/.test(path)
+    const resolved=useMemo(()=>{
+      try{return resolveStudioDraft(signature,rows,bindings,params)}catch(e){return {error:showError(e)}}
+    },[signature,rows,bindings,params])
+    const shapes=JSON.stringify(resolved.inputs?.map(row=>row.shape??null) || initialShapes)
+    useEffect(()=>{onShapes(previous=>JSON.stringify(previous)===shapes?previous:JSON.parse(shapes))},[shapes,onShapes])
+    useEffect(()=>()=>{request.current=null;onPending(false)},[onPending])
+    useEffect(()=>{
+      if(!visible){
+        show(null);accept(false)
+        if(request.current && !request.current.run)request.current.ignore=true
+      }
+    },[visible])
+    useEffect(()=>{if(visible && (preview || error))resultPanel.current?.scrollIntoView({block:'nearest'})},[preview,error,visible])
+    function reset(){show(null);accept(false);report('');say('')}
+    function change(set,value){reset();onInvalidate(null);onDirty?.(true);set(value)}
+    function edit(i,patch){
+      if('kind' in patch || 'shape' in patch)retain([])
+      change(setRows,studioForwardEdit(ports,rows,i,patch))
+    }
+    async function submit(run){
+      if(!visible || request.current || resolved.error || !validPath || (run && !studioForwardGate(preview,trust)))return
+      const token=request.current={run}
+      onPending(true);onInvalidate(null);reset();wait(run?'正在执行一次前向…':'正在预检…')
+      try{
+        if(!run){
+          const result=await api.quickPreview({model:graph.id,revision:graph.revision,python:path.trim(),inputs:resolved.inputs,params:resolved.params})
+          if(request.current===token && !token.ignore && !token.cancelling)show(result)
+          return
+        }
+        const record=await api.quickRun(preview.ticket,preview.partial && trust)
+        if(request.current!==token||token.cancelling)return
+        if(record.status==='completed')say('前向完成')
+        else report(record.error || t('前向未完成，请查看调用记录并修正输入'))
+        if(record.status==='completed' || record.events?.length)onRecord(record)
+      }catch(e){if(request.current===token){if(token.cancelling)say('已取消');else report(showError(e))}}
+      finally{if(request.current===token){request.current=null;wait('');onPending(false)}}
+    }
+    async function cancel(){
+      const token=request.current
+      if(!token || token.cancelling)return
+      token.cancelling=true;wait('正在取消…')
+      try{
+        const result=await api.cancel()
+        if(request.current===token && !result?.cancellationRequested){token.cancelling=false;wait('正在核对结果…')}
+      }catch(e){if(request.current===token){token.cancelling=false;report(showError(e));wait('等待任务结束…')}}
+    }
+    function portEditor(port,i){
+      const row=rows[i], kinds=forwardKinds(port), dims=studioPortShape(port,rows)
+      const constraints=Object.entries(port.divisible || {}).map(([axis,n])=>`第 ${Number(axis)+1} 轴须能被 ${n} 整除`)
+      const tensor=kinds.includes('tensor'), pendingAdvice=row.suggestedShape || row.suggestedDtype
+      const source=[formatSource(port.source),Array.isArray(port.evidence)?port.evidence.join(' · '):port.evidence,port.recommendation].filter(Boolean).join(' · ')
+      const suggestion=tensor && forwardTemplate(port,rows,i).suggestedShape
+      return h('div',{key:port.name,className:'dls-forward-port'},
+        h('div',null,h('strong',null,port.name),port.optional && note(t(kinds.includes('none')?'可选 · 默认 None':'可选')),port.keywordOnly && note(t('仅限关键字参数')),
+          note(t(studioPortKind(port)==='unknown'?'建议张量，可更改类型':forwardTypes[studioPortKind(port)])),
+          dims && h('code',null,forwardShape(dims)),suggestion && note(`${t(dims?'建议补全':'建议形状')} ${suggestion}`),
+          tensor && !dims && !port.recommendedShape && !port.example && note(t('秩未知，请按实际轴数修改')),
+          row.supplied && row.kind==='tensor' && note(t('会话指定形状')),
+          port.whenNone && note(`${port.whenNone.param}=None 时 ${forwardShape(port.whenNone.shape)}`),
+          constraints.length>0 && note(constraints.join(' · '))),
+        source && note(source),
+        h('div',null,kinds.length>1 && select('类型',row.kind,kinds.map(k=>[k,forwardTypes[k]]),kind=>edit(i,{kind,value:kind==='bool'?false:''})),
+          row.kind==='none' && tensor && button(`${t('启用张量')} ${row.dtype} ${row.shape}`,()=>edit(i,{kind:'tensor'})),
+          row.kind==='tensor' && field('形状',row.shape,shape=>edit(i,{shape}),{className:'dls-forward-shape',placeholder:t('请填写各轴尺寸'),maxLength:512}),
+          row.kind==='tensor' && select('数据类型',row.dtype,Object.keys(studioDtypes).map(k=>[k,k]),dtype=>edit(i,{dtype,fill:row.fill==='randn' && !dtype.includes('float')?'zeros':row.fill})),
+          row.kind==='tensor' && select('填充',row.fill,[['zeros','全零'],['ones','全一'],...(row.dtype.includes('float')?[['randn','标准正态']]:[])],fill=>edit(i,{fill})),
+          row.kind==='tensor' && pendingAdvice && button(row.suggestedShape?(row.suggestedDtype?'确认形状和数据类型建议':'确认形状建议'):'确认数据类型建议',()=>edit(i,{suggestedShape:null,suggestedDtype:null})),
+          row.kind==='bool' && select('布尔值',String(row.value),[['','请选择'],['true','True'],['false','False']],v=>edit(i,{value:v===''?'':v==='true'})),
+          row.kind==='scalar' && field('数值',row.value,value=>edit(i,{value})),
+          row.kind==='tensor' && Array.isArray(port.example) && button(`使用示例 ${forwardShape(port.example)}`,()=>edit(i,{shape:forwardShape(port.example)}))))
+    }
+    const summary=rows.map((row,i)=>h('code',{key:row.name,title:[ports[i].recommendation,ports[i].evidence,formatSource(ports[i].source)].filter(Boolean).join(' · ')},
+      studioForwardSummary(ports[i],row,resolved.inputs?.[i]?.shape,t)))
+    return h('section',{className:'dls-forward'},
+      h('button',{type:'button',className:'dls-forward-line','aria-expanded':open,disabled:!!pending,onClick:()=>expand(!open)},
+        h('strong',null,t('入口输入')),h('span',{className:'dls-forward-summary'},summary.length?summary:t('未解析输入')),
+        h('span',null,t(pending || (open?'收起':status || (error?'查看错误':preview?'查看预检':'填写并预检'))),open?' ▴':' ▾')),
+      open && h('div',{className:'dls-forward-body'},
+        note([entry.name,entry.preset?.name,formatSource(entry),entry.reason].filter(Boolean).join(' · ')),
+        ...(signature.warnings || []).map((text,i)=>h('p',{key:i},text)),
+        h('fieldset',{disabled:!!pending},...ports.map(portEditor),
+          h('div',null,field('维度绑定',bindings,value=>{retain([]);change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048}),note(t('可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。'))),
+          ...Object.keys(params).map(key=>h('div',{key},field(key,params[key],v=>change(setParams,{...params,[key]:v}),{placeholder:t('构造参数，整数或 true / false')}))),
+          h('div',null,field('项目外 PyTorch 解释器',path,v=>change(setPath,v),{placeholder:t('Python 可执行文件的绝对路径'),className:'dls-forward-path'}))),
+        (resolved.error || !validPath) && note(resolved.error || t('请填写项目外 Python 解释器的绝对路径。')),
+        preview && h('div',{className:'dls-forward-preview',ref:resultPanel},h('strong',null,t('预检结果 · 尚未执行')),h('pre',null,preview.summary),
+          preview.partial && h('p',null,t('仅部分保护。项目代码可能访问网络或读写文件。仅完全访问会话可对可信入口逐次确认。')),
+          !preview.allowed && h('p',{role:'alert'},t('当前权限或保护条件不允许运行。')),
+          preview.partial && preview.allowed && h('label',null,h('input',{type:'checkbox',checked:trust,onChange:e=>accept(e.target.checked)}),t('我信任这个入口，愿意承担本次运行的网络和文件风险'))),
+        error && h('p',{role:'alert',ref:resultPanel},error),
+        h('div',{className:'dls-forward-actions'},pending?h('progress',{'aria-label':t(pending)}):button('预检输入',()=>submit(false),{disabled:!!resolved.error || !validPath}),
+          pending?button('取消',cancel):preview && button('确认运行一次前向',()=>submit(true),{className:'dls-primary',disabled:!studioForwardGate(preview,trust)}),
+          note(t(pending || status || 'CPU 单线程 · 种子 17 · 合成输入最多 64 MiB · 限时 120 秒')))))
+  }
+  return function Forward(props){
+    const {graph,displayId}=props, signature=graph?.nodes?.[0]?.signature
+    if(!signature?.entry || !Array.isArray(signature.inputs))return h('div',{className:'dls-forward'},note(t('未解析到入口签名，请重新扫描或使用诊断配置。')))
+    return h(Editor,{...props,signature,key:JSON.stringify([graph.id,graph.revision,displayId])})
+  }
+}
+
+// Only the bridge reads bytes. Each document must match the host's SHA-256.
+async function dlsExperimentExcerpts(index, checkedRead, signal) {
+  const roots = {plan:'实验资料/', experiment:'报告/实验/', engineering:'报告/工程/', spec:'specs/'}
+  if (!Array.isArray(index?.items) || index.items.length > 64) throw new Error('实验资料索引无效。')
+  const items = []
+  for (const row of index.items) {
+    signal.throwIfAborted()
+    if (!Object.hasOwn(roots, row.kind) || !row.path.startsWith(roots[row.kind]) || !/\.md$/i.test(row.path) ||
+        row.path.split('/').some(part => !part || /^[.~]|[:\\\x00-\x1f]|模板|template|\.env|凭据|密码|密钥|原始数据|credential|secret|password|token/i.test(part))) throw new Error('实验资料路径无效。')
+    if (!row.line) { items.push(row); continue }
+    try {
+      const text = await checkedRead(row)
+      const source = text.split(/\r?\n/)[row.line - 1]
+      if (!source || !Number.isInteger(row.end) || row.end < 1 || row.end > source.length) throw new Error()
+      const quote = source.slice(0,row.end).trim()
+      const clipped=row.end<source.trimEnd().length || Array.from(quote).length>160
+      items.push({...row, excerpt:Array.from(quote).slice(0,160).join(''),clipped})
+    } catch {
+      signal.throwIfAborted()
+      items.push({...row, stale:true})
+    }
+  }
+  signal.throwIfAborted()
+  return {items,partial:index.partial}
+}
+
+function registerExperimentTabs(React, ctx, t, css, tabs, workspaceSession = studioWorkspaceSession, bridge = studioBridge) {
+  const h = React.createElement
+  const name = 'sidebar.right.pane.tab'
+  // The client ships a single stylesheet. Only mount this component's rules
+  // inside the native page, including when the studio itself is closed.
+  const styles = css.match(/\/\* dls-experiment-start \*\/([\s\S]*?)\/\* dls-experiment-end \*\//)?.[1] || ''
+  const Experiments = createExperiments(React, t)
+  const pages = [['plans', '实验计划'], ['reports', '报告与结论']]
+  for (const [index, [page, label]] of pages.entries()) {
+    const kind = `dlstudio-${page}`, id = `deep-learning-studio/${page}`
+    const title = () => t(label)
+    function Body({sessionId, useSessions, useWorkspaces, useTabInfo}) {
+      const {tab} = useTabInfo()
+      const registry = useWorkspaces(state => state)
+      const workspace = useSessions(list => workspaceSession(list, registry, sessionId)?.path)
+      const mounted = React.useSyncExternalStore(tabs.subscribe, tabs.mounted)
+      if (!tab.visible || tab.signal.aborted || mounted !== sessionId) return null
+      if (!workspace) return h('p', {role:'status'}, t('请在本地项目会话中查看实验资料。'))
+      const binding = {sessionId, workspace}
+      return h('div', {className:'dls-exp-page'}, h('style', null, styles), h(Experiments, {
+        key:JSON.stringify([sessionId, workspace, tab.id, tab.navigation.revision]),
+        page, tab,
+        load:signal => bridge(ctx, binding, signal, t).experiments(),
+        openFile:(path,line) => tabs.openFile(sessionId, workspace, path, line, tab),
+      }))
+    }
+    ctx.inject(['sidebarRightTabs','slots'], scope => {
+      const registry = scope.get('sidebarRightTabs')
+      if (registry.get(kind)) return
+      scope.effect(() => registry.register({id, kind, title, guide:[{id:page, order:80+index, title}]}))
+      scope.slots.inject(name, () => scope.slots.register({name, key:id}, Body))
+    })
+  }
+}
+
+function createExperiments(React,t) {
+  const h = React.createElement
+  const types = {plan:'实验计划',spec:'规范计划',experiment:'实验报告',engineering:'工程报告'}
+  const sections = {conclusion:'结论原文',summary:'原文摘要',progress:'进度'}
+  return function Experiments({page,tab,load,openFile}) {
+    const [result,setResult] = React.useState(null)
+    const [revision,refresh] = React.useState(0)
+    const [query,setQuery] = React.useState('')
+    const [problem,setProblem] = React.useState('')
+    React.useEffect(() => {
+      const request = new AbortController()
+      const signal = AbortSignal.any([request.signal, tab.signal])
+      setResult(null)
+      setProblem('')
+      Promise.resolve().then(() => { signal.throwIfAborted(); return load(signal) }).then(data => {
+        if (!signal.aborted) setResult(data)
+      }, () => { if (!signal.aborted) setResult({failed:true}) })
+      return () => request.abort()
+    }, [revision,tab.signal])
+    React.useEffect(() => tab.actions.bindCommands({refresh:() => refresh(v=>v+1)}), [tab.actions])
+    async function open(row,line) {
+      setProblem('')
+      try {
+        if (await openFile(row.path,line) === false) throw new Error()
+      } catch { setProblem(t('无法打开原文，请检查会话和文件位置后刷新。')) }
+    }
+    const plans = page === 'plans', kinds = plans ? ['plan','spec'] : ['experiment','engineering']
+    const rows = result?.items || []
+    const key = query.trim().toLowerCase()
+    const groups = kinds.map(kind => rows.filter(r => r.kind === kind &&
+      (!key || [r.topic,r.title,r.path,r.excerpt].some(value => value?.toLowerCase().includes(key)))))
+    const count = groups.flat().length
+    const card = row => {
+      const related = rows.filter(other => other.topic === row.topic && other.path !== row.path &&
+        ['plan','experiment'].includes(row.kind) && ['plan','experiment'].includes(other.kind))
+      const locate = (target,line,label,cls) => h('button',{type:'button',className:cls,key:target.path+cls,
+        title:target.path+(line ? ` · L${line}` : ''),onClick:()=>open(target,line)},label)
+      return h('article',{key:row.path},
+        row.topic !== row.title && h('div',{className:'dls-exp-topic'},row.topic),
+        locate(row,row.stale ? undefined : row.titleLine,row.title,'dls-exp-title'),
+        row.stale ? h('p',{role:'status'},t('文件已变化或不可读，请刷新后核对原文。')) : row.excerpt &&
+          h('div',{className:'dls-exp-quote','data-kind':row.section},
+            locate(row,row.line,`${t(sections[row.section])}  ·  L${row.line}`,'dls-exp-line'),
+            h('div',null,row.excerpt,row.clipped ? t('…（摘录未完，点此行号核对原文）') : null)),
+        !plans && !row.stale && row.section!=='conclusion' && h('p',null,t('未找到单列结论，可打开原文核对。')),
+        locate(row,undefined,row.path,'dls-exp-path'),
+        related.length > 0 && h('div',{className:'dls-exp-related'},...related.map(other =>
+          locate(other,other.stale ? undefined : other.titleLine,`${t(types[other.kind])}  ·  ${other.path.split('/').at(-1)}`,'dls-exp-link'))))
+    }
+    return h('section',{className:'dls-experiments','aria-label':t(plans ? '实验计划' : '报告与结论')},
+      h('div',{className:'dls-exp-tools'},
+        h('input',{type:'search',value:query,placeholder:t('搜索主题、标题或摘录'),'aria-label':t('搜索主题、标题或摘录'),onChange:e=>setQuery(e.target.value)}),
+        h('button',{type:'button',onClick:()=>refresh(v=>v+1),disabled:!result},t('刷新'))),
+      problem && h('p',{role:'alert'},problem),
+      result?.partial && h('p',{role:'status'},t('部分目录或文档超出读取范围或不可访问。')),
+      !result ? h('p',{role:'status'},t('正在核对实验资料…')) : result.failed ?
+        h('p',{role:'alert'},t('无法读取实验资料，请确认当前工作区后刷新。')) :
+        !count ? h('div',{role:'status'},
+          h('p',null,t(result.partial?'已扫描范围内暂无匹配资料。':key?'未找到匹配资料。':plans?'未找到实验计划或规范计划。':'未找到实验或工程报告。')),
+          !key&&h('p',null,t(plans?'检查“实验资料”及其一级主题目录中的计划文档，也会列出 specs 下的规范计划。':'检查“报告/实验”及其一级主题目录，还有“报告/工程”目录下的 Markdown 文档。'))):
+          groups.map((group,i) => group.length > 0 && h('div',{key:kinds[i]},
+            h('h3',null,t(types[kinds[i]]),h('span',null,group.length)),...group.map(card))))
+  }
+}
+
+// AppFrame allocates both sidebars. Split only its available centre track.
+function studioPaneWidths(total,chatWidth=460) {
+  const width=Math.max(0,total), compact=width<800
+  if(compact)return {compact,model:width,chat:width}
+  const chat=Math.min(900,width-470,Math.max(330,Math.round(width*.44)),Math.max(330,Math.round(chatWidth)))
+  return {compact,model:width-chat-6,chat}
+}
+
+function studioNativeStyles(id,chat) {
+  // No project paths or titles in CSS. Restrict the selectors to the exact
+  // foreground session. Only studio-owned seats supply the screen geometry.
+  const safe=String(id).replace(/[^a-zA-Z0-9_-]/gu,ch=>'\\'+ch.codePointAt(0).toString(16)+' ')
+  if(!safe)return ''
+  const session=`[data-conversation-content][data-conversation-variant="main"][data-conversation-session="${safe}"]`
+  const wrapper=`[data-phase]:has(${session})`
+  const valid=r=>r && [r.x,r.y,r.width,r.height].every(Number.isFinite) && r.width>=1 && r.height>=1
+  const place=r=>{
+    return `position:fixed!important;top:${r.y}px!important;left:${r.x}px!important;right:auto!important;bottom:auto!important;
+      width:${r.width}px!important;height:${r.height}px!important;max-width:none!important;max-height:none!important;
+      min-width:0!important;min-height:0!important;margin:0!important;transition:none!important;box-sizing:border-box!important;z-index:7!important;`
+  }
+  // Leave the native fullscreen layer and floating tabs alone. A zero-sized
+  // seat during the first frame must never suppress the host's controls.
+  return valid(chat)?`${wrapper}{${place(chat)}--dsh-conversation-column-width:${chat.width}px!important;--dsh-chat-user-width:${Math.max(160,chat.width-48)}px!important;}
+    ${session}{--dsh-chat-content-width:${Math.max(160,chat.width-48)}px!important;--dsh-composer-card-max-width:${Math.max(160,chat.width-16)}px!important;}`:''
+}
+
+function createStudioPlatform(React,ctx,t,css,tabs,BoundStudio,Boundary) {
+  const h=React.createElement
+  registerExperimentTabs(React,ctx,t,css,tabs)
+  let snapshot=null,serial=0
+  const subs=new Set()
+  const watch=fn=>{subs.add(fn);return ()=>subs.delete(fn)}
+  const current=()=>snapshot
+  const set=next=>{snapshot=next;for(const fn of subs)fn()}
+  const leave=()=>{if(snapshot?.active)set({...snapshot,active:false})}
+  const home=()=>{set(null);ctx.layout.selectPanel('deep-learning-studio')}
+  function enter(binding,fromPicker=false) {
+    const id=binding.sessionId
+    if(!id)return
+    const same=snapshot?.sessionId===id && snapshot.workspace===binding.workspace && !fromPicker
+    const next={...binding,serial:same?snapshot.serial:++serial,active:true}
+    set(next)
+    if(fromPicker && tabs.mounted()!==id)ctx.uiWorkspace.openSession(id)
+  }
+  function HeaderToggle({sessionId,useSessions}) {
+    const ready=useSessions(values=>!!studioWorkspaceSession(values,null,sessionId))
+    const target=React.useSyncExternalStore(watch,current)
+    const mounted=React.useSyncExternalStore(tabs.subscribe,tabs.mounted)
+    const visible=target?.active && target.sessionId===sessionId
+    if(!ready || visible)return null
+    const toggle=()=>{
+      const row=studioWorkspaceSession(ctx.sessions.list.getSnapshot(),null,sessionId)
+      if(!row || tabs.mounted()!==sessionId)return
+      enter({sessionId,workspace:row.path,title:row.path.split(/[\\/]/).filter(Boolean).at(-1)})
+    }
+    return h('button',{type:'button',onClick:toggle,'data-dls-mode-toggle':'',disabled:mounted!==sessionId,
+      title:t(mounted!==sessionId?'当前会话的原生侧栏尚未就绪':'在当前会话打开深度学习平台'),style:{display:'inline-flex',alignItems:'center',gap:5,color:'inherit',fontSize:12,
+        background:'transparent',whiteSpace:'nowrap',border:'1px solid var(--dsw-alias-border-l2,ButtonBorder)',borderRadius:7,padding:'4px 8px',cursor:'pointer'}},
+      h('svg',{width:15,height:15,viewBox:'0 0 20 20',stroke:'currentColor',fill:'none',strokeWidth:1.5,'aria-hidden':true},
+        h('rect',{x:1.5,y:2.5,width:17,height:15,rx:2}),h('path',{d:'M12 3v14M4 7h5M4 10h4M4 13h5'})),t('平台模式'))
+  }
+  function StudioSurface({useSessions,useWorkspaces}) {
+    const state=React.useSyncExternalStore(watch,current)
+    const mounted=React.useSyncExternalStore(tabs.subscribe,tabs.mounted)
+    const list=useSessions(s=>s), registry=useWorkspaces(s=>s)
+    const id=state?.sessionId
+    const row=state && studioWorkspaceSession(list,registry,id)
+    const matches=!!(state && mounted===id && row)
+    const changed=matches && studioWorkspaceKey(row.path)!==studioWorkspaceKey(state.workspace)
+    const sessionKey=React.useRef('')
+    React.useLayoutEffect(()=>{
+      if(!state){sessionKey.current='';return}
+      if(matches){
+        sessionKey.current=id
+        if(changed)set({sessionId:id,workspace:row.path,title:row.path.split(/[\\/]/).at(-1),active:state.active,serial:++serial})
+      } else if(sessionKey.current===id && (mounted || !row)) { sessionKey.current='';set(null) }
+    },[id,mounted,matches,changed,row?.path])
+    if(!matches || changed)return null
+    return h('div',{className:'dls-platform-mount',hidden:!state.active},h('style',null,css),
+      h(Boundary,{key:state.serial,exit:leave},h(BoundStudio,{binding:state,home,platform:{active:state.active,tabs,leave}})))
+  }
+  ctx.effect(()=>()=>{snapshot=null;subs.clear()})
+  ctx.slots.inject('conversation.session.header.actions',()=>ctx.slots.register({name:'conversation.session.header.actions',id:'dlstudio-mode',order:-21},HeaderToggle))
+  ctx.slots.inject('shell.overlay',()=>ctx.slots.register({name:'shell.overlay',id:'dlstudio-platform',order:12},StudioSurface))
+  return {enter:binding=>enter(binding,true),leave,home}
+}
+
+function createStudioColumns(React,api) {
+  const {createElement:h,useState:state,useRef:ref,useLayoutEffect:layout}=React
+  const {t,binding}=api
+  function savedChatWidth(){
+    try{const data=JSON.parse(localStorage.getItem('dlstudio:columns:1'));if(Number.isFinite(data?.chat))return data.chat}catch{}
+    return 460
+  }
+  const button=(label,fn,options={})=>h('button',{type:'button',onClick:fn,...options},t(label))
+  return function StudioColumns({platform,main,preview,hasPreview,forwardBusy}) {
+    const {active,leave}=platform, session=binding.sessionId
+    const [mobile,page]=state('model'),[chatWidth,size]=state(savedChatWidth)
+    const [width,resize]=state(0)
+    const [geometry,apply]=state(()=>studioNativeStyles(session))
+    const holder=ref(null),chat=ref(null),handle=ref(null)
+    const dim=studioPaneWidths(width,chatWidth),mini=dim.compact
+    const showModel=!mini||mobile==='model', showChat=!mini||mobile==='chat'
+    layout(()=>{
+      if(!active)return
+      const measure=()=>resize(holder.current.getBoundingClientRect().width)
+      measure()
+      const ro=new ResizeObserver(measure);ro.observe(holder.current)
+      return ()=>ro.disconnect()
+    },[active,session])
+    layout(()=>{
+      if(!active||!showChat)return
+      const position=()=>apply(studioNativeStyles(session,chat.current.getBoundingClientRect()))
+      const ro=new ResizeObserver(position)
+      ro.observe(chat.current);ro.observe(holder.current)
+      window.addEventListener('resize',position);position()
+      return ()=>{ro.disconnect();window.removeEventListener('resize',position)}
+    },[active,session,showChat,dim.model,dim.chat,hasPreview])
+    layout(()=>{try{localStorage.setItem('dlstudio:columns:1',JSON.stringify({chat:chatWidth}))}catch{}},[chatWidth])
+    const adjust=value=>size(studioPaneWidths(width,value).chat)
+    const divider=()=>h('button',{type:'button',className:'dls-platform-divider','aria-label':t('调整会话宽度'),title:t('调整会话宽度'),
+      onPointerDown:e=>{e.currentTarget.setPointerCapture(e.pointerId);handle.current={x:e.clientX,value:dim.chat}},
+      onPointerMove:e=>{const d=handle.current;if(d)adjust(d.value+d.x-e.clientX)},
+      onLostPointerCapture:()=>{handle.current=null},onDoubleClick:()=>size(460),
+      onKeyDown:e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();adjust(dim.chat+(e.key==='ArrowLeft'?20:-20))}}})
+    return h('section',{className:'dls-desktop dls-platform',ref:holder,'aria-label':t('深度学习平台模式'),'data-compact':mini},
+      active && showChat && h('style',null,geometry),
+      h('nav',{className:'dls-platform-nav','aria-label':t('平台视图')},
+        button('会话模式',leave,{className:'dls-leave','aria-label':t('返回会话模式')}),
+        h('div',{className:'dls-platform-title',title:binding.workspace},h('strong',null,binding.title||t('深度学习工作台')),h('small',null,binding.workspace)),
+        button('切换工作区',api.goHome,{disabled:forwardBusy}),
+        mini && button('模型',()=>page('model'),{'aria-pressed':showModel}),
+        mini && button('对话',()=>page('chat'),{'aria-pressed':showChat})),
+      h('div',{className:'dls-platform-row'},
+        h('div',{className:'dls-platform-model',hidden:!showModel},main),
+        !mini&&divider(),
+        h('aside',{hidden:!showChat,className:'dls-platform-chat','aria-label':t('当前会话'),style:{width:mini?'100%':dim.chat}},
+          hasPreview&&h('div',{className:'dls-platform-preview'},preview),h('div',{className:'dls-native-seat',ref:chat}))))
+  }
+}
+
+
+
+// Topic ids are local to each diagram. Only the validated step path links a
+// topic to the source tree. A step number can coincide with an unrelated id.
+function studioOverviewView(graph, display, topic, scopeId, measuredFlow) {
+  const root=graph.nodes[0], modules=new Map(graph.nodes.map(n=>[n.id,n]))
+  const groups=new Set(graph.nodes.map(n=>n.parent))
+  const current=!measuredFlow && display && display.model===graph.id && display.revision===graph.revision ? display : null
+  const topics=current?.topics || [], index=topic ?? (topics.length ? 1 : 0)
+  const diagram=topics[index-1], steps=new Map()
+  if(diagram)for(const node of diagram.nodes.slice(1)) {
+    const match=/^步骤[1-9]\d*\.模块([1-9]\d*)$/u.exec(node.path)
+    const original=match && modules.get(Number(match[1]))
+    if(original)steps.set(node.id,original)
+  }
+  const scope=(!diagram && groups.has(scopeId) && modules.get(scopeId)) || root
+  function location(id) {
+    const target=modules.get(id)
+    if(!target)return null
+    const parent=groups.has(id) ? target : modules.get(target.parent)
+    return {id,scopeId:parent && parent!==root ? parent.id : null}
+  }
+  const key=JSON.stringify([graph.id,graph.revision,current?.id,topics.indexOf(diagram),scope.id,!!measuredFlow])
+  function shapeFlow(shapes){return diagram ? null : measuredFlow || studioShapeFlow(graph,shapes)}
+  function layout(flow,width,selectedId,boundary){
+    return studioOverview(diagram || graph,diagram ? diagram.nodes[0].id : scope.id,flow,
+      {topic:!!diagram,measured:!!measuredFlow,width,selectedId,
+        selectedPort:boundary?.kind==='input'?boundary.port:undefined,selectedOutput:boundary?.kind==='output'?boundary.port:undefined})
+  }
+  return {key,current,topics,diagram,steps,root,scope,modules,groups,location,shapeFlow,layout}
+}
+
+function createStudioOverview(React,api) {
+  const {createElement:h,useState,useRef,useMemo,useLayoutEffect}=React
+  const {t}=api
+  const button=(label,onClick,props)=>h('button',{type:'button',onClick,...props},t(label))
+  const citation=src=>src && h('code',null,`${src.file} · L${src.line}`)
+  const name=m=>m.path || m.type
+
+  function OverviewPage({view,shapes,selected,onScope,onTopic,select,onDetail,onSource,active,measuredFlow,trail}) {
+    const {current,topics,diagram,steps,scope,root,modules,groups,location}=view
+    const [stepId,setStep]=useState(()=>trail.steps.get(diagram)), [zoom,setZoom]=useState(null)
+    const [boundary,mark]=useState(null)
+    const [width,setWidth]=useState(720), viewport=useRef(null), keyboard=useRef(null)
+    useLayoutEffect(()=>{
+      const el=viewport.current
+      if(active===false)return
+      function resize(){if(el.clientWidth)setWidth(el.clientWidth)}
+      resize()
+      const observer=new ResizeObserver(resize)
+      observer.observe(el)
+      return ()=>observer.disconnect()
+    },[active])
+
+    const step=diagram?.nodes.find(n=>n.id===stepId && steps.get(n.id)?.id===selected) ||
+      (selected!==root.id&&diagram?.nodes.find(n=>steps.get(n.id)?.id===selected))
+    const focus=modules.get(selected) || scope
+    const flow=useMemo(()=>view.shapeFlow(shapes),[view,shapes])
+    const selectedId=boundary?undefined:diagram ? step?.id : focus.id
+    const scene=useMemo(()=>view.layout(flow,width,selectedId,boundary),[view,flow,width,selectedId,boundary])
+    const marked=boundary&&scene.nodes.find(n=>n.kind===boundary.kind&&n.port===boundary.port)
+    // Only the shared SVG writer generates markup. Captions, notes and source
+    // references below remain React text even for recovered session diagrams.
+    const markup=useMemo(()=>({__html:studioOverviewSvg(scene)}),[scene])
+    useLayoutEffect(()=>{
+      if(keyboard.current!==null){
+        viewport.current.querySelector(`[data-id="${keyboard.current}"]`)?.focus({preventScroll:true})
+        keyboard.current=null
+      }
+    },[markup])
+    const notes=current?.notes || []
+    const ordered=notes.filter(n=>n.moduleId===focus.id).concat(notes.filter(n=>n.moduleId!==focus.id))
+    const group=scene.nodes.find(n=>n.kind==='module' && n.members?.includes(selectedId))
+    const siblings=diagram ? [] : (group?.members || []).map(id=>modules.get(id)).filter(Boolean)
+    function enter(id){
+      const dest=location(id)
+      if(!dest)return
+      if(diagram){trail.topic=topics.indexOf(diagram)+1;onTopic(0)}
+      onScope(dest.scopeId)
+      select(dest.id)
+    }
+    function switchTopic(index){
+      if(diagram)trail.topic=topics.indexOf(diagram)+1
+      onTopic(index)
+      onScope(null)
+      const target=topics[index-1],saved=trail.steps.get(target)
+      const ref=target?.nodes.find(n=>n.id===saved)?.path?.match(/\.模块(\d+)$/u)
+      select(ref?Number(ref[1]):root.id)
+    }
+    function activate(event){
+      const key=event.type==='keydown'
+      if(key && !['Enter',' '].includes(event.key))return
+      const target=event.target.closest('g[data-id],g[data-port],g[data-output]')
+      if(!target)return
+      event.preventDefault()
+      if(target.hasAttribute('data-port')||target.hasAttribute('data-output')){
+        const kind=target.hasAttribute('data-output')?'output':'input'
+        const port=Number(kind==='output'?target.dataset.output:target.dataset.port)
+        mark(boundary?.kind===kind&&boundary.port===port?null:{kind,port});return
+      }
+      mark(null)
+      const id=Number(target.dataset.id)
+      if(!scene.nodes.some(n=>n.kind==='module' && n.id===id))return
+      if(diagram){
+        if(!steps.has(id))return
+        setStep(id)
+        trail.steps.set(diagram,id)
+        select(steps.get(id).id)
+      }else if(groups.has(id))return enter(id)
+      else select(id)
+      keyboard.current=key && id!==selectedId ? id : null
+    }
+    const scale=zoom ?? Math.min(1.25,width/scene.width)
+    const percent=Math.round(100*scale)
+    const heading=diagram?.title || name(scope)
+    return h('section',{className:'dls-overview','aria-label':t('模型简图')},
+      h('div',{className:'dls-overview-tools'},
+        topics.length>0 && h('div',{className:'dls-tabs'},
+          button('程序概览',()=>switchTopic(0),{'aria-pressed':!diagram}),
+          button(!diagram&&trail.topic?'返回专题':'会话图解',()=>switchTopic(diagram?topics.indexOf(diagram)+1:trail.topic||1),{'aria-pressed':!!diagram})),
+        diagram ? h('select',{'aria-label':t('会话专题'),title:heading,value:topics.indexOf(diagram)+1,
+          onChange:e=>switchTopic(Number(e.target.value))},
+          topics.map((topic,i)=>h('option',{key:i,value:i+1},`${i+1} / ${topics.length} · ${topic.title}`))) :
+          h(React.Fragment,null,scope!==root && button('上一级',()=>enter(scope.parent)),
+            scope!==root && button('全网',()=>enter(root.id)),
+            h('strong',{title:heading},!topics.length && scope===root ? t(measuredFlow?'实测调用概览':'程序概览') : heading)),
+        h('div',{className:'dls-overview-zoom'},
+          button('−',()=>setZoom(Math.max(.1,scale/1.25)),{'aria-label':t('缩小'),disabled:scale<=.1}),
+          h('button',{type:'button',title:t('原尺寸'),onClick:()=>setZoom(1)},`${percent}%`),
+          button('+',()=>setZoom(Math.min(3,scale*1.25)),{'aria-label':t('放大'),disabled:scale>=3}),
+          button('适应宽度',()=>setZoom(null),{'aria-pressed':zoom===null}))),
+      h('div',{className:'dls-overview-scroll',ref:viewport,tabIndex:0,'aria-label':heading},
+        h('div',{className:'dls-overview-drawing',style:{width:scene.width*scale},
+          onClick:activate,onKeyDown:activate,dangerouslySetInnerHTML:markup})),
+      h('div',{className:'dls-overview-info'},
+        h('div',{className:'dls-overview-actions'},
+          h('span',{'aria-live':'polite',title:name(focus)},marked?`${marked.label} · ${marked.detail}`:`${step?step.type+' → ':''}#${focus.id} ${name(focus)}`),
+          siblings.length>1 && h('select',{'aria-label':t('同组模块'),value:focus.id,onChange:e=>select(Number(e.target.value))},
+            siblings.map(m=>h('option',{key:m.id,value:m.id},name(m)))),
+          !marked&&(step || (focus!==scope && groups.has(focus.id))) && button('进入原模块',()=>enter(focus.id)),
+          button(marked?'查看范围内的数据流':'模块数据流',()=>onDetail(marked?scope.id:focus.id)),button('模块源码',()=>onSource(marked?scope.id:focus.id))),
+        h('small',null,diagram ? t('会话专题 · 选择步骤查看对应模块') : t(measuredFlow?'实测调用 · 点击分组展开':'静态推导 · 点击分组展开'),
+          current?.legacy && t(' · 旧版图解'), step?.source && t(' · 步骤依据'), ' ',citation(step?.source || focus.source)),
+        notes.length>0 && h('details',{className:'dls-overview-notes'},
+          h('summary',null,`${t('会话说明')} · ${notes.length} · ${ordered[0].title}`),
+          ordered.map((note,i)=>h('article',{key:i},h('strong',null,note.title),
+            h('p',null,note.text),citation(note.source),
+            modules.has(note.moduleId) && button('进入原模块',()=>enter(note.moduleId),{title:name(modules.get(note.moduleId))}))))))
+  }
+  return function Overview(props){
+    const {graph,display,topic,scopeId,measuredFlow}=props
+    const fallback=useMemo(()=>({topic:0,steps:new Map()}),[graph,display?.id])
+    const view=useMemo(()=>studioOverviewView(graph,display,topic,scopeId,measuredFlow),[graph,display,topic,scopeId,measuredFlow])
+    return view.root ? h(OverviewPage,{...props,trail:props.trail||fallback,key:view.key,view}) : h('small',null,t('暂无可显示的模块'))
+  }
+}
+
+// 浏览器导入的记录没有宿主身份。只有由当前会话回执核实的对象可以请求源码或绑定 AI 选区。
+
+
+
+function selectedSession(state) {
+  const active = Object.values(state?.byId ?? {}).filter(row => row.retainedBy?.mainView > 0)
+  if (active.length !== 1) return null
+  const row = active[0]
+  return { sessionId: row.id, workspace: row.projectionValues?.workingDirectory?.path ?? row.cwd ?? '' }
+}
+
+const recordLimit = 32 * 1024 * 1024
+const sha256Of = async data => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),
+  n => n.toString(16).padStart(2,'0')).join('')
+const sourceLines = (text,line) => {
+  const lines=text.split(/\r?\n/)
+  if (!Number.isSafeInteger(line) || line<1 || line>lines.length) throw new Error('源码行号不匹配。')
+  const startLine=Math.max(1,line-8)
+  return {startLine,text:lines.slice(startLine-1,line+12).join('\n'),fullText:text}
+}
+const parse = text => {
+  let data
+  try { data = JSON.parse(text) } catch { throw new Error('所选文件不是可解析的诊断记录。') }
+  return validateRecord(data)
+}
+
+async function checkedRead(remote, session, location, signal, limit) {
+  const {path,sha256} = location
+  if (!/^[a-f0-9]{64}$/.test(sha256) || !path || /[:\\\x00-\x1f]/.test(path) ||
+    path.split('/').some(item => !item || item === '.' || item === '..' || /[. ]$/.test(item))) {
+    throw new Error('返回的文件位置或校验值无效。')
+  }
+  const pieces = []
+  let offset = 0, version
+  for (;;) {
+    signal.throwIfAborted()
+    const answer = await remote.workspaceFiles.readBytes(session, path, {range:{offset, length: 65536}}, signal)
+    if (!answer?.ok) throw new Error('无法读取文件，可能已移动或没有读取权限。')
+    const part = answer.value
+    if (offset && part.version !== version) throw new Error('读取期间文件有变动，请重新打开。')
+    version = part.version
+    const bytes = part.data
+    if (!(bytes instanceof Uint8Array) || (!bytes.length && !part.eof) || part.bytes > limit || offset + bytes.length > limit) {
+      throw new Error('文件过大或内容不完整，请减少采集范围。')
+    }
+    pieces.push(bytes)
+    offset += bytes.length
+    if (part.eof) break
+  }
+  const data = new Uint8Array(offset)
+  let index = 0
+  for (const piece of pieces) { data.set(piece,index); index += piece.length }
+  if (await sha256Of(data) !== sha256) {
+    throw new Error('内容与记录的版本不符，请核对源码或重新采集。')
+  }
+  signal.throwIfAborted()
+  return new TextDecoder('utf-8',{fatal:true}).decode(data)
+}
+
+// A live tool receipt signals a new drawing. Never take markup, graph contents,
+// or the selected model from conversation text. Re-fetch from the bound host.
+function observeStudioDrawing(ctx,session,signal,notify){
+  const binding=ctx.sessions?.binding?.(session), events=binding?.eventSource
+  if(!events?.subscribe||signal.aborted)return ()=>{}
+  let closed=false,timer,last=-1,seenReceipt=-1
+  function changed(){
+    if(closed||ctx.sessions.binding(session)!==binding)return
+    const snapshot=events.getSnapshot()
+    if(last===snapshot.revision)return
+    last=snapshot.revision
+    const {change}=snapshot
+    if(!change||!['append','replace'].includes(change.kind))return
+    const receipt=change.entries.slice(-128).reverse().find(({event,type})=>type==='event'&&event?.type==='tool/result'&&
+        event.data?.message?.content?.some?.(item=>item?.type==='text'&&typeof item.text==='string'&&item.text.startsWith('{"canvas":"dlstudio/v1"')))
+    if(!receipt || (receipt.event.seq??0)<=seenReceipt)return
+    seenReceipt=receipt.event.seq??0
+    clearTimeout(timer)
+    timer=setTimeout(()=>{if(!closed&&ctx.sessions.binding(session)===binding)notify()},50)
+  }
+  const remove=events.subscribe(changed)
+  const close=()=>{if(closed)return;closed=true;clearTimeout(timer);remove();signal.removeEventListener('abort',close)}
+  signal.addEventListener('abort',close,{once:true})
+  return close
+}
+
+function studioBridge(ctx, binding, signal, translate) {
+  const session = binding?.sessionId
+  let remote, connectionError = ''
+  if (session) {
+    try {
+      const service = ctx.get('remote')
+      if (service?.commands?.execute && service?.workspaceFiles?.readBytes) remote = service
+      else connectionError = '宿主命令或文件服务尚未就绪，可先从本地导入。'
+    } catch {
+      connectionError = '暂时无法连接宿主命令和文件服务，可先从本地导入。'
+    }
+  }
+  const connected = Boolean(remote)
+  const verified = new WeakSet()
+  const sourceViews = new WeakSet()
+  const project = (action,options={})=>command(action,{root:binding?.workspace,...options})
+
+  async function command(action, payload={}) {
+    if (!connected) throw new Error('请先在 DSH 中打开项目会话，或从本地文件导入。')
+    signal.throwIfAborted()
+    const line = `/dlstudio ${JSON.stringify({...payload,action})}`
+    const response = await remote.commands.execute(session,line,[],signal)
+    signal.throwIfAborted()
+    if (!response?.ok) throw new Error('宿主拒绝了此操作或连接已断开。请检查当前会话与授权。')
+    const result = response.value?.result
+    if (!result) throw new Error('宿主命令未注册，仍可在本地导入记录。')
+    if (result.kind !== 'success') throw new Error(result.text || '诊断请求失败。')
+    try { return JSON.parse(result.text) } catch { throw new Error('宿主回执无法解析，请检查版本。') }
+  }
+
+  async function open(runId) {
+    if (!/^[a-f0-9]{32}$/.test(runId)) throw new Error('运行编号无效。')
+    const location = await command('open',{runId})
+    if (!/^\.dlstudio\/[a-f0-9]{64}\/[a-f0-9]{32}\/record\.json$/.test(location.path) || location.path.split('/')[2] !== runId) {
+      throw new Error('诊断记录不属于本次请求。')
+    }
+    const record = parse(await checkedRead(remote,session,location,signal,recordLimit))
+    if (record.runId !== runId) throw new Error('记录与回执不一致。')
+    verified.add(record)
+    return record
+  }
+
+  const assertVerified = record => {
+    if (!verified.has(record)) throw new Error('本地导入仅可回放。请在正确的项目会话中接入有来源校验的记录。')
+  }
+  return {
+    t: translate, summary, compare,
+    context: () => ({connected, connectionError, sessionId:session, workspace:binding?.workspace || ''}),
+    createProject: name=>project('createProject',{name}),
+    quickPreview:options=>project('quickPreview',options),
+    async quickRun(ticket,trustPartial){
+      if(!ticket)throw new Error('请先检查输入和执行范围。')
+      const receipt=await project('quickRun',{ticket,trustPartial:trustPartial===true})
+      if(!receipt.synthetic)throw new Error('未收到本次合成前向回执。')
+      const record=await open(receipt.runId)
+      return record
+    },
+    experiments: async()=>dlsExperimentExcerpts(await project('experiments'),row=>checkedRead(remote,session,row,signal,256*1024),signal),
+    watchDrawing:fn=>observeStudioDrawing(ctx,session,signal,fn),
+    canvasHint:async()=> (await project('canvasHint')).drawing,
+    async exportGraph(graph,{shapes,runId,initialTopic=0}={}){
+      const displayId=graph.drawing?.id||''
+      const report=await project(runId?'exportMeasured':'exportCanvas',{model:graph.id,revision:graph.revision,
+        ...runId?{runId}:{displayId,initialTopic,shapes:shapes||[]}})
+      if(report.model!==graph.id || report.revision!==graph.revision || !runId&&(report.displayId!==displayId||report.initialTopic!==initialTopic) || !/^\.dlstudio\/[a-f0-9]{64}\/diagrams\/[a-f0-9]{32}\/model\.html$/.test(report.path))
+        throw new Error('模型已变化，无法核对导出回执。')
+      return report
+    },
+    scan: (python='')=>project('inspectProject',{python,model:''}),
+    async structure(model,python='') {
+      const graph=await project('inspectProject',{python,model})
+      if(graph.id!==model || !graph.projectId || !graph.nodes?.length || !graph.files)throw new Error('未找到可用的模型定义，请重新分析。')
+      const {ix,record}=this.getSourceIndex(graph)
+      record.projectId=graph.projectId
+      sourceViews.add(record)
+      return {ix,record,graph}
+    },
+    async skillsAvailable(){
+      signal.throwIfAborted()
+      const result=await remote.skills.list({sessionId:session},signal)
+      signal.throwIfAborted()
+      return result?.ok && result.value.skills.some(item=>item.name==='algorithm-development')
+    },
+    async loadFile(file) {
+      if (!file || !file.size || file.size > recordLimit) throw new Error('请选择不超过 32 MiB 的诊断记录。')
+      const text = await file.text()
+      signal.throwIfAborted()
+      return parse(text)
+    },
+    async preflight({python,config}) { return command('preflight',{python,config}) },
+    async run(_settings,ticket) {
+      if (!ticket) throw new Error('请先预检并确认执行范围。')
+      return open((await command('run',{ticket})).runId)
+    },
+    async adopt(path) { return open((await command('adopt',{path})).runId) },
+    async list() { return connected ? (await command('list')).runs : [] },
+    open,
+    cancel: () => command('cancel'),
+    async selection() { return connected ? (await command('selection')).selection : null },
+    async verifyReference(record,reference) {
+      if(!sourceViews.has(record))assertVerified(record)
+      if(!reference || reference.runId!==record.runId || reference.projectId!==record.projectId) throw new Error('当前选区已变化，请重新选择。')
+      if(reference.kind==='code') {
+        const {file,sha256,startLine}=reference.snippet
+        if(record.source?.files?.[file]!==sha256) throw new Error('源码版本已变化，请重新核验。')
+        const result=await this.source(record,file,startLine)
+        if (!sameCodeSelection(result.fullText,reference.snippet)) throw new Error('选区内容与已核验的文件不同，请重新选择。')
+      } else if(sourceViews.has(record)) {
+        const {file,line}=reference.location || {}
+        if(!file || !line)throw new Error('未找到可靠的模块位置，请引用已核验的代码。')
+        await this.source(record,file,line)
+      } else {
+        const {sha256}=await command('open',{runId:record.runId})
+        if(!/^[a-f0-9]{64}$/.test(sha256)) throw new Error('记录版本无法核验。')
+      }
+      signal.throwIfAborted()
+    },
+    async previewFields(record,callId,file) {
+      assertVerified(record)
+      if (!file?.size || file.size > recordLimit) throw new Error('原始诊断记录超限或不可用。')
+      const original=parse(await file.text())
+      if (original.runId !== (record.parentRunId || record.runId) || original.projectId!==record.projectId) {
+        throw new Error('本地原始记录与当前工作台运行不一致。')
+      }
+      return shareCandidates(original,callId)
+    },
+    async grant(record,field) {
+      assertVerified(record)
+      const bytes=new TextEncoder().encode(JSON.stringify(field))
+      const checksum=await sha256Of(bytes)
+      const result=await command('grant',{runId:record.runId,callId:field.callId,kind:field.kind,index:field.index,checksum})
+      if (!result.granted) throw new Error('附加授权未生效。')
+      return '仅限当前会话下一次读取。已进入会话的内容无法通过撤销收回。'
+    },
+    async source(record,file,line) {
+      const staticView=sourceViews.has(record)
+      if(!staticView)assertVerified(record)
+      if (!Object.hasOwn(record.source?.files ?? {}, file) || !file.endsWith('.py') || !Number.isSafeInteger(line) || line<1) {
+        throw new Error('此位置不在已核实的项目源码中。')
+      }
+      const location = staticView ? await project('inspectFile',{model:record.runId,file,sha256:record.source.files[file]}) : await command('source',{runId:record.runId,file})
+      if (location.path !== file || location.sha256 !== record.source.files[file]) throw new Error('源码版本不一致。')
+      return sourceLines(await checkedRead(remote,session,location,signal,8*1024*1024),line)
+    },
+    async localSource(record,loc,file) {
+      if (!file?.size || file.size>8*1024*1024 || !Object.hasOwn(record.source?.files ?? {}, loc.file)) throw new Error('文件过大或记录缺少源码校验依据。')
+      const data=await file.arrayBuffer()
+      if (await sha256Of(data)!==record.source.files[loc.file]) throw new Error('文件与原运行不一致，请核对原始版本。')
+      return sourceLines(new TextDecoder('utf-8',{fatal:true}).decode(data),loc.line)
+    },
+    async share(record,callId) {
+      assertVerified(record)
+      if (!Number.isSafeInteger(callId) || callId<1) throw new Error('请先选择一次实际调用。')
+      const receipt = await command('select',{runId:record.runId,callId})
+      if (receipt.selected!==true) throw new Error('未能绑定当前选区。')
+      return '已绑定当前会话。回到对话后，可请 AI 使用 dlstudio_context 查阅该次调用的脱敏摘要。'
+    },
+    async revoke() {
+      const {revoked} = await command('revoke')
+      if (!revoked) throw new Error('撤销尚未确认，请检查会话。')
+      return '已撤销选区。'
+    },
+    chat() {
+      if (session && ctx.get('uiWorkspace')?.openSession) ctx.get('uiWorkspace').openSession(session)
+      else ctx.get('layout')?.selectPanel(null)
+    },
+    async exportRecord(record) {
+      const data = redactRecord(record)
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data)], {type:'application/json'}))
+      const a = document.createElement('a')
+      a.download = `studio-${data.runId}.json`
+      a.href = url
+      try { a.click() } finally { setTimeout(() => URL.revokeObjectURL(url), 1000) }
+    }
+  }
+}
+
+function createWorkbench(React, api) {
+  const { createElement: h, useState: state, useMemo: memo, useEffect: effect, useRef: ref } = React
+  const t = text => api.t?.(text) || text
+  const div = (name, ...children) => h('div', { className: 'dls-' + name }, ...children)
+  const hint = text => h('p', { className: 'dls-hint' }, text)
+  const btn = (text, onClick, props = {}) => h('button', { type: 'button', onClick, ...props }, t(text))
+  const tabs = (labels, value, select) => div('tabs', labels.map(label => btn(label, () => select(label), { key: label, 'aria-pressed': label === value })))
+  const fmt = n => n == null ? '—' : typeof n !== 'number' ? String(n) : Number.isInteger(n) ? n.toLocaleString() : String(+n.toPrecision(6))
+  const kv = rows => h('dl', null, rows.map(([key, value]) => h('div', { key }, h('dt', null, t(key)), h('dd', null, value ?? '—'))))
+  const pretty = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+  const label = key => t(({ completed: '已完成', partial: '部分记录', failed: '失败', skipped: '已跳过', enter: '进入', exit: '退出', error: '异常', exact: '精确', sampled: '抽样', missing: '未采集' })[key] || key || '未知')
+  const title = m => m?.path || m?.type || t('未登记模块')
+  const bad = s => s && (s.nan > 0 || s.posInf > 0 || s.negInf > 0)
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value))
+  const shorten = (text, n) => text.length > n ? '…' + text.slice(1 - n) : text
+  const Source = createCodeViewer(React,api)
+  const Formula = createFormula(React,api)
+  const Architecture = createArchitecture(React,api,Formula)
+  const ReplayOverview=createStudioOverview(React,api)
+  const {ProjectModels,DiagramExport}=createProjectViews(React,api,{Tree,Architecture,Source,Resize})
+  const StudioColumns=createStudioColumns(React,api)
+  function indexRecord(r) {
+    const modules = new Map(), paths = new Map(), calls = new Map(), markers = []
+    for (const item of r.modules) {
+      const m = { ...item, instances: [] }
+      modules.set(m.id, m)
+      for (const path of new Set([m.path, ...(m.aliases || [])])) paths.set(path, m)
+    }
+    const branches = new Set()
+    for (const path of paths.keys()) if (path) branches.add(path.split('.').slice(0, -1).join('.'))
+    r.events.forEach((event, i) => {
+      const id = event.callId
+      if (!calls.has(id)) {
+        const m = modules.get(event.moduleId)
+        const c = { id, m, first: i, parent: event.parentCallId, occurrence: event.occurrence, up: [], down: [] }
+        calls.set(id, c)
+        m?.instances.push(c)
+      }
+      const c = calls.get(id)
+      if (event.kind !== 'enter') c.end = i
+      if (event.inputs) c.inputs = event.inputs
+      if (event.outputs) c.outputs = event.outputs
+      if (event.source) c.source = event.source
+      if (event.error) c.error = event.error
+      if (event.kind === 'error' || [event.inputs, event.outputs].some(list => list?.some(x => bad(x.stats)))) {
+        c.alert = true
+        markers.push(i)
+      }
+    })
+    for (const { from, to } of r.edges) {
+      if (!calls.has(from) || !calls.has(to)) continue
+      calls.get(from).down.push(to)
+      calls.get(to).up.push(from)
+    }
+    const actual = Array.from(calls.values(), c => ({ id: c.id, name: title(c.m), detail: `#${c.id} · ${c.m?.type || '?'}`, alert: c.alert }))
+    const symbolic = (r.graph?.nodes || []).map(n => ({ id: n.id, name: String(n.target || n.id), detail: n.op, node: n }))
+    return { modules, paths, branches, calls, markers, actual, symbolic }
+  }
+
+  // Only supplied edges enter the layout. Ordering disconnected nodes never creates a dependency.
+  function layout(page, edges) {
+    const nodes = page.map(n => ({ ...n, rank: 0, pending: 0, next: [] }))
+    const byId = new Map(nodes.map(n => [n.id, n])), lines = []
+    for (const edge of edges) {
+      const a = byId.get(edge.from), b = byId.get(edge.to)
+      if (!a || !b) continue
+      a.next.push(b)
+      b.pending++
+      lines.push([a, b])
+    }
+    const queue = nodes.filter(n => !n.pending)
+    for (const a of queue) for (const b of a.next) {
+      b.rank = Math.max(b.rank, a.rank + 1)
+      if (!--b.pending) queue.push(b)
+    }
+    const rows = []
+    for (const n of nodes) (rows[n.rank] ||= []).push(n)
+    const width = Math.max(1, ...rows.map(row => row?.length || 0)) * 198 + 32
+    rows.forEach((row, y) => row.forEach((n, x) => {
+      n.x = width / 2 + (x - (row.length - 1) / 2) * 198
+      n.y = 24 + y * 106
+    }))
+    return { nodes, lines, width, height: rows.length * 106 + 8 }
+  }
+
+  function Graph({ nodes, edges, selected, choose, reason }) {
+    const [query, search] = state(''), [page, turn] = state(0), [view, move] = state({ x: 0, y: 0, z: 1 })
+    const canvas = ref(null), drag = ref(null), arrow = 'dls-arrow-' + React.useId().replace(/[^\w-]/g, '')
+    const matches = memo(() => nodes.filter(n => `${n.name} ${n.detail} ${n.id}`.toLowerCase().includes(query.trim().toLowerCase())), [nodes, query])
+    const size = 40, last = Math.max(0, Math.ceil(matches.length / size) - 1), p = Math.min(page, last)
+    const scene = memo(() => layout(matches.slice(p * size, p * size + size), edges), [p, matches, edges])
+    function fit(all) {
+      if (!canvas.current) return
+      const { clientWidth: w, clientHeight: h } = canvas.current
+      const z = all ? Math.min(1.35, w / scene.width, h / scene.height) : Math.max(.72, Math.min(1, w / scene.width))
+      move({ x: (w - scene.width * z) / 2, y: Math.max(0, (h - scene.height * z) / 2), z })
+    }
+    function zoom(factor, x = canvas.current.clientWidth / 2, y = canvas.current.clientHeight / 2) {
+      move(v => {
+        const z = clamp(v.z * factor, .015, 4)
+        return { x: x - (x - v.x) * z / v.z, y: y - (y - v.y) * z / v.z, z }
+      })
+    }
+    effect(() => {
+      const el = canvas.current
+      function wheel(e) {
+        e.preventDefault()
+        const box = el.getBoundingClientRect()
+        zoom(e.deltaY > 0 ? .87 : 1.15, e.clientX - box.left, e.clientY - box.top)
+      }
+      el.addEventListener('wheel', wheel, { passive: false })
+      return () => el.removeEventListener('wheel', wheel)
+    }, [])
+    effect(() => { fit(false) }, [scene])
+    effect(() => {
+      const n = scene.nodes.find(item => item.id === selected)
+      if (!n || !canvas.current) return
+      const { clientWidth: w, clientHeight: h } = canvas.current
+      move(v => {
+        const x = v.x + n.x * v.z, y = v.y + (n.y + 28) * v.z
+        if (x >= 90 * v.z && x <= w - 90 * v.z && y >= 28 * v.z && y <= h - 28 * v.z - 48) return v
+        return { ...v, x: w / 2 - n.x * v.z, y: (h - 42) / 2 - (n.y + 28) * v.z }
+      })
+    }, [selected, scene])
+    effect(() => {
+      const i = matches.findIndex(n => n.id === selected)
+      if (i >= 0) turn(Math.floor(i / size))
+    }, [selected])
+    function locate() {
+      const i = nodes.findIndex(n => n.id === selected)
+      if (i < 0) return
+      search('')
+      turn(Math.floor(i / size))
+      const node = layout(nodes.slice(i - i % size, i - i % size + size), edges).nodes[i % size]
+      return node
+    }
+    const [focus, center] = state(null)
+    effect(() => {
+      if (!focus) return
+      move({ x: canvas.current.clientWidth / 2 - focus.x, y: canvas.current.clientHeight / 2 - focus.y - 28, z: 1 })
+      center(null)
+    }, [focus])
+    return div('graph', div('tools',
+      h('input', { type: 'search', placeholder: t('搜索节点'), 'aria-label': t('搜索节点'), value: query, onChange: e => { search(e.target.value); turn(0) } }),
+      btn('上一页', () => turn(p - 1), { disabled: !p }), `${p + 1}/${last + 1}`, btn('下一页', () => turn(p + 1), { disabled: p === last })),
+    div('canvas', h('svg', { ref: canvas, width: '100%', height: '100%', tabIndex: 0, 'aria-label': t('依赖图，方向键平移，加减键缩放'),
+      onPointerDown(e) {
+        if (e.button !== 0 || e.target.closest('[role=button]')) return
+        e.currentTarget.setPointerCapture(e.pointerId)
+        drag.current = [e.clientX - view.x, e.clientY - view.y]
+      },
+      onPointerMove(e) { if (drag.current) move({ ...view, x: e.clientX - drag.current[0], y: e.clientY - drag.current[1] }) },
+      onLostPointerCapture() { drag.current = null },
+      onKeyDown(e) {
+        const delta = { ArrowUp: [0, 45], ArrowDown: [0, -45], ArrowLeft: [45, 0], ArrowRight: [-45, 0] }[e.key]
+        if (delta) { e.preventDefault(); move({ ...view, x: view.x + delta[0], y: view.y + delta[1] }) }
+        if (e.key === '+' || e.key === '-') zoom(e.key === '+' ? 1.2 : 1 / 1.2)
+      } },
+      h('defs', null, h('marker', { id: arrow, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto' }, h('path', { d: 'M0 0L10 5L0 10Z', fill: 'context-stroke' }))),
+      h('g', { transform: `translate(${view.x} ${view.y}) scale(${view.z})` },
+        scene.lines.map(([a, b], i) => h('path', { key: i, className: 'dls-edge', 'data-lit': a.id === selected || b.id === selected, markerEnd: `url(#${arrow})`, d: `M${a.x} ${a.y + 56} C${a.x} ${a.y + 91} ${b.x} ${b.y - 35} ${b.x} ${b.y}` })),
+        scene.nodes.map(n => h('g', { key: n.id, transform: `translate(${n.x - 90} ${n.y})`, className: 'dls-node', role: 'button', tabIndex: 0, 'aria-pressed': selected === n.id, 'data-alert': !!n.alert,
+          onClick: () => choose(n), onKeyDown(e) { if (['Enter', ' '].includes(e.key)) { e.preventDefault(); choose(n) } } },
+        h('title', null, `${n.alert ? '异常 · ' : ''}${n.name} · ${n.detail}`), h('rect', { width: 180, height: 56, rx: 9 }),
+        h('text', { x: 13, y: 22 }, n.alert ? `! ${shorten(n.name,16)}` : shorten(n.name, 19)), h('text', { x: 13, y: 41 }, shorten(n.detail, 23))))),
+    ), !scene.nodes.length && div('empty', nodes.length ? t('没有匹配的节点') : reason,
+      !!query && btn('清除筛选并定位',()=>{search('');turn(0);if(selected!=null)center(locate())})),
+    !!scene.nodes.length && div('zoom', btn('−', () => zoom(.8), { title: t('缩小') }), `${Math.round(view.z * 100)}%`, btn('+', () => zoom(1.25), { title: t('放大') }), btn('适配', () => fit(true)), btn('定位', () => center(locate()), { disabled: selected == null }))),
+    hint(`${t('本页节点')} ${scene.nodes.length} / ${matches.length} · ${t('页内边')} ${scene.lines.length} / ${edges.length} · ${t('仅连接可见节点，拖动平移，滚轮缩放')}`))
+  }
+
+  function Tree({ ix, current, select, scopeId }) {
+    const scope=memo(()=>studioTreeScope(ix,scopeId),[ix,scopeId])
+    const [query, search] = state(''), [fold, collapse] = state(()=>new Set([...ix.branches].filter(Boolean))), [limit, more] = state(100)
+    effect(()=>{search('');more(100)},[scopeId])
+    effect(()=>{
+      if(!current?.path)return
+      collapse(old=>{
+        const next=new Set(old)
+        let path=current.path
+        while(path){path=path.split('.').slice(0,-1).join('.');next.delete(path)}
+        return next.size===old.size?old:next
+      })
+    },[current])
+    const rows = memo(() => {
+      const q = query.trim().toLowerCase()
+      return Array.from(ix.paths).filter(([path, m]) => {
+        if(scope && (!scope.members.has(m) || m.path!==path))return false
+        if(scope?.root===m)return true
+        if (q) return `${path} ${m.type}`.toLowerCase().includes(q)
+        while (path) {
+          path = path.split('.').slice(0, -1).join('.')
+          if(scope && path===scope.root?.path)break
+          if(scope && !scope.members.has(ix.paths.get(path)))continue
+          if (fold.has(path)) return false
+        }
+        return true
+      })
+    }, [ix, query, fold,scope])
+    return div('tree', div('tools', h('strong', null, t('模块层级')), fmt(scope?.members.size??ix.modules.size), btn('折叠', () => collapse(new Set(ix.branches)), { disabled: !!query }), btn('展开', () => collapse(new Set()), { disabled: !!query })),
+      h('input', { type: 'search', value: query, placeholder: t('筛选路径或类型'), 'aria-label': t('筛选路径或类型'), onChange: e => { search(e.target.value); more(100) } }),
+      div('scroll', rows.slice(0, limit).map(([path, m]) => {
+        const depth = Math.max(0,(path ? path.split('.').length : 0)-(scope?.root?.path?.split('.').filter(Boolean).length || 0))
+        return h('div', { key: path, className: 'dls-row', style: { paddingInlineStart: query ? 0 : Math.min(depth, 8) * 11 }, 'data-active': current === m },
+          ix.branches.has(path) && !query && scope?.root!==m ? btn(fold.has(path) ? '›' : '⌄', () => {
+            const next = new Set(fold)
+            if (next.has(path)) next.delete(path); else next.add(path)
+            collapse(next)
+          }, { 'aria-expanded': !fold.has(path), 'aria-label': path || m.type }) : h('span', { className: 'dls-indent' }),
+          h('button', { type: 'button', onClick: () => select(m,scope), title: `${ix.static?'#'+m.id+' · ':''}${path} · ${m.type}` }, h('span', null, (query ? path : path.split('.').pop()) || m.type), h('small', null, ix.static ? (m.layers>1?`${m.layers}×`:m.layerNumber||'') : scope?m.instances.filter(c=>scope.calls.has(c.id)).length:m.calls ?? '—')))
+      }), !rows.length && hint(t('没有可显示的模块')), rows.length > limit && btn('加载更多', () => more(limit + 100))), hint(t(ix.static?'按源码定义展开 · 未运行项目':'按实例去重 · 右侧为记录调用数')))
+  }
+
+  function tensors(name, list) {
+    return div('group', h('strong', null, t(name)), !list?.length && hint(t(list ? '无张量' : '未采集，需重新诊断')),
+      list?.map((x, i) => {
+        const s = x.stats || {}
+        return h('details', { key: i, open: i === 0 || !!bad(s), className: 'dls-tensor' },
+          h('summary', null, x.path, ' · ', `[${x.shape?.join(' × ') ?? '?'}]`, bad(s) && h('b', null, ' !')),
+          hint(`${x.dtype} · ${x.device} · ${label(s.mode || 'missing')} ${fmt(s.sampled)} / ${fmt(s.total)}`),
+          s.total === 0 ? hint(t('空张量')) : s.mode !== 'missing' && s.mode && div('stats',
+            kv([['最小值', fmt(s.min)], ['最大值', fmt(s.max)], ['均值', fmt(s.mean)], ['标准差', fmt(s.std)], ['有限值', fmt(s.finite)], ['NaN', fmt(s.nan)], ['+Inf', fmt(s.posInf)], ['−Inf', fmt(s.negInf)]]),
+            s.finite === 0 && hint(t('观测范围内无有限值')), s.constant === true && hint(t('观测范围内有限值相同'))),
+          x.slice ? h('details', null, h('summary', null, `${t('本地切片，起点')} ${x.slice.start}`), h('pre', null, pretty(x.slice.values))) : hint(t('无可用切片')))
+      }))
+  }
+
+  function Trace({ record, ix, cursor, go }) {
+    const [page, turn] = state(Math.floor(Math.max(0, cursor) / 50))
+    effect(() => { if (cursor >= 0) turn(Math.floor(cursor / 50)) }, [cursor])
+    const start = page * 50, events = record.events
+    if (!events.length) return hint(t('没有调用事件，可检查采集范围和运行错误'))
+    return div('trace', div('tools', btn('上一页', () => turn(page - 1), { disabled: !page }), `${start + 1}–${Math.min(events.length, start + 50)} / ${events.length}`,
+      btn('下一页', () => turn(page + 1), { disabled: start + 50 >= events.length })),
+      div('scroll', events.slice(start, start + 50).map((e, i) => {
+        const c = ix.calls.get(e.callId)
+        let depth = 0, parent = c.parent
+        while (parent && depth < 8) { depth++; parent = ix.calls.get(parent)?.parent }
+        return h('button', { key: i, type: 'button', 'aria-pressed': cursor === start + i, onClick: () => go(start + i),
+          ref: el => { if (el && cursor === start + i) el.scrollIntoView?.({ block: 'nearest' }) } },
+        h('small', null, e.seq), label(e.kind), h('span', { style: { paddingInlineStart: 10 * depth } }, title(c.m)), `#${e.callId}`, ix.markers.includes(start + i) && h('b', null, '!'))
+      })))
+  }
+
+  function Compare({ base, record, pin, pinnedCall, call }) {
+    const diff = memo(() => base && api.compare(base, record), [base, record])
+    const reference = memo(() => base && indexRecord(base), [base])
+    const matches = reference && call ? Array.from(reference.calls.values()).filter(c => c.m.path === call.m.path &&
+      c.m.type === call.m.type && c.occurrence === call.occurrence) : []
+    return div('scroll', div('group', h('strong', null, t('记录对照')), hint(t('固定当前记录后，打开历史、导入另一份记录或重新诊断。')),
+      div('tools', btn('设为对照记录', () => pin(record)), base && btn('清除对照', () => pin(null))),
+      diff && div('group', kv([['基准', base.runId], ['当前', record.runId], ['输入摘要', !base.inputDigest || !record.inputDigest ? t('无法确认') : base.inputDigest === record.inputDigest ? t('一致') : t('不同')]]),
+        div(diff.comparable ? 'ok' : 'warn', t(diff.comparable ? '满足记录对照条件' : '条件不足，不能直接比较结果')),
+        diff.changes.length ? h('ul', null, diff.changes.map((x, i) => h('li', { key: i }, x))) : hint(t('已检查项未发现变化'))),
+      base && call && div('group',h('strong', null,t('跨运行调用对照')),
+        hint(`${title(call.m)} · ${t('第')} ${call.occurrence} ${t('次调用，按路径、类型及次序对齐')}`),
+        matches.length !== 1 ? hint(t('没有唯一对应的基准调用，不推测匹配。')) :
+          div('pair',[matches[0],call].map((c,i)=>h('section',{key:i},h('strong',null,`${t(i?'当前':'基准')} #${c.id}`),tensors('输入',c.inputs),tensors('输出',c.outputs))))),
+      h('strong', null, t('同次运行的调用对照')), hint(t('在属性栏固定一次调用，再定位其他调用。')),
+      pinnedCall && call && div('pair', [pinnedCall, call].map((c, i) => h('section', { key: i }, h('strong', null, `${t(i ? '当前' : '固定')} #${c.id} · ${title(c.m)}`), tensors('输入', c.inputs), tensors('输出', c.outputs))))))
+  }
+
+  function Resize({ side, set }) {
+    const origin = ref(null), sign = side === 'left' ? 1 : -1
+    return h('button', { className: 'dls-grip', type: 'button', 'aria-label': t(side === 'left' ? '调整层级栏宽度' : '调整属性栏宽度'),
+      onPointerDown(e) { e.currentTarget.setPointerCapture(e.pointerId); origin.current = e.clientX },
+      onPointerMove(e) {
+        if (origin.current == null) return
+        const dx = (e.clientX - origin.current) * sign
+        origin.current = e.clientX
+        set(w => clamp(w + dx, 190, 520))
+      }, onLostPointerCapture() { origin.current = null },
+      onKeyDown(e) { if (['ArrowLeft', 'ArrowRight'].includes(e.key)) set(w => clamp(w + (e.key === 'ArrowLeft' ? -16 : 16) * sign, 190, 520)) }
+    })
+  }
+
+  function SingleGrant({record,call,execute,busy}) {
+    const [fields,setFields]=state(null), input=ref(null)
+    return h('details',null,h('summary',null,t('单独授权小张量原值')),
+      hint(t('仅适用于刚接入的可信记录。选择同一原始诊断文件在本地核对，默认不开放任何原值。仅完整采集、至多 128 个有限值的根输入或本次输出可选。')),
+      h('input',{type:'file',hidden:true,ref:input,accept:'.json',onChange:e=>{
+        const file=e.target.files?.[0];e.target.value=''
+        setFields(null)
+        if(file) execute('核对原始记录',async()=>setFields(await api.previewFields(record,call.id,file)))
+      }}),
+      btn('选择原始记录预览',()=>input.current.click(),{disabled:!!busy}),
+      fields && !fields.length && hint(t('没有可授权的完整小张量。未保存、超限或部分切片无法共享。')),
+      fields?.map(item=>h('section',{key:`${item.kind}-${item.index}`},
+        h('pre',null,pretty(item)),
+        hint(t('授权后，本会话下一次调用工具时将把所示数值写入会话并交给所选 AI。授权限本次调用，采集或接入五分钟后过期，已发送内容无法收回。')),
+        btn(item.kind==='input'?'仅授权这份原始输入一次':'仅授权此完整输出张量一次',()=>execute('授权所选字段',async()=>{
+          const notice=await api.grant(record,item);setFields(null);return notice
+        }),{disabled:!!busy}))))
+  }
+
+  function Domains({record,execute}) {
+    const [rev,refresh] = state(0), input=ref(null)
+    const reg=api.extensions, project=record.projectId
+    const details=memo(()=>reg.describe(record),[record,rev])
+    const change=fn=>execute('更新扩展',async()=>{await fn();refresh(x=>x+1)})
+    return div('group',h('strong',null,t('项目扩展')),
+      hint(t('导入可信的维度声明，再为当前项目启用。仅在本次工作台使用，按模型根输入输出及形状匹配，不解释隐藏通道。')),
+      h('input',{type:'file',ref:input,hidden:true,accept:'.json',onChange:e=>{
+        const file=e.target.files?.[0]; e.target.value=''
+        if(file) change(async()=>{
+          if(file.size>65536) throw new Error(t('扩展声明过大'))
+          reg.register(JSON.parse(await file.text()))
+        })
+      }}),btn('导入扩展声明',()=>input.current.click()),
+      reg.list(project).map(item=>h('section',{key:item.id},h('strong',null,`${item.title} · ${item.version}`),hint(item.dataset),
+        div('tools',btn(item.active?'停用':'启用',()=>change(()=>reg.toggle(project,item.id,!item.active))),
+          btn('移除声明',()=>change(()=>reg.remove(item.id)))))),
+      details.map(d=>h('section',{key:`${d.id}-${d.side}-${d.index}`},hint(`${d.id} · ${t(d.side==='inputs'?'输入':'输出')} ${d.index+1}`),
+        d.available?kv(d.axes.map((a,i)=>[`${i+1} ${a.name}`,a.labels?.join(' · ')||a.size])):hint(t('形状不符或没有对应证据，未应用标签。')))))
+  }
+
+  function Review({ record: r, trusted, busy, execute, base, pin, shared, setShared, setReference, visible }) {
+    const ix = memo(() => indexRecord(r), [r])
+    const overview=memo(()=>studioReplayOverview(r,ix),[r,ix])
+    const [group,showGroup]=state(null),[entry,drill]=state(null)
+    const [cursor, seek] = state(()=>r.status==='failed'&&ix.markers.length?ix.markers[0]:r.events.length?0:-1), [module, pick] = state(r.modules[0]?.id)
+    const [fx, symbol] = state(null), [page, navigate] = state(overview?'简图':'详细数据流'), [graph, mode] = state('实际传递')
+    const [inspector, inspect] = state('属性'), [pinned, fix] = state(null), [marks, mark] = state([])
+    const [left, sizeLeft] = state(206), [right, sizeRight] = state(286), [tree, toggleTree] = state(true), [detail, toggleDetail] = state(false)
+    const events = r.events, event = events[cursor], call = ix.calls.get(event?.callId), m = call?.m || ix.modules.get(module)
+    const symbolic = graph === 'FX 符号', active = page === '依赖图' && symbolic ? fx : null
+    const summary = memo(() => inspector === '会话引用' && !active && call ? api.summary(r, call.id) : null, [inspector, active, call, r])
+    const next = ix.markers.find(i => i > cursor), bookmark = marks.find(i => i > cursor) ?? marks[0]
+    const [focusKey, setFocus] = state(0)
+    const [scopeId,setScopeId]=state(null)
+    const selectCode = React.useCallback(snippet => setReference(studioCodeReference(r,snippet)),[r,setReference])
+    function chooseCall(id) {
+      const target=ix.calls.get(id)
+      if (!target) return
+      go(target.first)
+    }
+    function switchPage(value) {
+      symbol(null); navigate(value)
+      if(value==='详细数据流' && page==='简图')drill(group)
+      if(value==='源码') setReference(null)
+      else if (call) setReference(studioModuleReference(r,call,api.summary))
+    }
+    function goIssue(i) {
+      if (!events[i]) return
+      navigate('依赖图'); mode('实际传递'); inspect('属性'); toggleDetail(true)
+      setFocus(k=>k+1); go(i)
+    }
+    function go(i) {
+      if (!events[i]) return
+      seek(i); symbol(null)
+      setReference(studioModuleReference(r,ix.calls.get(events[i].callId),api.summary))
+      if (page === '依赖图') mode('实际传递')
+    }
+    function select(item,scope) {
+      symbol(null); pick(item.id); inspect('属性'); toggleDetail(true);setReference(null)
+      const hits=scope?item.instances.filter(c=>scope.calls.has(c.id)):item.instances
+      if (hits.length === 1) go(hits[0].first)
+      else seek(-1)
+    }
+    const links = (text, ids) => div('tools', h('small', null, t(text)), ids.length ? ids.map((id, i) => btn(`#${id}`, () => go(ix.calls.get(id)?.first), { key: i })) : '—')
+    function properties() {
+      if (active) {
+        const match = active.op === 'call_module' && ix.paths.get(active.target)
+        return div('group', kv([['符号节点', active.id], ['操作', active.op], ['目标', active.target]]), hint(t('符号节点不能证明本次输入经过此处。')),
+          match && btn('按注册路径查看模块', () => { mode('实际传递'); select(match) }))
+      }
+      return div('group', m && div('group', h('strong', null, title(m)), kv([['模块类型', m.type], ['注册路径', m.path || t('根模块')], ['别名', m.aliases?.filter(x => x !== m.path).join(' · ') || '—'], ['直接参数', fmt(m.directParams)], ['子树去重', fmt(m.params)], ['可训练', fmt(m.trainable)], ['调用次数', fmt(m.calls)]]),
+        m.instances.length > 1 && h('select', { value: call?.id ?? '', 'aria-label': t('选择具体调用'), onChange: e => go(ix.calls.get(Number(e.target.value))?.first) },
+          h('option', { value: '', disabled: true }, t('多次调用，请选择')), m.instances.map(c => h('option', { key: c.id, value: c.id }, `#${c.id} · ${t('次序')} ${c.occurrence}`))),
+        btn('查看源码', () => switchPage('源码'))),
+      !call ? hint(t(m?.instances.length ? '请指定调用以查看张量。' : '没有可核实的调用事件。')) : div('group',
+        div('tools', h('strong', null, `${t('调用')} #${call.id}`), btn(pinned === call ? '取消固定' : '固定调用', () => fix(pinned === call ? null : call)), pinned && btn('对照', () => navigate('对照'))),
+        call.error && div('warn', call.error), call.end == null && hint(t('未记录退出事件')),
+        ix.markers.includes(cursor) && div('warn',`${t('异常事件')} #${event.seq} · ${label(event.kind)} · ${t('仅表示已观测范围')}`),
+        links('父调用', call.parent ? [call.parent] : []), links('已知上游', call.up), links('已知下游', call.down),
+        tensors('输入', call.inputs), tensors('输出', call.outputs), hint(t('显示整次调用的已有证据。推理未采集梯度。'))))
+    }
+    function panel() {
+      if (inspector === '属性') return properties()
+      if (inspector === '扩展') return h(Domains,{record:r,execute})
+      if (inspector === '会话引用') return div('group', h('strong', null, t('脱敏预览')), summary ? h('pre', null, summary) : hint(t('请选择一条实际调用事件。')),
+        hint(t(trusted ? '绑定后，当前会话工具可读取该选区。移动游标不会自动更换绑定。' : '仅限预览，需打开当前会话中的记录才能绑定。')),
+        hint(shared ? `${t('已授权')} ${shared.runId.slice(0,12)} · #${shared.callId}` : t('暂无已核实的授权选区')),
+        trusted && summary && shared?.runId===r.runId && shared.callId===call.id && h(SingleGrant,{record:r,call,execute,busy}),
+        div('tools', btn('绑定选区', () => execute('绑定选区', async () => {
+          setShared(null)
+          const text = await api.share(r, call.id)
+          setShared({runId:r.runId,callId:call.id}); return text
+        }), { disabled: !trusted || !summary || !!busy, className: 'dls-primary' }),
+          btn('撤销选区', () => execute('撤销选区', async () => { const notice=await api.revoke(); setShared(null); return notice }), { disabled: !api.context().connected || !!busy }),
+          btn('返回会话', () => execute('返回会话', () => api.chat()), { disabled: !api.context().connected || !!busy })))
+      return div('group', kv([['项目', r.projectId], ['记录', r.runId], ['时间', r.createdAt], ['种子', r.seed], ['代码', r.source?.codeDigest], ['配置', r.source?.configDigest], ['权重文件', r.source?.weightsDigest], ['参数与缓冲区', r.source?.stateDigest], ['输入', r.inputDigest], ['输出', r.outputDigest]]),
+        hint(t('当前工作区与记录的版本一致性尚未确认。源码需逐文件核验。')), h('strong', null, t('环境与采集预算')), h('pre', null, pretty({ environment: r.environment, capture: r.capture })),
+        h('strong', null, t('覆盖与限制')), hint(t('函数式操作和直接调用 forward 可能缺失。仅显示能确认的依赖。')),
+        r.error && div('warn', r.error), r.warnings?.map((w, i) => h('p', { key: i }, w)), r.graph?.reason && hint(r.graph.reason))
+    }
+    function content() {
+      if (page === '轨迹') return h(Trace, { record: r, ix, cursor, go })
+      if (page === '源码') return h(Source, { record: r, ix, m, call, go, select, trusted, onSelection:selectCode })
+      if (page === '对照') return h(Compare, { record: r, base, pin, pinnedCall: pinned, call })
+      return div('plot', div('tools', tabs(['实际传递', 'FX 符号'], graph, value => { symbol(null); mode(value) }), symbolic && label(r.graph?.status)),
+        hint(symbolic ? r.graph?.reason || t('独立符号追踪，分支受追踪条件限制。') : t('本次输入 · 仅显示已证实的张量传递，空白表示关系未知。')),
+        h(Graph, { key: graph + focusKey, nodes: symbolic ? ix.symbolic : ix.actual, edges: symbolic ? r.graph?.edges || [] : r.edges,
+          selected: symbolic ? fx?.id : call?.id, reason: t(symbolic ? '无符号节点，可切换到实际传递或轨迹' : '未记录调用，请检查记录状态'),
+          choose(n) { toggleDetail(true); inspect('属性'); if (symbolic) {symbol(n.node);setReference(null)} else go(ix.calls.get(n.id).first) } }))
+    }
+    const jump = call?.end == null ? null : call.end + 1
+    return div('review', div('bar', btn('层级', () => toggleTree(!tree), { 'aria-pressed': tree }),
+      tabs([...(overview?['简图']:[]),'详细数据流','依赖图', '轨迹', '源码', '对照'], page, switchPage),
+      btn('检查器', () => toggleDetail(!detail), { 'aria-pressed': detail })),
+      h('div', { className: 'dls-panes', style: { '--dls-left': left + 'px', '--dls-right': right + 'px' } },
+        tree && h(Tree, { ix, current: m, select,scopeId:page==='详细数据流'?scopeId:page==='简图'?group:null }), tree && h(Resize, { side: 'left', set: sizeLeft }),
+        div('center',page==='简图'&&overview&&h('div',{className:'dls-model-stage'},h(api.panelBoundary,{key:'summary'},h(ReplayOverview,{
+            graph:overview.graph,measuredFlow:overview.flow,topic:0,scopeId:group,onScope:showGroup,selected:call?.id,
+            select:chooseCall,active:visible,onSource:id=>{chooseCall(id);navigate('源码');setReference(null)},
+            onDetail:id=>{chooseCall(id);drill(ix.calls.get(id)?.parent?id:null);navigate('详细数据流')}}))),
+          page==='详细数据流'&&h('div',{className:'dls-model-stage'},h(api.panelBoundary,{key:'detail'},h(Architecture,{record:r,ix,
+            initialScope:entry,selected:call?.id??null,select:chooseCall,onScope:setScopeId,onSource:()=>switchPage('源码'),active:visible}))),
+          !['简图','详细数据流'].includes(page)&&h(api.panelBoundary,{key:page},content())), detail && h(Resize, { side: 'right', set: sizeRight }),
+        detail && div('inspector', tabs(['属性', '会话引用', '记录','扩展'], inspector, inspect), h('div', { className: 'dls-scroll', key: `${inspector}/${cursor}/${m?.id}/${active?.id}` }, panel()))),
+      div('playback', div('tools', h('strong', null, t('回放')), `${cursor + 1} / ${events.length}`,
+        h('input', { type: 'range', min: 0, max: Math.max(0, events.length - 1), value: Math.max(0, cursor), disabled: !events.length, 'aria-label': t('回放事件'), onChange: e => go(Number(e.target.value)) }),
+        event && h('code', null, `#${event.callId} · ${label(event.kind)} · ${shorten(title(m), 30)}`)),
+      div('tools', btn('上一步', () => go(cursor - 1), { disabled: cursor <= 0 }), btn('下一步', () => go(cursor + 1), { disabled: !events[cursor + 1] }),
+        btn('进入子调用', () => go(cursor + 1), { disabled: !call || events[cursor + 1]?.parentCallId !== call.id || events[cursor + 1]?.kind !== 'enter' }),
+        btn('跳过调用', () => go(jump), { disabled: !events[jump] }),
+        btn(marks.includes(cursor) ? '移除标记' : '标记', () => mark(marks.includes(cursor) ? marks.filter(i => i !== cursor) : [...marks, cursor].sort((a,b) => a-b)), { disabled: !event }),
+        btn('下一标记', () => go(bookmark), { disabled: bookmark == null }),
+        btn('首次可见异常', () => goIssue(ix.markers[0]), { disabled: !ix.markers.length, title: t('仅含可见的非有限值和异常事件，不能据此判定根因') }),
+        btn('下一异常', () => goIssue(next), { disabled: next == null }),
+        btn('采集说明', () => { toggleDetail(true); inspect('记录') }), `${ix.markers.length} ${t('异常事件')} · ${r.warnings?.length || 0} ${t('警告')}`)))
+  }
+
+  function ReferenceCard({record,reference,clear,trusted,busy,execute,current}) {
+    const [expanded,expand]=state(false)
+    effect(()=>{expand(false)},[reference])
+    if(!reference || reference.runId!==record?.runId) return h('div',{className:'dls-ref-empty'},t('选中模型模块或一段源码，即可在这里预览引用。'))
+    const code=reference.kind==='code'
+    return h('section',{className:'dls-ref-card','aria-label':'当前引用'},
+      h('div',{className:'dls-ref-title'},h('strong',null,t(code?'代码选区':'已选模块')),
+        h('span',{title:reference.title},reference.title),
+        btn('×',clear,{'aria-label':t('移除引用预览'),title:t('移除引用预览')})),
+      h('pre',{className:expanded?'is-open':''},reference.text),
+      !trusted && h('small',null,t('仅本地预览。请用“接入项目记录”核实来源后再加入对话。')),
+      h('div',{className:'dls-ref-tools'},btn(expanded?'收起预览':'查看全文',()=>expand(!expanded),{'aria-expanded':expanded}),
+        btn('加入对话草稿',()=>execute('核验选区',async()=>{
+          await appendStudioReference(api,record,reference,()=>current.current)
+          clear()
+          return t('已加入草稿，尚未发送。可在右侧编辑或移除。')
+        }),{className:'dls-add-quote',disabled:busy||!trusted||!api.context().connected || reference.tooLong || reference.text.length>16000}),
+        reference.text.length>16000 && h('small',null,t('选区过长，请缩短后再试。'))))
+  }
+
+  return function Workbench({platform}) {
+    const { connected, workspace, connectionError } = api.context()
+    const [settings, configure] = state({ python: '', config: '' }), [receipt, preview] = state(null)
+    const [path, setPath] = state('')
+    const [opened, update] = state(null), [base, pin] = state(null), [history, list] = state(null)
+    const [project,showProject]=state(connected && !['diagnostic','history'].includes(api.binding.mode))
+    const [forwardBusy,onPending]=state(false)
+    const [sourceRecord,useRecord]=state(null)
+    const [skill,draft]=state('正在准备技能草稿…')
+    const [created,showCreated]=state(api.binding.created)
+    const preparing=ref(false)
+    const [reference,setReference]=state(null), current=ref(null)
+    current.current=reference
+    const changeReference=React.useCallback(value=>{current.current=value;setReference(value)},[])
+    // 只有在用户选择工作区后才发出只读分析。AI 授权仍须单独查询。
+    const [shared,setShared] = state(undefined)
+    const [busy, wait] = state(''), [notice, notify] = state(null), [setup, edit] = state(true), [canceling, cancel] = state(false)
+    const root = ref(null), file = ref(null), locked = ref(false), serial = ref(0)
+    const r = opened?.record
+    const [restore,setRestore]=state(api.binding.runId || (api.binding.mode==='history'?'history':null))
+    function projectMode(value){
+      changeReference(null);showProject(value);list(null);notify(null)
+      if(!value && !r)edit(true)
+    }
+    async function prepare(){
+      if(!created || preparing.current)return
+      preparing.current=true;draft('正在检查目标会话的技能…')
+      try {await api.prepareSkill();draft('已准备 /algorithm-development 草稿，请在右侧补充目标后手动发送。')}
+      catch(e){draft(e.message || '技能草稿尚未就绪。')}
+      finally{preparing.current=false}
+    }
+    api.onChatReady=created&&!skill.startsWith('已准备')?prepare:null
+    api.onChatFailure=created?()=>draft(t('会话未就绪，稍后可重新准备草稿。')):null
+    effect(()=>{
+      if(restore && connected && !project){
+        setRestore(null)
+        if(restore==='history')execute('正在读取历史',async()=>list(await api.list()))
+        else execute('正在恢复记录',async()=>open(await api.open(restore),false))
+      }
+    },[restore])
+    function error(e) { notify({ error: true, text: String(e?.message || e) }) }
+    async function execute(action, work) {
+      if (locked.current) return
+      locked.current = true
+      wait(action); notify(null)
+      try {
+        const result = await work()
+        if (typeof result === 'string' && result) notify({ text: result })
+      } catch (e) { error(e) } finally { wait(''); locked.current = false }
+    }
+    function open(record, local, synthetic=false, graph=null) {
+      if (record.schemaVersion !== 1) throw new Error(`${t('仅支持版本 1 的诊断记录')} · ${record.schemaVersion} · ${record.runId || ''}`)
+      changeReference(null)
+      update({ record, local, synthetic, graph, serial: ++serial.current })
+      showProject(false);edit(false); preview(null); list(null)
+    }
+    function field(key, text) {
+      return h('label', null, t(text), h('input', { type: 'text', value: settings[key], autoComplete: 'off', spellCheck: false,
+        disabled: !!busy || !connected, onChange: e => { configure({ ...settings, [key]: e.target.value }); preview(null) } }))
+    }
+    function start() {
+      const ticket = receipt.ticket
+      preview(null)
+      execute('正在执行诊断', async () => open(await api.run(settings, ticket), false))
+    }
+    const importButton = btn('导入诊断 JSON', () => file.current.click(), { disabled: !!busy, className: connected ? '' : 'dls-primary' })
+    const main=h('div', { className: 'dls-root' },
+      h('input', { hidden: true, type: 'file', ref: file, accept: '.json,application/json', onChange(e) {
+        const chosen = e.target.files?.[0]
+        e.target.value = ''
+        if (chosen) execute('正在校验记录', async () => open(await api.loadFile(chosen), true))
+      } }),
+      !platform && div('header', div('identity', h('svg', { width: 32, height: 32, viewBox: '0 0 32 32', 'aria-hidden': true, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinejoin: 'round' },
+        h('path', { d: 'M16 3 30 10 16 17 2 10Z M2 16l14 7 14-7 M2 22l14 7 14-7' })),
+        div('name', h('strong', null, api.binding.title || t('深度学习工作台')), h('small', { title: workspace }, connected ? workspace || t('当前会话') : t('未连接会话 · 本地只读')))),
+      div('tools',btn('切换工作区',api.goHome,{disabled:!!busy}),
+        btn('全屏', () => execute('全屏', () => document.fullscreenElement === root.current ? document.exitFullscreen() : root.current.requestFullscreen())))),
+      created&&div('project-created',h('strong',null,created.git?t('项目已创建 · Git 已初始化'):t('项目已创建 · Git 尚未初始化')),' ',(created.warnings||[]).join(' '),' ',t(skill),
+        !skill.startsWith('已准备')&&btn('准备技能草稿',prepare),btn('关闭提示',()=>showCreated(null))),
+      div('project-nav',connected && btn('项目模型',()=>projectMode(true),{'aria-pressed':project}),
+        btn('推理诊断',()=>projectMode(false),{'aria-pressed':!project,disabled:forwardBusy}),
+        btn('历史', () => history ? list(null) : execute('正在读取历史', async () => list(await api.list())), { disabled: !connected || !!busy || forwardBusy, 'aria-pressed': !!history }),
+        !project && h('span',{className:'dls-divider'}),
+        !project && r && btn(setup ? '返回记录' : '新建诊断', () => { edit(!setup); preview(null); list(null);changeReference(null) }, { disabled: !!busy }), !project&&importButton,
+        !project && connected && btn(shared===undefined?'查询引用授权':shared===null?'未绑定 · 刷新':`已绑定 ${shared.runId.slice(0,8)} #${shared.callId}`,()=>execute('正在核对授权',async()=>{
+          setShared(undefined)
+          const selection=await api.selection()
+          setShared(selection ?? null)
+          return selection ? `此会话已绑定调用 #${selection.callId}` : t('此会话没有已绑定选区。')
+        }),{disabled:!!busy}),
+        !project && connected && shared!==null && btn('撤销引用授权', () => execute('撤销选区', async () => {const msg=await api.revoke();setShared(null);return msg}), {disabled:!!busy}),
+        !project && r && btn('导出无切片记录', () => execute('正在导出', () => api.exportRecord(r)), { disabled: !!busy, title:t('包含模块名、相对路径与统计，请勿直接当作 AI 摘要') })),
+      busy && div('tools', t(busy), h('progress', { 'aria-label': t(busy) }), busy === '正在执行诊断' && btn('取消诊断', async () => {
+        cancel(true)
+        try { await api.cancel() } catch (e) { error(e) } finally { cancel(false) }
+      }, { disabled: canceling })),
+      notice && h('div', { role: 'status', className: notice.error ? 'dls-warn' : 'dls-ok' }, notice.text, btn('关闭', () => notify(null))),
+      history && div('history', div('bar', h('strong', null, t('会话历史')), btn('关闭', () => list(null))), !history.length && hint(t('此会话还没有诊断记录。')),
+        history.map(x => btn(`${x.createdAt} · ${x.synthetic?t('合成前向')+' · ':''}${label(x.status)} · ${x.runId}`, () => execute('正在读取记录', async () => open(await api.open(x.runId), false,x.synthetic)), { key: x.runId, disabled: !!busy||forwardBusy }))),
+      connected && h(api.panelBoundary,null,h(ProjectModels,{visible:project && !!platform?.active,setReference:changeReference,onRecord:useRecord,
+        forwardBusy,onPending,onForward:(record,graph)=>{notify(null);open(record,false,true,graph)},diagnose:()=>projectMode(false)})),
+      !project && setup && div('welcome', div('intro', h('small', null, t('本地推理诊断')), h('h2', null, t('从一次前向推理开始')), hint(t('检查模型层级、追踪张量传递，逐步回放已记录的调用。')),
+        !connected && div('warn', connectionError || t('请在上方选择项目会话。未绑定时可导入记录并在本地回放。')),
+        h('details',null,h('summary',null,t('快速开始与最小适配示例')),
+          hint(t('导入 weather-fault.json，点击“首次可见异常”。在对照页固定记录，再导入 weather-studio.json。')),
+          hint(t('预检使用当前项目内的配置，如 studio.json。Python 入口必须来自你信任的项目。')),
+          h('pre',null,pretty({version:1,model:{file:'model.py',factory:'build_model'},input:{file:'model.py',factory:'build_input'},config:{},device:'cpu',seed:17})),
+          hint(t('本地导入不会绑定会话。需源码与 AI 协作时，在项目目录中准备去掉原值的诊断记录，再选择“接入项目记录”。'))),
+        div('group', field('python', 'Python 解释器绝对路径'), field('config', '项目内配置相对路径'),
+          hint(t('静态预检读取配置和源文件。请只使用可信项目与解释器。')),
+          div('tools', btn('静态预检', () => execute('正在预检', async () => { preview(null); preview(await api.preflight(settings)) }),
+            { disabled: !connected || !!busy || !settings.python.trim() || !settings.config.trim(), className: 'dls-primary' }), importButton)),
+        receipt && div('group', h('strong', null, t('核对入口、输入、读取范围与预算')), h('pre', null, pretty(receipt.summary)),
+          !receipt.ticket && div('warn', t('未授予执行票据。可接入项目内已完成的离线记录。')),
+          receipt.ticket && hint(t('本次将执行项目代码和配置中启用的追踪。文件保护不保证网络隔离。')),
+          div('tools', btn('确认执行一次诊断', start, { disabled: !!busy || !connected || !receipt.ticket || !receipt.summary, className: 'dls-primary' }), btn('放弃', () => preview(null)))),
+        connected && div('group', h('label', null, t('离线诊断记录 · 工作区相对路径'),
+          h('input', { type: 'text', value: path, autoComplete: 'off', placeholder: t('项目内的 .json 文件'), onChange: e => setPath(e.target.value), disabled: !!busy })),
+          div('tools', btn('接入项目记录', () => execute('正在接入项目记录', async () => open(await api.adopt(path.trim()), false)), { disabled: !!busy || !/\.json$/i.test(path.trim()) })),
+          hint(t('由宿主校验后接入当前会话。仅本地查看请使用导入诊断 JSON。'))))),
+      r && h('div', { hidden: setup||project, className: 'dls-record' },
+        div('status', h('strong', { className: r.status === 'completed' ? 'dls-good' : 'dls-alert' }, label(r.status)),
+          h('span', { title: r.runId }, r.runId), opened.local ? t('本地导入') : opened.synthetic?t('合成前向 · 实测记录'):t('会话记录'),
+          h('span', null, `${t('输入')} ${r.inputDigest?.slice(0, 10) || t('未知')}`),
+          h('span', { title: pretty(r.environment) }, r.environment?.python || 'Python', ' · ', r.environment?.torch || 'PyTorch'), t('工作区版本待核验')),
+        opened.graph && r.status!=='failed' && div('measured',h('code',null,(r.events[0]?.inputs||[]).map(x=>`[${x.shape.join(', ')}]`).join(' + ')),
+          h(DiagramExport,{key:r.runId,graph:opened.graph,runId:r.runId})),
+        r.error && div('warn', r.error,opened.synthetic&&btn('返回模型修改输入',()=>projectMode(true))),
+        h(Review, { key: opened.serial, record: r, trusted: connected && !opened.local, busy, execute, base, pin, shared, setShared, setReference:changeReference,visible:!setup&&!project })))
+    if(!platform)return h('div',{className:'dls-desktop',ref:root},main)
+    const doc=project?sourceRecord:r
+    const hasPreview=!!(reference && doc && reference.runId===doc.runId && (project||!setup))
+    const previewCard=h(ReferenceCard,{record:doc,reference,clear:()=>changeReference(null),trusted:project||!opened?.local,busy:!!busy,execute,current})
+    return h(StudioColumns,{platform,main,preview:previewCard,hasPreview,forwardBusy})
+  }
+}
+
+// 安装包客户端工厂。构建时在同一词法作用域内加入纯函数、连接器、组件和样式。
+function studioClient(React, css, copies) {
+  const h = React.createElement
+  const id = 'deep-learning-studio'
+  return {
+    // Cordis 校验每个远程命名空间。只拿到 remote 本身并不授予访问其子服务的权限。
+    inject:['slots','locale','layout','uiWorkspace','workspaces','remote','remote.commands','remote.workspaceFiles','remote.skills','sessions','conversation'],
+    apply(ctx) {
+      const extensions = createExtensionRegistry()
+      const dictionary = Object.fromEntries(copies.map((text,index) => ['c'+index, text]))
+      const keys = new Map(copies.map((text,index) => [text,'c'+index]))
+      for (const language of ['zh','en']) ctx.effect(() => ctx.locale.register(id,language,dictionary))
+      const translate = ctx.locale.bind(id)
+      const t = text => keys.has(text) ? translate(keys.get(text)) : text
+      const WorkspaceHome=createWorkspaceHome(React,ctx,t)
+      const projectTabs=createProjectTabs(React,ctx,t)
+      async function createProject(sessionId,name,workspace) {
+        const signal=AbortSignal.timeout(45000)
+        return ctx.sessions.using(sessionId,{source:'dlStudio',signal},async ref=>{
+          const row=studioWorkspaceSession(ctx.sessions.list.getSnapshot(),null,sessionId)
+          if(!row || studioWorkspaceKey(row.path)!==studioWorkspaceKey(workspace) || ctx.sessions.binding(sessionId)!==ref.binding)
+            throw new Error(t('父目录或会话发生变化，未创建项目。'))
+          return studioBridge(ctx,{sessionId,workspace},signal,t).createProject(name)
+        })
+      }
+      function Icon({size=18}) {
+        return h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round','aria-hidden':true},
+          h('path',{d:'M4 7v10M20 7v10M6 6l4 4m4 4 4 4M6 18l4-4m4-4 4-4'}),
+          ...[[4,4],[4,20],[12,12],[20,4],[20,20]].map(([cx,cy])=>h('circle',{key:`${cx}-${cy}`,cx,cy,r:cx===12?3:2.2})))
+      }
+      function BoundStudio({binding,home,platform}) {
+        const [generation,setGeneration] = React.useState(0)
+        const runtime = React.useMemo(() => {
+          const controller = new AbortController()
+          const api = studioBridge(ctx,binding,controller.signal,t)
+          api.extensions = extensions
+          api.formulaFor = formulaFor
+          api.panelBoundary = PanelBoundary
+          api.binding=binding
+          api.getSourceIndex=studioSourceIndex
+          api.goHome=home
+          api.showDiagram=(path)=>projectTabs.openFile(binding.sessionId,binding.workspace,path)
+          const chat=studioChatBinding(ctx,api,projectTabs)
+          return {controller,chat,Component:createWorkbench(React,api)}
+        },[generation])
+        React.useEffect(() => {
+          if (runtime.controller.signal.aborted) setGeneration(v => v+1)
+          return () => runtime.controller.abort()
+        },[runtime])
+        React.useEffect(()=>{
+          if(platform?.active)return runtime.chat.attach()
+        },[runtime,platform?.active])
+        return h(runtime.Component,{platform})
+      }
+      function ProjectPanel({useSessions,useWorkspaces}) {
+        const list = useSessions(state => state)
+        const registry=useWorkspaces(state=>state)
+        const automatic = selectedSession(list)?.sessionId ?? ''
+        const [offline,setOffline]=React.useState(false)
+        return h('section',{className:'dls-frame'},h('style',null,css),
+          !offline && h(WorkspaceHome,{registry,list,automatic,enter:platformMode.enter,createProject,offline:()=>setOffline(true)}),
+          offline && h('div',{className:'dls-current-project'},h(BoundStudio,{binding:{sessionId:'',workspace:'',mode:'diagnostic'},home:()=>setOffline(false)})))
+      }
+      // 首屏故障在工作台内处理，避免宿主隐藏整个插槽。
+      class PanelBoundary extends React.Component {
+        constructor(props) { super(props); this.state={failure:null} }
+        static getDerivedStateFromError(error) {
+          const detail=String(error?.message||'无法创建视图').replace(/[\r\n]/g,' ').slice(0,180)
+          return {failure:detail}
+        }
+        render() {
+          if (!this.state.failure) return this.props.children
+          return h('section',{role:'alert',className:'dls-platform-failure',style:{padding:28}},
+            h('h2',null,t('工作台暂时无法显示')),
+            h('p',null,`Studio · ${this.state.failure}`),
+            h('button',{type:'button',onClick:()=>this.setState({failure:null})},t('重试打开')),
+            h('button',{type:'button',onClick:this.props.exit || (()=>{platformMode.leave();ctx.get('layout')?.selectPanel(null)})},t('返回会话')))
+        }
+      }
+      const platformMode=createStudioPlatform(React,ctx,t,css,projectTabs,BoundStudio,PanelBoundary)
+      function Panel({useSessions,useWorkspaces}) {
+        return h(PanelBoundary,null,h(ProjectPanel,{useSessions,useWorkspaces}))
+      }
+      ctx.slots.inject('main',() => ctx.slots.register({name:'main',key:id},Panel))
+      ctx.slots.inject('sidebar.panellist',() => ctx.slots.register({name:'sidebar.panellist',id,order:26,label:()=>t('深度学习工作台')},Icon))
+    }
+  }
+}
+
+    return studioClient(require('react'),".dls-frame { display:flex; flex-direction:column; width:100%; height:100%; min-height:0; }\n.dls-session { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 14px; font-size:12px; color:var(--dsw-alias-label-secondary,GrayText); border-bottom:1px solid var(--dsw-alias-border-l1,ButtonBorder); }\n.dls-session select { min-width:128px; max-width:48%; padding:4px; color:var(--dsw-alias-label-primary,CanvasText); background:var(--dsw-alias-bg-layer-1,Canvas); border:1px solid var(--dsw-alias-border-l2,ButtonBorder);border-radius:5px; }\n.dls-session small { margin-left:auto; font-size:12px; }\n.dls-desktop {\n  --dls-bg: var(--dsw-alias-bg-base, Canvas);\n  --dls-surface: var(--dsw-alias-bg-layer-1, Canvas);\n  --dls-fill: var(--dsw-alias-bg-layer-2, ButtonFace);\n  --dls-ink: var(--dsw-alias-label-primary, CanvasText);\n  --dls-muted: var(--dsw-alias-label-secondary, GrayText);\n  --dls-line: var(--dsw-alias-border-l1, ButtonBorder);\n  --dls-stroke: var(--dsw-alias-border-l2, ButtonBorder);\n  --dls-brand: var(--dsw-alias-brand-primary, LinkText);\n  --dls-error: var(--dsw-alias-state-error-primary, MarkText);\n  --dls-success: var(--dsw-alias-state-success-primary, CanvasText);\n  --dls-accent: color-mix(in srgb, var(--dls-brand) 11%, var(--dls-surface));\n  --dls-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;\n  display:flex; flex:1 1 0; overflow:hidden; min-height:0; min-width:0;\n  color:var(--dls-ink); background:var(--dls-bg);\n  container: dls-layout / inline-size;\n}\n.dls-desktop:fullscreen { width:100vw; height:100vh; }\n.dls-desktop > .dls-root { flex:1 1 0; }\n.dls-model-stage {display:flex; flex:1; min-height:0; min-width:0; position:relative;overflow:hidden;}\n.dls-ai-dock {\n  display:flex;flex-direction:column;flex:0 0 clamp(320px,var(--dls-dock-width),43%);\n  min-width:0;min-height:0;overflow:hidden;background:var(--dls-surface);\n  border-left:1px solid var(--dls-line);\n}\n.dls-desktop > .dls-ai-dock[hidden] {display:none}\n.dls-ai-header {display:flex; align-items:center; justify-content:space-between; padding:14px 16px; font-size:14px;}\n.dls-ai-header small,.dls-ref-card small,.dls-ref-empty {font-size:12px;color:var(--dls-muted)}\n.dls-ref-empty {padding:0 16px 14px;border-bottom:1px solid var(--dls-line)}\n.dls-ref-card {margin:0 12px 10px;border:1px solid var(--dls-line);background:var(--dls-bg);border-radius:12px; padding:10px 12px;max-height:38%;overflow:auto;font-size:12px;flex-shrink:0;}\n.dls-ref-title,.dls-ref-tools {display:flex;align-items:center;gap:9px;}\n.dls-ref-title span {font:12px/1.55 var(--dls-mono);flex:1;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:var(--dls-muted)}\n.dls-ref-title strong {flex:none;color:var(--dls-brand)}\n.dls-ref-tools {justify-content:space-between;flex-wrap:wrap}\n.dls-ref-card > pre {max-height:5.1em; overflow:auto; margin:9px 0; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; font:12px/1.6 var(--dls-mono);}\n.dls-ref-card > pre.is-open {max-height:18em}\n.dls-ref-card button {color:inherit;cursor:pointer; background:transparent; padding:4px 6px; font:inherit; border:0;border-radius:6px}\n.dls-ref-card button:hover {background:var(--dls-fill)}\n.dls-ref-card button.dls-add-quote {color:var(--dls-brand);border:1px solid var(--dls-line);background:var(--dls-accent);font-weight:600;padding:6px 11px;}\n.dls-ref-card button:disabled {opacity:.52;cursor:default}\n.dls-dock-resize {padding:0;flex:none;width:5px;cursor:col-resize;touch-action:none;background:var(--dls-surface);border:0;border-left:1px solid var(--dls-line)}\n.dls-dock-resize:hover,.dls-dock-resize:focus-visible {background:var(--dls-brand)}\n@container dls-layout (max-width: 990px) {\n  .dls-ai-dock {flex-basis: min(42%,380px)}\n}\n@container dls-layout (max-width: 740px) {\n  .dls-desktop > .dls-root {flex:1 0 56%;width:100%;}\n  .dls-ai-dock {flex:1 1 44%;width:100%;border-left:0;border-top:1px solid var(--dls-line)}\n  .dls-dock-resize {display:none}\n}\n.dls-frame {container:dls-shell / inline-size;}\n@container dls-shell (max-width: 740px) { .dls-desktop {flex-direction:column;} }\n.dls-root {\n  container: studio / inline-size;\n  display: flex;\n  flex-direction: column;\n  width: 100%; height: 100%; min-height: 0; min-width: 0;\n  overflow: auto;\n  background: var(--dls-bg); color: var(--dls-ink);\n  font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;\n  accent-color: var(--dls-brand);\n}\n.dls-root *, .dls-root { box-sizing: border-box; }\n.dls-root [hidden] { display: none; }\n.dls-root :is(button, input, select) {\n  font: inherit; color: inherit; min-width: 0; min-height: 30px;\n  border: 1px solid var(--dls-line); border-radius: 7px;\n  background: var(--dls-surface); padding: 4px 10px;\n}\n.dls-root button, .dls-root summary { cursor: pointer; }\n.dls-root button:hover:enabled, .dls-root summary:hover { background: var(--dls-fill); }\n.dls-root button:disabled, .dls-root input:disabled { opacity: .48; cursor: default; }\n.dls-root :focus-visible { outline: 2px solid var(--dls-brand); outline-offset: -2px; }\n.dls-root button.dls-primary, .dls-root button[aria-pressed=true] {\n  background: var(--dls-accent); color: var(--dls-brand);\n  border-color: color-mix(in srgb, var(--dls-brand) 45%, transparent); font-weight: 600;\n}\n.dls-root button.dls-primary:hover:enabled { background: color-mix(in srgb, var(--dls-brand) 19%, var(--dls-surface)); }\n.dls-root :is(input:not([type=range]), select) { width: 100%; background: var(--dls-bg); border-color: var(--dls-stroke); }\n.dls-root .dls-tools input[type=search] { flex: 1 1 100px; }\n.dls-root .dls-tree > input[type=search] { flex: 0 0 32px; height: 32px; }\n.dls-root input[type=range] { flex: 1 1 100px; padding: 0; border: 0; cursor: pointer; }\n.dls-root progress { flex: 1; height: 6px; }\n.dls-root label { display: grid; gap: 5px; font-weight: 500; }\n.dls-root label input { font: 13px/1.6 var(--dls-mono); padding: 8px 11px; }\n.dls-root small, .dls-hint, .dls-root dt { color: var(--dls-muted); font-size: 12px; }\n.dls-root p, .dls-root dl, .dls-root pre, .dls-root h2 { margin: 0; }\n.dls-root :is(p, li, dd, code, summary, strong, pre, button) { overflow-wrap: anywhere; }\n.dls-root pre, .dls-root code { font: 12px/1.65 var(--dls-mono); }\n.dls-root pre { padding: 12px; background: var(--dls-bg); border: 1px solid var(--dls-line); border-radius: 8px; white-space: pre-wrap; overflow: auto; }\n.dls-root dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding-block: 4px; border-bottom: 1px solid var(--dls-line); }\n.dls-root dt { flex-shrink: 0; }\n.dls-root dd { margin: 0; text-align: right; font: 12px/1.6 var(--dls-mono); }\n.dls-tools, .dls-header, .dls-bar, .dls-tabs, .dls-identity, .dls-status, .dls-zoom { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.dls-header, .dls-bar, .dls-status, .dls-playback, .dls-root > .dls-tools { background: var(--dls-surface); border-bottom: 1px solid var(--dls-line); padding: 8px 14px; }\n.dls-header, .dls-bar { justify-content: space-between; }\n.dls-header { padding-block: 12px; }\n.dls-identity { gap: 12px; flex-wrap: nowrap; min-width: 0; }\n.dls-identity svg, .dls-intro > small { color: var(--dls-brand); }\n.dls-name { display: grid; min-width: 0; font-size: 15px; }\n.dls-name small, .dls-status span, .dls-row button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36cqw; }\n.dls-status { font-size: 12px; color: var(--dls-muted); gap: 6px 16px; }\n.dls-alert, .dls-root b { color: var(--dls-error); }\n.dls-good { color: var(--dls-success); }\n.dls-ok, .dls-warn { display: flex; align-items: center; gap: 12px; justify-content: space-between; overflow-wrap: anywhere; white-space: pre-wrap; padding: 10px 14px; background: var(--dls-accent); }\n.dls-warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, Mark) 12%, var(--dls-surface)); }\n.dls-root > :is(.dls-ok,.dls-warn), .dls-record > .dls-warn { max-height: 130px; overflow: auto; flex-shrink: 0; }\n.dls-root > :is(.dls-ok,.dls-warn) button { flex-shrink: 0; }\n.dls-history { display: grid; padding: 0 12px 12px; background: var(--dls-surface); gap: 4px; max-height: 35%; overflow: auto; flex: none; }\n.dls-history button { text-align: left; }\n.dls-welcome, .dls-canvas { background: radial-gradient(var(--dls-line) .9px, transparent 1px) 0 0 / 19px 19px, var(--dls-bg); }\n.dls-welcome { display: flex; overflow: auto; flex: 1 0 280px; padding: clamp(12px, 4cqw, 52px); }\n.dls-intro { width: min(100%, 640px); min-width: 0; margin: auto; padding: clamp(16px, 4cqw, 36px); border-radius: 16px; border: 1px solid var(--dls-line); background: var(--dls-surface); }\n.dls-intro > small { font-weight: 600; letter-spacing: .12em; }\n.dls-intro h2 { margin-block: 8px; font-size: 23px; font-weight: 600; }\n.dls-intro > .dls-group, .dls-intro > .dls-warn { border-top: 1px solid var(--dls-line); padding-top: 18px; margin-top: 18px; gap: 14px; }\n.dls-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }\n.dls-record, .dls-review, .dls-center, .dls-tree, .dls-inspector, .dls-plot, .dls-graph, .dls-trace {\n  display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1;\n}\n.dls-record { flex: 1 0 460px; }\n.dls-panes { display: flex; min-height: 0; flex: 1; overflow: auto; background: var(--dls-surface); }\n.dls-tree { flex: 0 0 min(var(--dls-left), 27%); padding: 10px; gap: 10px; }\n.dls-tree > .dls-tools { font-size: 12px; }\n.dls-tree > .dls-tools strong { margin-right: auto; }\n.dls-root .dls-tree button { font-size: 12px; padding: 3px 6px; border: 0; min-height: 26px; background: transparent; }\n.dls-row { display: flex; align-items: center; border-radius: 6px; }\n.dls-row[data-active=true], .dls-code span[data-active=true] { background: var(--dls-accent); color: var(--dls-brand); }\n.dls-row button:first-child, .dls-indent { flex: 0 0 22px; }\n.dls-row button:last-child { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 5px; font-family: var(--dls-mono); }\n.dls-root .dls-grip { flex: 0 0 5px; cursor: col-resize; border: 0; border-radius: 0; padding: 0; touch-action: none; background: linear-gradient(to right, transparent 2px, var(--dls-line) 2px 3px, transparent 3px); }\n.dls-root .dls-grip:hover:enabled { background: var(--dls-brand); }\n.dls-center { min-width: 276px; }\n.dls-center > .dls-scroll { padding: 14px; }\n.dls-inspector { flex: 0 0 min(var(--dls-right), 33%); padding: 10px 12px; gap: 10px; }\n.dls-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }\n.dls-tabs { gap: 2px; }\n.dls-tabs button { background: transparent; border-color: transparent; }\n.dls-scroll > .dls-tabs { margin-bottom: 12px; }\n.dls-plot > .dls-tools, .dls-graph > .dls-tools, .dls-trace > .dls-tools { padding: 8px 12px; }\n.dls-plot > .dls-hint, .dls-graph > .dls-hint { padding: 3px 12px; max-height: 60px; overflow: auto; }\n.dls-canvas { flex: 1; position: relative; min-height: 130px; overflow: hidden; border-block: 1px solid var(--dls-line); }\n.dls-canvas svg { position: absolute; inset: 0; touch-action: none; user-select: none; cursor: grab; }\n.dls-canvas svg:active { cursor: grabbing; }\n.dls-edge { fill: none; stroke: var(--dls-muted); stroke-width: 1.4; }\n.dls-edge[data-lit=true] { stroke: var(--dls-brand); stroke-width: 2.2; }\n.dls-node { cursor: pointer; }\n.dls-node rect { fill: var(--dls-surface); stroke: var(--dls-stroke); stroke-width: 1.5; }\n.dls-node text { fill: var(--dls-ink); font: 600 13px var(--dls-mono); }\n.dls-node text:last-child { fill: var(--dls-muted); font: 11px var(--dls-mono); }\n.dls-node:is(:hover, :focus-visible, [aria-pressed=true]) rect { fill: var(--dls-accent); stroke: var(--dls-brand); stroke-width: 2.4; }\n.dls-node[data-alert=true] rect { stroke: var(--dls-error); }\n.dls-zoom { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 100%; border: 1px solid var(--dls-line); border-radius: 10px; padding: 3px; background: var(--dls-surface); font-size: 12px; }\n.dls-zoom button { border: 0; }\n.dls-empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 20px; color: var(--dls-muted); pointer-events: none; }\n.dls-empty button { pointer-events: auto; margin-top: 10px; }\n.dls-trace .dls-scroll button { width: 100%; display: flex; text-align: left; align-items: baseline; gap: 10px; border: 0; border-bottom: 1px solid var(--dls-line); border-radius: 0; }\n.dls-trace button span { flex: 1; font-family: var(--dls-mono); }\n.dls-trace button small { min-width: 34px; }\n.dls-playback { display: grid; gap: 6px; border-top: 1px solid var(--dls-line); font-size: 12px; color: var(--dls-muted); }\n.dls-playback button, .dls-playback strong { color: var(--dls-ink); }\n.dls-tensor { border: 1px solid var(--dls-line); border-radius: 8px; padding: 9px; }\n.dls-tensor > summary { font: 12px/1.6 var(--dls-mono); }\n.dls-tensor > * + * { margin-top: 8px; }\n.dls-stats dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); column-gap: 10px; }\n.dls-code span { display: block; white-space: pre; min-width: max-content; }\n.dls-code small { display: inline-block; width: 5ch; margin-right: 2ch; text-align: right; }\n.dls-pair { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr)); }\n.dls-pair section { min-width: 0; }\n@container studio (max-width: 920px) {\n  .dls-header,.dls-bar {gap:6px}\n  .dls-header .dls-tools {gap:4px}\n  .dls-header .dls-tools button {font-size:12px;padding:3px 6px;}\n  .dls-header .dls-identity {display:none;}\n  .dls-status span:first-of-type {max-width:120px;}\n  .dls-tree {flex-basis:160px;}\n}\n@container studio (max-width: 640px) {\n  .dls-panes { display: grid; grid-template-columns: 1fr; align-content: start; }\n  .dls-root .dls-grip { display: none; }\n  .dls-tree { max-height: 220px; border-bottom: 1px solid var(--dls-line); }\n  .dls-center { min-height: 410px; min-width: 0; max-height: 600px; }\n  .dls-inspector { border-top: 1px solid var(--dls-line); max-height: 550px; }\n  .dls-root .dls-tabs button, .dls-playback button, .dls-bar button { padding-inline: 6px; }\n  .dls-header, .dls-bar, .dls-playback { padding: 6px; }\n  .dls-record { flex-basis: 650px; }\n  .dls-name small, .dls-status span, .dls-row button span { max-width: 68cqw; }\n}\n\n.dls-formula {\n  width: 100%; min-width: 0; padding: 12px;\n  background: var(--dls-surface); color: var(--dls-ink);\n  border: 1px dashed var(--dls-brand); border-radius: 10px;\n  font-size: 13px; line-height: 1.55; text-align: left; white-space: normal;\n  overflow-wrap: anywhere; user-select: text;\n}\n.dls-formula .dls-formula-heading {\n  display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  font-size: 14px;\n}\n.dls-formula .dls-formula-heading button {\n  flex: none; width: 30px; padding: 0; font-size: 18px; line-height: 1;\n}\n.dls-formula .dls-formula-source { color: var(--dls-brand); font-size: 12px; }\n.dls-formula .dls-formula-equations {\n  display: grid; grid-template-columns: minmax(max-content, 1fr); gap: 8px;\n  margin: 9px 0; padding: 12px 8px; overflow-x: auto;\n  background: var(--dls-accent); border-radius: 7px;\n}\n.dls-formula math {\n  font-family: 'Cambria Math', 'STIX Two Math', math;\n  font-size: 17px; text-transform: none; letter-spacing: normal;\n}\n.dls-formula p { color: var(--dls-muted); font-size: 12px; line-height: 1.65; }\n.dls-formula .dls-formula-params {\n  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; font-size: 12px;\n}\n.dls-formula .dls-formula-params span {\n  padding: 2px 6px; border-radius: 5px; background: var(--dls-fill);\n}\n\n.dls-arch {\n  --wire: color-mix(in srgb, var(--dls-ink) 72%, var(--dls-bg));\n  --arch-selected:#ffb51b; --arch-linked:#28def2; --arch-active-ink:#102034;\n  --arch-route:light-dark(#c43c00,#ff942e);\n  display:flex; flex:1; flex-direction:column; min-height:180px; min-width:0;\n  overflow:hidden; color:var(--dls-ink); background:var(--dls-surface);\n}\n.dls-arch .arch-tools, .dls-arch .arch-key {\n  display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:6px 10px;\n  font-size:12px; color:var(--dls-muted);\n}\n.dls-arch .arch-tools button { padding:3px 8px; min-height:27px; color:var(--dls-ink); font-size:12px; }\n.dls-arch .arch-tools button:first-child, .dls-arch .arch-tools button:nth-child(3) { font-size:16px; width:28px; padding:0; line-height:1; }\n.dls-arch .arch-tools span { min-width:39px; text-align:center; font-variant-numeric:tabular-nums; }\n.dls-arch .arch-static { color:var(--dls-brand); border:1px solid var(--dls-line); border-radius:6px; padding:3px 7px; font-weight:600; }\n.dls-arch .arch-tools .arch-location { font:12px var(--dls-mono); margin-left:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1; }\n.dls-arch .arch-flow { min-height:0; max-height:40%; overflow:auto; color:var(--dls-muted); font-size:12px; }\n.dls-arch .arch-actions, .dls-arch .arch-steps { display:flex; align-items:center; gap:6px; padding:0 10px 6px; }\n.dls-arch .arch-actions { flex-wrap:wrap; }\n.dls-arch .arch-table { margin:0 10px 6px; color:var(--dls-ink); }\n.dls-arch .arch-table table { width:100%; border-collapse:collapse; font-size:12px; }\n.dls-arch .arch-table :is(th,td) { padding:4px 6px; text-align:left; vertical-align:top; border-bottom:1px solid var(--dls-line); overflow-wrap:anywhere; }\n.dls-arch .arch-table thead th { position:sticky; top:0; background:var(--dls-surface); }\n.dls-arch .arch-table button { max-width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; }\n.dls-arch .arch-table span { color:var(--dls-muted); }\n.dls-arch .arch-table code { font:12px var(--dls-mono); }\n.dls-arch .arch-table [data-selected=true] { background:color-mix(in srgb,var(--dls-brand) 10%,transparent); }\n.dls-arch .arch-actions code { min-width:60px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--dls-brand); }\n.dls-arch .arch-flow :is(button,select) { min-height:27px; font-size:12px; padding:3px 8px; color:var(--dls-ink); }\n.dls-arch .arch-actions select { max-width:min(100%,250px); background:var(--dls-bg); border:1px solid var(--dls-line); border-radius:6px; }\n.dls-arch .arch-actions input.arch-shape-hint { width:166px; min-height:27px; padding:3px 8px; font-size:12px; }\n.dls-arch .arch-actions [aria-invalid=true] { border-color:var(--dls-error); }\n.dls-arch .arch-actions [role=alert] { color:var(--dls-error); }\n.dls-arch .arch-steps { overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin; }\n.dls-arch .arch-step { display:flex; align-items:center; gap:4px; flex:none; }\n.dls-arch .arch-step button:first-child { display:grid; gap:2px; text-align:left; max-width:310px; white-space:nowrap; }\n.dls-arch .arch-step :is(strong,span) { overflow:hidden; text-overflow:ellipsis; }\n.dls-arch .arch-step span { font:11px var(--dls-mono); }\n.dls-arch .arch-step [aria-current=step] { border-color:var(--dls-brand); color:var(--dls-brand); }\n.dls-arch .arch-gaps { padding:0 10px 6px; overflow:auto; overflow-wrap:anywhere; max-height:7em; }\n.dls-arch .arch-gaps summary { cursor:pointer; }\n.dls-arch .arch-card[data-related=false] > .arch-pick:not(:hover,:focus-visible,[aria-pressed=true]) { opacity:.62; }\n.dls-arch .arch-area {\n  position:relative; flex:1; min-height:0; overflow:hidden; border-block:1px solid var(--dls-line);\n  background:radial-gradient(color-mix(in srgb,var(--dls-ink) 10%,transparent) .8px,transparent 1px) 0 0 / 20px 20px,var(--dls-bg);\n}\n.dls-arch .arch-svg { position:absolute; inset:0; user-select:none; touch-action:none; cursor:grab; }\n.dls-arch .arch-svg:active { cursor:grabbing; }\n.dls-arch [data-tone=sky] { --paper:#d8ecff; --rim:#537da9; }\n.dls-arch [data-tone=peach] { --paper:#ffdfc4; --rim:#b37446; }\n.dls-arch [data-tone=mint] { --paper:#cef3e5; --rim:#458a7c; }\n.dls-arch [data-tone=gold] { --paper:#fff0b9; --rim:#ad8430; }\n.dls-arch [data-tone=lilac] { --paper:#e7e0ff; --rim:#8169b3; }\n.dls-arch [data-tone=rose] { --paper:#ffe0e8; --rim:#b65d7c; }\n.dls-arch .arch-pill { fill:#fff;fill-opacity:.74;stroke:var(--rim);stroke-opacity:.58;stroke-width:1; }\n.dls-arch .arch-svg .arch-count { font:700 13px var(--dls-mono); }\n.dls-arch .arch-echo {fill:var(--paper);opacity:.45;stroke:var(--rim);stroke-width:1.6;}\n.dls-arch .arch-svg .arch-op {font-size:16px;font-weight:650;}\n.dls-arch .arch-svg .arch-disclosure {font:600 23px var(--dls-mono);}\n.dls-arch .arch-svg .arch-note {fill:var(--dls-ink);font-size:12px;font-weight:500;}\n.dls-arch .arch-svg .arch-variable {fill:var(--dls-ink);font:italic 15px Georgia,serif;}\n.dls-arch .arch-wires .arch-link { stroke-dasharray:6 3; stroke-width:1.9; }\n.dls-arch .arch-attention-title:hover .arch-body {fill:#f1ecff;}\n.dls-arch .arch-link { stroke:var(--wire); fill:none; stroke-width:1.65; stroke-linejoin:round; }\n.dls-arch .arch-link[data-conditional=true] { stroke-dasharray:1 5; stroke-linecap:round; stroke-width:2.2; }\n.dls-arch .arch-head { fill:var(--wire); }\n.dls-arch .arch-link[data-lit=true] { stroke:var(--arch-route); stroke-width:3.8; stroke-linecap:round; }\n.dls-arch .arch-link[data-lit=true][data-conditional=true] { stroke-dasharray:2 6; }\n.dls-arch .arch-head[data-lit=true] { fill:var(--arch-route); }\n.dls-arch .arch-frame { fill:color-mix(in srgb,var(--paper) 9%,var(--dls-surface)); stroke:var(--rim); stroke-dasharray:5 4; stroke-width:1.7; }\n.dls-arch .arch-svg [role=button] { cursor:pointer; outline:none; }\n.dls-arch .arch-body, .dls-arch .arch-end rect { fill:var(--paper); stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-pick[data-alert=true] .arch-body { stroke:var(--dls-error); stroke-width:3; }\n.dls-arch .arch-pick[data-containing=true] .arch-body { stroke:var(--dls-brand); stroke-width:3; stroke-dasharray:7 3; }\n.dls-arch .arch-svg [role=button]:is(:hover,:focus-visible,[aria-pressed=true]) > rect {\n  stroke:var(--dls-brand); stroke-width:3; filter:drop-shadow(0 2px 4px color-mix(in srgb,var(--dls-brand) 30%,transparent));\n}\n.dls-arch .arch-svg [role=button]:focus-visible > rect { stroke-dasharray:6 3; }\n.dls-arch .arch-svg text { pointer-events:none; fill:#192940; font-size:13px; }\n.dls-arch .arch-svg .arch-title { font-size:17px; font-weight:680; letter-spacing:.05px; }\n.dls-arch .arch-svg .arch-caption { fill:#41526a; font:12px var(--dls-mono); }\n.dls-arch .arch-svg .arch-detail { fill:#31445e; font-size:12px; font-weight:600; }\n.dls-arch .arch-svg .arch-port-title { font-size:12px; font-weight:650; fill:#42536b; }\n.dls-arch .arch-svg .arch-shape { font:600 13px var(--dls-mono); }\n.dls-arch .arch-svg .arch-fn { font:italic 700 20px Georgia,serif; }\n.dls-arch .arch-ports circle { fill:white; stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-toggle rect { fill:#ffffffc9; stroke:var(--rim); stroke-width:1.2; }\n.dls-arch .arch-toggle path { fill:none; stroke:#192940; stroke-width:2; stroke-linecap:round; }\n/* A semantic fill replaces each category colour. Scope to the immediate\n   header, otherwise a selected container would tint every nested child. */\n.dls-arch [data-flow=linked] { --paper:var(--arch-linked); --rim:#006e83; }\n.dls-arch [data-flow=selected] { --paper:var(--arch-selected); --rim:#a53b00; }\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) > :is(.arch-body,rect:not([class])) {\n  fill:var(--paper); stroke:var(--rim); stroke-width:2.6; filter:none;\n}\n.dls-arch .arch-svg :is(.arch-card[data-flow=selected]>.arch-pick,.arch-end[data-flow=selected],.arch-part[data-flow=selected]) > :is(.arch-body,rect:not([class])) {\n  stroke-width:4; stroke:var(--rim); filter:drop-shadow(0 0 2px var(--arch-selected));\n}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-frame {stroke:var(--paper); stroke-width:3;}\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) text {fill:var(--arch-active-ink);}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-pick[data-alert=true] > .arch-body {stroke:var(--dls-error);stroke-width:4;stroke-dasharray:8 3;}\n.dls-arch .arch-svg [data-flow] > .arch-pick:focus-visible > .arch-body,\n.dls-arch .arch-svg [data-flow]:focus-visible > rect {stroke-dasharray:6 3;}\n.dls-arch .arch-swatch::before {content:'';display:inline-block;vertical-align:-1px;width:12px;height:10px;margin-right:5px;border:1px solid var(--rim);border-radius:3px;background:var(--paper);}\n.dls-arch .arch-key { gap:4px 14px; font-size:11px; }\n.dls-arch .arch-key span:last-child { margin-left:auto; }\n.dls-arch .arch-none { position:absolute; inset:0; display:grid; place-content:center; color:var(--dls-muted); pointer-events:none; }\n.dls-arch .arch-formula {\n  position:absolute; top:8px; right:8px; width:min(390px,100% - 16px); max-height:calc(100% - 16px);\n  overflow:auto; overscroll-behavior:contain; border:1px solid var(--dls-stroke); border-radius:12px;\n  background:var(--dls-surface); box-shadow:0 8px 32px #0002;\n}\n.dls-arch .arch-area { container: archviewport / inline-size; }\n@container archviewport (max-width:1150px) {\n  .dls-arch .arch-formula {width:min(330px,100% - 16px);max-height:45%;}\n}\n@container archviewport (max-width:670px) {\n  .dls-arch .arch-formula {width:calc(100% - 16px);top:auto;bottom:8px;max-height:38%;}\n}\n\n.dls-codeview {\n  display: flex; flex-direction: column; gap: 9px; min-width: 0;\n  color: var(--dls-ink); background: var(--dls-bg);\n}\n.dls-codeview-bar, .dls-codeview-related {\n  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;\n  color: var(--dls-muted); font-size: 12px;\n}\n.dls-codeview-bar code { color: var(--dls-ink); margin-right: auto; }\n.dls-codeview-bar small { font: 11px var(--dls-mono); color: var(--dls-success); }\n.dls-codeview-bar label { min-width: 0; }\n.dls-codeview [role=alert] { color: var(--dls-error); overflow-wrap: anywhere; }\n.dls-codeview-related { max-height: 82px; overflow: auto; flex: none; }\n.dls-codeview-editor { flex: 1 0 270px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }\n.dls-codeview-editor [role=status] { margin-left: auto; }\n.dls-codeview-viewport {\n  position: relative; display: flex; align-items: flex-start; flex: 1 1 0; min-height: 0;\n  overflow: auto; overscroll-behavior: contain; border-radius: 8px; border: 1px solid var(--dls-stroke);\n  --dls-code-height: 23px; --dls-code-surface: #121923;\n  --dls-code-target: color-mix(in srgb, var(--dls-brand) 19%, #1d2b40);\n  background: var(--dls-code-surface); color: #dce5f0; direction: ltr;\n  font: 13px/var(--dls-code-height) var(--dls-mono); font-variant-ligatures: none;\n}\n.dls-codeview-gutter {\n  position: sticky; left: 0; z-index: 1; flex: none; min-width: 5ch; padding-block: 8px;\n  background: #17212e; border-right: 1px solid #304156; user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button {\n  display: block; width: 100%; text-align: right; padding: 0 10px; min-height: 0;\n  height: var(--dls-code-height); white-space: nowrap; font: inherit; border: 0; border-radius: 0;\n  color: #97abc2; background: transparent; user-select: none; -webkit-user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button[data-target=true], .dls-codeview-text [data-target=true] { background: var(--dls-code-target); color: #fff; }\n.dls-codeview .dls-codeview-gutter button[data-target=true] { box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview .dls-codeview-gutter button:hover:enabled,\n.dls-codeview .dls-codeview-gutter button[aria-pressed=true] { color: #fff; background: #31577d; }\n.dls-codeview-text { flex: none; width: max-content; min-width: calc(100% - 5ch); padding-block: 8px; }\n.dls-codeview-text, .dls-codeview-text * {\n  -webkit-user-select: text !important; user-select: text !important; cursor: text;\n  white-space: pre; tab-size: 4;\n}\n.dls-codeview-text [data-line] { height: var(--dls-code-height); padding-inline: 14px 28px; }\n.dls-codeview-text [data-selected=true] { background: #203d5c; box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview-text ::selection { color: #fff; background: #315d90; }\n.dls-codeview-text [data-token=keyword] { color: #d4a6ff; font-weight: 600; }\n.dls-codeview-text [data-token=comment] { color: #91a6b7; font-style: italic; }\n.dls-codeview-text [data-token=string] { color: #a9daa0; }\n.dls-codeview-text [data-token=definition] { color: #83ccff; font-weight: 600; }\n.dls-codeview-text [data-token=call] { color: #94c8ff; }\n.dls-codeview-text [data-token=decorator], .dls-codeview-text [data-token=builtin] { color: #ffd68f; }\n.dls-codeview-text [data-token=constant], .dls-codeview-text [data-token=number] { color: #ffb792; }\n.dls-codeview-text [data-token=receiver] { color: #f699bc; }\n.dls-codeview-text [data-token=type], .dls-codeview-text [data-token=operator] { color: #84dcd5; }\n\n.dls-ws-home {\n  --ws-base:var(--dsw-alias-bg-base,Canvas);\n  --ws-panel:var(--dsw-alias-bg-layer-1,Canvas);\n  --ws-fill:var(--dsw-alias-bg-layer-2,ButtonFace);\n  --ws-ink:var(--dsw-alias-label-primary,CanvasText);\n  --ws-muted:var(--dsw-alias-label-secondary,GrayText);\n  --ws-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --ws-stroke:var(--dsw-alias-border-l2,ButtonBorder);\n  --ws-brand:var(--dsw-alias-brand-primary,LinkText);\n  --ws-wash:color-mix(in srgb,var(--ws-brand) 8%,var(--ws-panel));\n  container:dls-ws / inline-size;\n  flex:1;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;\n  font-size:14px;line-height:1.6;color:var(--ws-ink);background:var(--ws-base);\n}\n.dls-ws-home * {box-sizing:border-box;min-width:0}\n.dls-ws-content {max-width:1040px;margin:auto;padding:clamp(16px,4.5cqi,54px);display:grid;gap:20px}\n.dls-ws-home :is(h1,h2,p) {margin:0}\n.dls-ws-home h1 {font-size:clamp(23px,3.5cqi,31px);line-height:1.3;font-weight:650;letter-spacing:.02em}\n.dls-ws-home h2 {font-size:17px;font-weight:600}\n.dls-ws-home p {color:var(--ws-muted);line-height:1.8;font-size:14px}\n.dls-ws-home small,.dls-ws-home code {font-size:12px;color:var(--ws-muted)}\n.dls-ws-home code {font-family:ui-monospace,'Cascadia Code',Consolas,monospace;display:block;overflow-wrap:anywhere;user-select:text}\n.dls-ws-home svg {flex:none;color:var(--ws-brand)}\n.dls-ws-line,.dls-ws-heading,.dls-ws-actions,.dls-ws-options,.dls-ws-status {display:flex;align-items:center;gap:12px;flex-wrap:wrap}\n.dls-ws-line {justify-content:space-between}\n.dls-ws-heading {font-size:16px;font-weight:600;gap:9px}\n.dls-ws-card {background:var(--ws-panel);border:1px solid var(--ws-edge);border-radius:16px;box-shadow:0 4px 16px color-mix(in srgb,var(--ws-ink) 4%,transparent);overflow:hidden}\n.dls-ws-hero,.dls-ws-form {display:grid;gap:14px;padding:clamp(18px,4cqi,40px)}\n.dls-ws-hero {background:radial-gradient(ellipse at 100% 0%,color-mix(in srgb,var(--ws-brand) 13%,transparent),transparent 68%),var(--ws-panel)}\n.dls-ws-hero p {max-width:54em;text-wrap:pretty}\n.dls-ws-actions {margin-top:6px}\n.dls-ws-home :is(button,input,select) {font:inherit;line-height:1.5;color:inherit;border-radius:9px;border:1px solid var(--ws-stroke);background:var(--ws-panel);padding:8px 12px;max-width:100%}\n.dls-ws-home :is(button,select) {cursor:pointer}\n.dls-ws-home :is(button,input,select):disabled {cursor:default;opacity:.55}\n.dls-ws-home :is(button,input,select):focus-visible {outline:2px solid var(--ws-brand);outline-offset:-2px}\n.dls-ws-home button {display:flex;align-items:center;gap:8px;justify-content:center}\n.dls-ws-home button:hover:enabled {background:var(--ws-wash);border-color:var(--ws-brand)}\n.dls-ws-home .dls-ws-primary {color:var(--ws-base);border-color:var(--ws-ink);background:var(--ws-ink);padding-inline:18px;font-weight:600}\n.dls-ws-home .dls-ws-primary svg {color:inherit}\n.dls-ws-home .dls-ws-primary:hover:enabled {background:color-mix(in srgb,var(--ws-ink) 88%,var(--ws-base));color:var(--ws-base)}\n.dls-ws-home .dls-ws-quiet {font-size:13px;color:var(--ws-brand);border-color:transparent;padding:5px 7px;background:transparent}\n.dls-ws-home .dls-ws-link {flex:1;text-align:left;gap:14px;padding:12px;border:0;background:transparent}\n.dls-ws-link span {flex:1;display:grid;gap:3px}\n.dls-ws-link :is(strong,code) {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}\n.dls-ws-home .dls-ws-current {margin-top:10px;border:1px solid var(--ws-edge);background:var(--ws-base);padding:14px 16px}\n.dls-ws-current small {color:var(--ws-brand);flex:none;font-weight:600}\n.dls-ws-search {position:relative;width:min(100%,310px)}\n.dls-ws-search svg {position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--ws-muted)}\n.dls-ws-search input {width:100%;padding-left:36px;font-size:13px}\n.dls-ws-row {display:flex;align-items:center;gap:12px;padding:7px 14px 7px 7px}\n.dls-ws-row + .dls-ws-row {border-top:1px solid var(--ws-edge)}\n.dls-ws-options {max-width:45%;flex-wrap:nowrap;gap:5px}\n.dls-ws-options select {max-width:230px;font-size:12px;padding:6px;background:var(--ws-base);text-overflow:ellipsis}\n.dls-ws-options button {flex:none}\n.dls-ws-empty {text-align:center;padding:38px 16px}\n.dls-ws-form label {font-weight:600;display:grid;gap:7px}\n.dls-ws-form input {font-weight:400;width:100%}\n.dls-ws-preview {display:grid;gap:9px;background:var(--ws-wash);padding:18px;border-radius:12px}\n.dls-ws-preview code {font-size:14px;color:var(--ws-ink)}\n.dls-ws-status {font-size:13px;color:var(--ws-muted)}\n.dls-ws-status progress {accent-color:var(--ws-brand);width:110px;height:6px}\n.dls-ws-error,.dls-ws-form [role=alert] {color:var(--dsw-alias-state-error-primary,MarkText);overflow-wrap:anywhere;user-select:text}\n@container dls-ws (max-width:640px) {\n  .dls-ws-content {gap:14px}\n  .dls-ws-row {display:grid;gap:0;padding:6px}\n  .dls-ws-options {padding:0 10px 8px 10px;max-width:100%;justify-content:space-between}\n  .dls-ws-options select {flex:1}\n  .dls-ws-home .dls-ws-current {flex-wrap:wrap;gap:6px}\n  .dls-ws-current small {width:100%}\n  .dls-ws-current code {white-space:normal}\n}\n@container dls-ws (max-width:450px) {\n  .dls-ws-search,.dls-ws-actions button {width:100%}\n  .dls-ws-hero,.dls-ws-form {gap:10px}\n  .dls-ws-line {gap:8px}\n}\n\n.dls-current-project:not([hidden]) {display:flex;flex:1;min-height:0;min-width:0;overflow:hidden;}\n.dls-project-models {display:flex;flex:1 0 380px;flex-direction:column;min-width:0;min-height:0;}\n.dls-project-options,.dls-static-status {display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;}\n.dls-project-options,.dls-static-status {padding:10px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-project-options select {flex:1 1 220px;max-width:740px;font-family:var(--dls-mono);text-overflow:ellipsis;}\n.dls-project-options label {flex:1;}\n.dls-project-options small {margin-right:auto;}\n.dls-static-status {border-top:1px solid var(--dls-line);color:var(--dls-muted);gap:6px 16px;}\n.dls-static-status span:first-child {color:var(--dls-ink);font-weight:600;}\n.dls-static-status span:last-child {margin-left:auto;}\n.dls-position {text-overflow:ellipsis;overflow:hidden;white-space:nowrap;max-width:42%;direction:rtl;}\n.dls-scan-warnings {padding:6px 14px;flex:none;max-height:120px;overflow:auto;color:var(--dls-muted);font-size:12px;}\n.dls-scan-warnings p {line-height:1.8;}\n.dls-scan-result {margin:auto;display:flex;flex-direction:column;align-items:center;gap:14px;max-width:min(500px,94%);padding:18px;text-align:center;}\n.dls-scan-result strong {font-size:17px;}\n.dls-scan-result progress {flex:none;width:130px;}\n.dls-analysis-settings {flex:none;min-height:0;max-height:36%;overflow:auto;overscroll-behavior:contain;padding:4px 14px 12px;font-size:12px;background:var(--dls-surface);border-bottom:1px solid var(--dls-stroke);}\n.dls-analysis-settings .dls-project-options {padding:8px 0;}\n.dls-diagram-export {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;}\n.dls-diagram-export code {white-space:normal;overflow-wrap:anywhere;user-select:text;}\n.dls-diagram-export [role=alert] {color:var(--dls-error);}\n.dls-project-options>.dls-diagram-export {margin:0;max-width:100%;}\n.dls-project-options>.dls-diagram-export>button:first-child {color:var(--dls-brand);background:var(--dls-accent);}\n.dls-drawing-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 14px;font-size:12px;color:var(--dls-ink);background:var(--dls-accent);}\n.dls-measured {display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;padding:6px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-measured .dls-diagram-export {margin:0;}\n.dls-measured>code {overflow-wrap:anywhere;}\n.dls-analysis-settings p {margin:8px 0 0;color:var(--dls-muted);}\n.dls-analysis-settings p code {user-select:text;color:var(--dls-ink);}\n.dls-project-nav {background:var(--dls-surface);display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 14px;border-bottom:1px solid var(--dls-line);}\n.dls-project-nav .dls-divider {height:20px;border-left:1px solid var(--dls-stroke);margin-inline:4px;}\n.dls-project-nav button {font-size:12px;}\n.dls-project-nav button:not([aria-pressed=true]) {border-color:transparent;}\n.dls-desktop .dls-project-created {padding:10px 14px;background:var(--dls-accent);line-height:1.65;font-size:12px;}\n.dls-project-created button {margin-inline:6px;}\n\n.dls-forward {flex:none;min-width:0;max-height:52%;display:flex;flex-direction:column;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}\n.dls-root .dls-forward-line {flex:none;display:flex;align-items:center;gap:12px;text-align:left;border:0;border-radius:0;padding:7px 14px;}\n.dls-forward-line strong,.dls-forward-line span:last-child {flex:none;color:var(--dls-brand);}\n.dls-forward code,.dls-forward pre,.dls-forward input {font-family:var(--dls-mono);}\n.dls-forward-summary {min-width:0;flex:1;display:flex;flex-wrap:wrap;gap:2px 14px;white-space:normal;max-height:7em;overflow:auto;overscroll-behavior:contain;}\n.dls-forward-summary code {min-width:0;overflow-wrap:anywhere;white-space:normal;font-size:12px;}\n.dls-forward-line[aria-expanded=true] .dls-forward-summary {max-height:3.4em;}\n@container studio (max-width: 560px) {\n  .dls-root .dls-forward-line {flex-wrap:wrap;justify-content:space-between;gap:4px 8px;padding:5px 10px;}\n  .dls-forward-summary {order:1;flex-basis:100%;max-height:8.5em;}\n  .dls-forward-line[aria-expanded=true] .dls-forward-summary {display:none;}\n}\n.dls-forward-body {overflow:auto;overscroll-behavior:contain;padding:0 14px 10px;}\n.dls-forward small {font-size:12px;color:var(--dls-muted);}\n.dls-forward fieldset {padding:0;min-width:0;margin:0;border:0;}\n.dls-forward-port {border-top:1px solid var(--dls-line);margin:6px 0;padding-top:2px;}\n.dls-forward-port>div,.dls-forward fieldset>div:not(.dls-forward-port),.dls-forward-actions,.dls-forward label {display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;margin:5px 0;}\n.dls-forward label {margin:0;gap:6px;min-width:0;}\n.dls-forward label:has(input:not([type=checkbox])) {flex:1 1 210px;}\n.dls-root .dls-forward label :is(input:not([type=checkbox]),select) {flex:1;min-width:7em;width:auto;padding:3px 6px;}\n.dls-root .dls-forward input[type=checkbox] {width:16px;min-height:16px;margin:0;}\n.dls-forward-preview {border-radius:7px;padding:8px 12px;background:var(--dls-fill);margin-block:8px;}\n.dls-forward-preview pre {white-space:pre-wrap;user-select:text;word-break:break-word;font-size:12px;margin:5px 0;}\n.dls-forward p {margin:5px 0;}\n.dls-forward [role=alert],.dls-forward-preview p {color:var(--dls-error);}\n.dls-forward-actions progress {max-width:110px;}\n\n/* dls-experiment-start */\n.dls-exp-page {display:flex;flex:1;height:100%;min-width:0;min-height:0;overflow:hidden;}\n.dls-experiments {\n  --exp-bg:var(--dsw-alias-bg-base,Canvas);\n  --exp-surface:var(--dsw-alias-bg-layer-1,Canvas);\n  --exp-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --exp-muted:var(--dsw-alias-label-secondary,GrayText);\n  --exp-brand:var(--dsw-alias-brand-primary,LinkText);\n  --exp-wash:color-mix(in srgb,var(--exp-brand) 7%,var(--exp-surface));\n  flex:1;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;\n  background:var(--exp-bg);color:var(--dsw-alias-label-primary,CanvasText);\n  padding:0 12px 16px;font-size:13px;line-height:1.6;overflow-wrap:anywhere;\n}\n.dls-experiments * {box-sizing:border-box;min-width:0}\n.dls-experiments button,.dls-experiments input {font:inherit;color:inherit;border:1px solid var(--exp-edge);background:var(--exp-surface);border-radius:7px;padding:5px 10px}\n.dls-experiments button {cursor:pointer;text-align:left;white-space:normal;height:auto;overflow-wrap:anywhere;max-width:100%}\n.dls-experiments button:hover {color:var(--exp-brand);background:var(--exp-wash)}\n.dls-experiments :is(input,button):focus-visible {outline:2px solid var(--exp-brand);outline-offset:1px}\n.dls-experiments .dls-exp-tools {display:flex;gap:7px;position:sticky;top:0;z-index:1;padding:12px 0 8px;background:var(--exp-bg)}\n.dls-experiments input {flex:1}\n.dls-experiments h3 {display:flex;align-items:center;gap:7px;font-size:13px;margin:6px 0 8px}\n.dls-experiments h3 span {color:var(--exp-brand);background:var(--exp-wash);padding:0 7px;border-radius:20px;font-size:12px;font-variant-numeric:tabular-nums}\n.dls-experiments article {padding:11px 13px;margin-bottom:10px;border:1px solid var(--exp-edge);border-radius:11px;background:var(--exp-surface)}\n.dls-experiments article button {display:block;border:none;padding:0;background:transparent;border-radius:3px}\n.dls-experiments article button:hover {text-decoration:underline;text-underline-offset:3px}\n.dls-experiments .dls-exp-title {font-size:14px;font-weight:600;line-height:1.5}\n.dls-experiments .dls-exp-topic,.dls-experiments .dls-exp-path,.dls-experiments p {font-size:12px;color:var(--exp-muted)}\n.dls-experiments .dls-exp-path {margin-top:8px}\n.dls-experiments .dls-exp-quote {border-inline-start:2px solid var(--exp-edge);padding-inline-start:9px;margin-top:9px}\n.dls-experiments .dls-exp-quote[data-kind=conclusion] {border-color:var(--exp-brand)}\n.dls-experiments .dls-exp-line {color:var(--exp-brand);font-size:12px;font-weight:500;margin-bottom:2px}\n.dls-experiments .dls-exp-related {display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}\n.dls-experiments .dls-exp-link {color:var(--exp-brand);font-size:12px;padding:3px 8px;border-radius:6px;background:var(--exp-wash)}\n/* dls-experiment-end */\n\n/* Anchor the studio to the existing centre track. Slot wrappers may be\n   inserted between the mount and overlay, so grid inheritance is unreliable. */\nbody:has(.dls-platform-mount:not([hidden])) [data-sidebar-right-open][data-sidebar-right-panel=\"push\"] {anchor-name:--dls-push-panel;}\nbody:has(.dls-platform-mount:not([hidden])) [data-rightbar-col] {anchor-name:--dls-right-track;}\n[data-shell-overlay]:has(.dls-platform-mount:not([hidden])) {z-index:auto;}\n.dls-platform-mount {\n  position:fixed;--dls-native-left:280px;\n  top:var(--dsh-frame-chrome-top,0px);bottom:0;\n  left:var(--dsh-windows-sidebar-width,var(--dls-native-left));\n  right:anchor(--dls-push-panel left,anchor(--dls-right-track left,0px));\n  display:flex;\n  z-index:8;pointer-events:none!important;\n}\n[data-sidebar-collapsed] .dls-platform-mount {--dls-native-left:56px;}\nhtml[data-platform=darwin] [data-sidebar-collapsed] .dls-platform-mount,\n[data-sidebar-drawer] .dls-platform-mount {--dls-native-left:0px;}\n.dls-platform-mount > :is(.dls-platform,.dls-platform-failure) {min-width:0;min-height:0;}\n.dls-platform-mount[hidden],.dls-platform [hidden] {display:none!important;}\n.dls-desktop.dls-platform {flex-direction:column;background:transparent;pointer-events:none;overflow:hidden;}\n.dls-platform * {box-sizing:border-box;}\n.dls-platform-nav {pointer-events:auto;display:flex;align-items:center;gap:8px;flex:none;min-height:45px;padding:6px 12px;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:13px;flex-wrap:wrap;}\n.dls-platform-nav button {font:inherit;color:inherit;border:1px solid transparent;background:transparent;cursor:pointer;white-space:nowrap;border-radius:7px;padding:6px 10px;}\n.dls-platform-nav button:hover {background:var(--dls-fill);}\n.dls-platform-nav .dls-leave {border-color:var(--dls-stroke);}\n.dls-platform-nav .dls-leave:before {content:'←';padding-right:7px;}\n.dls-platform-nav button[aria-pressed=true] {background:var(--dls-accent);color:var(--dls-brand);border-color:var(--dls-stroke);font-weight:600;}\n.dls-platform-title {flex:1;min-width:95px;padding-inline:7px;display:grid;gap:1px;}\n.dls-platform-title :is(strong,small) {text-overflow:ellipsis;white-space:nowrap;overflow:hidden;}\n.dls-platform-title small {font-size:11px;color:var(--dls-muted);}\n.dls-platform-row {flex:1;min-height:0;min-width:0;display:flex;overflow:hidden;}\n.dls-platform-row > :is(div,aside){display:flex;flex:none;flex-direction:column;min-width:0;min-height:0;overflow:hidden;}\n.dls-platform-row > .dls-platform-model {flex:1;background:var(--dls-bg);}\n.dls-platform-model,.dls-platform-preview,.dls-platform-divider {pointer-events:auto;}\n.dls-native-seat {position:relative;flex:1;min-height:0;min-width:0;pointer-events:none;}\n.dls-platform-preview {flex:none;overflow:auto;max-height:35%;padding-top:10px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-platform-preview .dls-ref-card {max-height:none;}\n.dls-platform-divider {width:6px;flex:none;cursor:col-resize;padding:0;border:0;background:var(--dls-line);touch-action:none;}\n.dls-platform-divider:is(:hover,:focus-visible){background:var(--dls-brand);}\n.dls-platform-mount>.dls-platform-failure {pointer-events:auto;flex:1;background:var(--dsw-alias-bg-base,Canvas);}\n/* Leave the host's drawer/traffic-light controls outside the painted nav. */\n.dls-platform-mount .dls-platform-nav {margin-left:var(--dsh-frame-leading-clearance,0px);}\n@container dls-layout (max-width:960px){.dls-platform-title small{display:none}.dls-platform-nav{gap:3px;}}\n@container dls-layout (max-width:590px){.dls-platform-title{display:none}.dls-platform-nav button{padding:5px 6px;}}\n\n.dls-overview {\n  container: dls-overview / inline-size;\n  display:flex; flex:1; flex-direction:column; min-width:0; min-height:0;\n  overflow:auto; background:var(--dls-bg); color:var(--dls-ink);\n}\n.dls-overview-tools,.dls-overview-actions,.dls-overview-zoom {\n  display:flex; gap:5px; align-items:center; flex-wrap:wrap; min-width:0;\n}\n.dls-overview-tools,.dls-overview-info {\n  padding:7px 10px; font-size:12px; background:var(--dls-surface);\n}\n.dls-overview-tools { flex:none; border-bottom:1px solid var(--dls-line); }\n.dls-overview-tools > strong,.dls-overview-actions > span {\n  flex:1 1 110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n}\n.dls-root .dls-overview button,.dls-root .dls-overview select { min-height:27px; padding:3px 7px; }\n.dls-root .dls-overview select { flex:1 1 145px; width:auto; max-width:100%; text-overflow:ellipsis; }\n.dls-overview-zoom { gap:1px; margin-inline-start:auto; }\n.dls-overview-zoom button { border-color:transparent; }\n.dls-overview-scroll { flex:0 1 auto; overflow:auto; min-height:140px; overscroll-behavior:contain; padding-block:12px; }\n.dls-overview-drawing { margin-inline:auto; overflow:hidden; border-radius:10px; }\n.dls-overview-drawing > svg { width:100%; height:auto; display:block; }\n.dls-overview-info { flex:none; max-height:max(96px,36%); overflow:auto; border-top:1px solid var(--dls-line); overflow-wrap:anywhere; user-select:text; }\n.dls-overview-info small { display:block; margin-top:3px; }\n.dls-overview-notes { margin-top:5px; }\n.dls-overview-notes summary { color:var(--dls-brand); }\n.dls-overview-notes article { border-top:1px solid var(--dls-line); margin-top:6px; padding-block:7px; }\n.dls-overview-notes p { white-space:pre-wrap; margin:4px 0; }\n.dls-overview-notes button { margin-inline-start:7px; }\n@container dls-overview (max-width:440px) {\n  .dls-overview-tools,.dls-overview-info { padding:5px; }\n  .dls-overview-actions > span { flex-basis:100%; white-space:normal; }\n  .dls-overview-tools > .dls-tabs { flex-basis:100%; }\n  .dls-root .dls-overview button { padding-inline:5px; }\n}\n",["深度学习工作台","已完成","部分记录","失败","已跳过","进入","退出","异常","精确","抽样","未采集","未知","未登记模块","搜索节点","上一页","下一页","依赖图，方向键平移，加减键缩放","异常 · ","没有匹配的节点","清除筛选并定位","缩小","放大","适配","定位","本页节点","页内边","仅连接可见节点，拖动平移，滚轮缩放","模块层级","折叠","展开","筛选路径或类型","没有可显示的模块","加载更多","按源码定义展开 · 未运行项目","按实例去重 · 右侧为记录调用数","无张量","未采集，需重新诊断","空张量","最小值","最大值","均值","标准差","有限值","观测范围内无有限值","观测范围内有限值相同","本地切片，起点","无可用切片","没有调用事件，可检查采集范围和运行错误","记录对照","固定当前记录后，打开历史、导入另一份记录或重新诊断。","设为对照记录","清除对照","基准","当前","输入摘要","无法确认","一致","不同","满足记录对照条件","条件不足，不能直接比较结果","已检查项未发现变化","跨运行调用对照","第","次调用，按路径、类型及次序对齐","没有唯一对应的基准调用，不推测匹配。","输入","输出","同次运行的调用对照","在属性栏固定一次调用，再定位其他调用。","固定","调整层级栏宽度","调整属性栏宽度","单独授权小张量原值","仅适用于刚接入的可信记录。选择同一原始诊断文件在本地核对，默认不开放任何原值。仅完整采集、至多 128 个有限值的根输入或本次输出可选。","核对原始记录","选择原始记录预览","没有可授权的完整小张量。未保存、超限或部分切片无法共享。","授权后，本会话下一次调用工具时将把所示数值写入会话并交给所选 AI。授权限本次调用，采集或接入五分钟后过期，已发送内容无法收回。","仅授权这份原始输入一次","仅授权此完整输出张量一次","授权所选字段","更新扩展","项目扩展","导入可信的维度声明，再为当前项目启用。仅在本次工作台使用，按模型根输入输出及形状匹配，不解释隐藏通道。","扩展声明过大","导入扩展声明","停用","启用","移除声明","形状不符或没有对应证据，未应用标签。","简图","详细数据流","实际传递","属性","FX 符号","依赖图","会话引用","源码","符号节点","操作","目标","符号节点不能证明本次输入经过此处。","按注册路径查看模块","模块类型","注册路径","根模块","别名","直接参数","子树去重","可训练","调用次数","查看源码","请指定调用以查看张量。","没有可核实的调用事件。","调用","取消固定","固定调用","对照","未记录退出事件","异常事件","仅表示已观测范围","父调用","已知上游","已知下游","显示整次调用的已有证据。推理未采集梯度。","扩展","脱敏预览","请选择一条实际调用事件。","绑定后，当前会话工具可读取该选区。移动游标不会自动更换绑定。","仅限预览，需打开当前会话中的记录才能绑定。","已授权","暂无已核实的授权选区","绑定选区","撤销选区","返回会话","项目","记录","时间","种子","代码","配置","权重文件","参数与缓冲区","当前工作区与记录的版本一致性尚未确认。源码需逐文件核验。","环境与采集预算","覆盖与限制","函数式操作和直接调用 forward 可能缺失。仅显示能确认的依赖。","轨迹","独立符号追踪，分支受追踪条件限制。","本次输入 · 仅显示已证实的张量传递，空白表示关系未知。","无符号节点，可切换到实际传递或轨迹","未记录调用，请检查记录状态","层级","检查器","回放","回放事件","上一步","下一步","进入子调用","跳过调用","移除标记","标记","下一标记","首次可见异常","仅含可见的非有限值和异常事件，不能据此判定根因","下一异常","采集说明","警告","选中模型模块或一段源码，即可在这里预览引用。","当前引用","代码选区","已选模块","移除引用预览","仅本地预览。请用“接入项目记录”核实来源后再加入对话。","收起预览","查看全文","加入对话草稿","核验选区","已加入草稿，尚未发送。可在右侧编辑或移除。","选区过长，请缩短后再试。","正在准备技能草稿…","正在检查目标会话的技能…","已准备 /algorithm-development 草稿，请在右侧补充目标后手动发送。","技能草稿尚未就绪。","已准备","会话未就绪，稍后可重新准备草稿。","正在读取历史","正在恢复记录","仅支持版本 1 的诊断记录","正在执行诊断","导入诊断 JSON","正在校验记录","当前会话","未连接会话 · 本地只读","切换工作区","全屏","项目已创建 · Git 已初始化","项目已创建 · Git 尚未初始化","准备技能草稿","关闭提示","项目模型","推理诊断","历史","返回记录","新建诊断","查询引用授权","未绑定 · 刷新","正在核对授权","此会话没有已绑定选区。","撤销引用授权","导出无切片记录","正在导出","包含模块名、相对路径与统计，请勿直接当作 AI 摘要","取消诊断","关闭","会话历史","此会话还没有诊断记录。","合成前向","本地推理诊断","从一次前向推理开始","检查模型层级、追踪张量传递，逐步回放已记录的调用。","请在上方选择项目会话。未绑定时可导入记录并在本地回放。","快速开始与最小适配示例","导入 weather-fault.json，点击“首次可见异常”。在对照页固定记录，再导入 weather-studio.json。","预检使用当前项目内的配置，如 studio.json。Python 入口必须来自你信任的项目。","本地导入不会绑定会话。需源码与 AI 协作时，在项目目录中准备去掉原值的诊断记录，再选择“接入项目记录”。","Python 解释器绝对路径","项目内配置相对路径","静态预检读取配置和源文件。请只使用可信项目与解释器。","静态预检","正在预检","核对入口、输入、读取范围与预算","未授予执行票据。可接入项目内已完成的离线记录。","本次将执行项目代码和配置中启用的追踪。文件保护不保证网络隔离。","确认执行一次诊断","放弃","离线诊断记录 · 工作区相对路径","项目内的 .json 文件","接入项目记录","正在接入项目记录","由宿主校验后接入当前会话。仅本地查看请使用导入诊断 JSON。","本地导入","合成前向 · 实测记录","会话记录","工作区版本待核验","返回模型修改输入","父目录或会话发生变化，未创建项目。","无法创建视图","工作台暂时无法显示","重试打开","输入末维与声明不符","维数或通道数与声明不符","同一张量有多个来源，已停止该处追踪","所选输入端口不存在","达到追踪上限","窗口注意力的输入维数或通道无法确认","输出未采集或多输出依赖不明确","缺少可确认的算子或端口依赖","达到端口追踪上限","缺少可确认的广播维度","中间表达式改变了值，无法沿用形状","存在无法区分调用的循环依赖","没有可确认的输出端口路径","张量身份缺失或变化，未追踪到模块输出","无法构造此入口，请改用诊断配置","模型入口名称或源码位置无效","预设","预设名称或文件无效","入口不接受预设","必填参数","现有实例不能再传入构造参数","构造参数名称无效","无","入口","输入数量与入口签名不符","布尔值","有限数值","1 至 16","合成输入总计超过 64 MiB，请缩小尺寸","请至少提供一个张量输入","请按 B=1, H=224 填写维度绑定","推荐 ",",i)||shape(entry)||(hint?`推荐 ${hint}`:","布尔开关","标量","未采集形状","维度待核对","阶段","像素","像素 阶段","像素阶段","模块输出","模型输出","输入数据","输出数据","重复层组","多路汇合","处理步骤","模块内部","特征处理","中间特征","模型结构","对话补充 · 非实测","实测调用","源码结构 · 非实测",",refs?`另接 ${refs}`:","展开 ›","选区过长，请缩短后再引用。","源码分析","诊断","模块","（自定义）","请选取更短的代码片段。","请先在右侧连接当前项目会话。","项目、选区或会话已变化，未加入草稿。","当前草稿暂不可编辑，请检查会话状态。","未核实","形状未知","输出投影","拼接各头","查询","键","值","注意力权重与 V 相乘","沿键的维度归一化","可选掩码","按每头键维数缩放","Q 与转置后的 K 相乘","查看公式","收起","缩放点积注意力","头","头数未知","源码算子 · 数学结构示意 · 形状未知","数学结构示意 · 仅边界形状来自记录","同名参考结构 · 算子身份未核实","该会话尚未在前台挂载。","当前会话目录已变化，请重新加载项目资料。","请选择项目内的相对文件路径。","原文行号必须为正整数。","原生侧栏打开失败，请检查相应的查看器是否可用。","原文预览未能打开。","请先选择项目会话。","对话尚未就绪，请稍后重试。","会话已变化，请重新选择引用内容。","会话已关闭或正在重新连接。","请先选择要引用的内容。","输入框正忙或不可编辑，请稍后重试。","未能追加引用，原草稿已保留。","/algorithm-development 请检查当前新建算法项目的代码、配置、测试、Git 和研发目录。结合我补充的研究目标梳理需求、基线和评价方法，保留现有成果，按规范分阶段确认。不要自动安装依赖、训练、提交或推送。","新项目会话尚未就绪。","新项目会话中没有可用的 algorithm-development 技能，未写入草稿。","目标会话已改变，未写入草稿。","线性投影","X 和 Y 分别代表当前投影的输入和输出。W 的每行对应一个输出特征，偏置 b 可省略。","将 n 个注意力头的输出沿最后的特征轴拼接。","查询与转置键相乘","对第 h 个头，查询矩阵乘以键矩阵的转置。结果每行对应一个查询，每列对应一个键。","分数缩放","将原始分数 Rₕ 除以 √dₖ。dₖ 表示每个头的键向量维数。","M 为可选的加性掩码。布尔屏蔽位置等效于加上 −∞，无掩码时 M 取零。","归一化轴 dim","指数归一化","x 表示一个查询对应的分数。i、j 沿最后一轴遍历各键，y 为归一化权重。减去有限的行最大值 m 可避免指数上溢。","与值矩阵相乘","对第 h 个头，用权重矩阵 Aₕ 的每一行加权汇总 Vₕ 中的值向量。若训练时启用 Dropout，Aₕ 表示应用 Dropout 后的权重。","偏置","具体轴未核实","对数归一化","输入特征数","输出特征数","线性映射","对最后一轴做映射。W 的行对应输出特征，列对应输入特征。未启用偏置时省略 b。","整流线性单元","逐元素保留正值，其余置零。","近似方式","高斯误差线性单元","这里采用双曲正切近似。","Φ 是标准正态分布的累积分布函数。","归一化形状","稳定项 ε","层归一化","在 normalized_shape 指定的末尾若干轴求均值和总体方差。ε 稳定分母。无缩放时 γ 取 1，无偏置时 β 取 0。","逻辑函数","逐元素将有限实数映射到 (0, 1)。","双曲正切","逐元素将有限实数映射到 (−1, 1)。","自门控激活","逐元素将输入乘以其 Sigmoid 值。","丢弃概率 p","随机失活","上式用于训练，r 为独立采样的保留标记。训练时 p = 1 则全部置零。评估时直接返回输入。","词表大小","向量维数","嵌入查表","xᵢ 是整数索引，取嵌入表 W 中对应的一整行作为向量。","输入通道","输出通道","分组数","核尺寸","步幅 s","膨胀率 d","填充","二维卷积","PyTorch 计算互相关。p 为输出位置，k 为核内偏移，⊙ 表示逐坐标乘法。X 已按配置填充，c 遍历输出通道 o 所属组的输入通道。b 为可选偏置。","数学表达式","注意力数学示意 · 未执行","源码算子 · 标准数学定义","数学示意 · 不代表独立的实测调用","标准数学定义","同名参考通式 · 算子身份未核实","数学公式","关闭公式","父级模块","路径未知","外部模块","外部父类","条件调用","条件路径","参数引用","层","层数未知","追踪","选择","出","入","内含选中模块","内含当前调用","模型边界","条件依赖","模型","实测","声明","推荐","推导","给定","形状表上一页","形状表下一页","模块形状表","全图形状证据不足","返回上一级","上一级","返回全图","只看选中模块","只看选中调用","只看内部","收起形状表","形状表","追踪输入","给定输入形状","按轴顺序填写形状，未知维用 ?。仅作本地推导，不运行模型。","可选形状，如 1×5×8","形状应为整数或 ?，用 × 分隔。当前只用源码声明。","清除输入追踪","清除","步","输入路径与形状变化","调用点","分支","合并","形状或路径证据不足","缩小结构图","放大结构图","适应全部结构","适应","全图","居中结构图","居中","定位选中模块","定位选中调用","展开并定位","收起一级","收起全部模块","收起全部","静态源码 · 未执行","模型结构图，方向键平移，加减键缩放","未识别到模块","未采集到模块调用","数学定义","当前选中","关联节点","↑ 源码依赖","↑ 实际传递","点线箭头 · 条件依赖","┄ 包含子层","虚线箭头 · 数学示意","ƒ 基本算子公式","端口按声明和填写值推导 · ? 表示未知维度","形状来自实测 · 缺少传递证据时留空","缺少可核验的源码或版本信息。","选择第","行","拖选文字，或点行号后按 Shift 点另一行","取消选择","已核验源码","源码行号不匹配。","重新核验","选择本地源码，仅在浏览器内核验","正在核验源码","请重新核验原始文件。","源码行号不匹配，请重新核验。","定义行","调用位置","当前选区没有对应的项目源码位置","同一行的源码节点","同一行的模块与调用","没有匹配的调用","操作已取消","登记目录与所选本地路径不一致，请重新选择。","会话目录已变更或尚未同步，请重新选择工作区。","正在连接项目…","正在选择目录…","请选择本地绝对路径。","正在连接新项目…","正在创建项目…","创建结果与预览路径不一致，请检查目标目录。","载入工作区","正在载入工作区…","项目已创建，可以重试连接。","新建算法项目","父目录","更换目录","选择目录","项目名称","例如 vision-lab","用字母、汉字或数字开头，最多 80 个字符。可含空格、点、下划线和短横线。请避开设备名和末尾的点或空格。","目标目录","选择父目录并填写项目名称后可预览完整路径。","请选择 Git 仓库以外的父目录。新目录将初始化本地 Git 仓库，生成 PyTorch 示例模型、配置、测试、说明和研发目录。已有目录不会被覆盖。","src/model.py · configs/studio.json · 测试/test_model.py","新会话会预备 algorithm-development 技能草稿，待你检查后手动发送。不会自动提交、安装依赖或训练。","重试连接","确认创建","返回工作区","取消","项目会话","连接空白会话","诊断历史","返回当前项目","选择项目工作区","打开本地模型项目，自动从源码提取结构。分析只读取文件，不执行项目代码。","打开本地目录","新建项目","当前项目","已有工作区","搜索工作区","搜索项目、路径或会话","工作区列表加载失败，请重试或直接打开本地目录。","未找到匹配的工作区。请尝试其他名称或路径。","暂无本地工作区。打开目录或新建项目后，可从这里再次进入。","已有诊断记录？可直接离线查看。","离线导入诊断记录","外部声明","源码结构","导出含实测形状的图解","导出图解","在本会话的 .dlstudio 目录另存当前完整图解，保留已有文件","正在处理结构图","查看已导出文件","已导出 ","位置未解析","会话重绘 · 未执行模型","静态分析 · 未执行模型","个源码节点","条依赖","条件路径 · 执行情况待实测","通过函数引用参数","需要重绘时，在会话输入 /dlstudio-model-graph 和具体需求。","正在生成模型结构…","未能同步会话重绘，请重新分析。","源码模型","选择模型入口","重新分析","解析设置","会话图解已更新。当前输入尚未保存。","载入新图解","本地解析设置","静态分析解释器（自动查找失败时填写）","项目外的 Python 解释器","默认只读分析源码，不执行项目。更换解释器后点“重新分析”。","需要补画或复核时，在会话中输入 ","，再说明希望展开的模块和输入。","分析范围与提示","只读分析，不加载模型或权重。","未找到可识别的模型定义","检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。","请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。","打开诊断","张量","数值","不传张量（None）","待填写","建议待确认","会话","正在执行一次前向…","正在预检…","前向完成","前向未完成，请查看调用记录并修正输入","已取消","正在取消…","正在核对结果…","等待任务结束…","可选 · 默认 None","可选","仅限关键字参数","建议张量，可更改类型","建议补全","建议形状","秩未知，请按实际轴数修改","会话指定形状","类型","启用张量","形状","请填写各轴尺寸","数据类型","全零","全一","标准正态","确认形状和数据类型建议","确认形状建议","确认数据类型建议","入口输入","未解析输入","查看错误","查看预检","填写并预检","维度绑定","可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。","构造参数，整数或 true / false","项目外 PyTorch 解释器","Python 可执行文件的绝对路径","请填写项目外 Python 解释器的绝对路径。","预检结果 · 尚未执行","仅部分保护。项目代码可能访问网络或读写文件。仅完全访问会话可对可信入口逐次确认。","当前权限或保护条件不允许运行。","我信任这个入口，愿意承担本次运行的网络和文件风险","预检输入","确认运行一次前向","CPU 单线程 · 种子 17 · 合成输入最多 64 MiB · 限时 120 秒","未解析到入口签名，请重新扫描或使用诊断配置。","实验资料/","报告/实验/","报告/工程/","实验资料索引无效。","实验资料路径无效。","实验计划","报告与结论","请在本地项目会话中查看实验资料。","规范计划","实验报告","工程报告","结论原文","原文摘要","进度","无法打开原文，请检查会话和文件位置后刷新。","文件已变化或不可读，请刷新后核对原文。","…（摘录未完，点此行号核对原文）","未找到单列结论，可打开原文核对。","搜索主题、标题或摘录","刷新","部分目录或文档超出读取范围或不可访问。","正在核对实验资料…","无法读取实验资料，请确认当前工作区后刷新。","已扫描范围内暂无匹配资料。","未找到匹配资料。","未找到实验计划或规范计划。","未找到实验或工程报告。","检查“实验资料”及其一级主题目录中的计划文档，也会列出 specs 下的规范计划。","检查“报告/实验”及其一级主题目录，还有“报告/工程”目录下的 Markdown 文档。","当前会话的原生侧栏尚未就绪","在当前会话打开深度学习平台","平台模式","调整会话宽度","深度学习平台模式","平台视图","会话模式","返回会话模式","对话","模型简图","程序概览","返回专题","会话图解","会话专题","全网","实测调用概览","原尺寸","适应宽度","同组模块","进入原模块","查看范围内的数据流","模块数据流","模块源码","会话专题 · 选择步骤查看对应模块","实测调用 · 点击分组展开","静态推导 · 点击分组展开"," · 旧版图解"," · 步骤依据","会话说明","暂无可显示的模块"])
+  }
+})

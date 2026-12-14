@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Deep Learning Studio",
+    "description": "Explore a compact model overview, review suggested inputs and drill into PyTorch data flow. The dlstudio-model-graph skill redraws the current session canvas. Export a separate copy on demand. The interface is in Chinese."
+  }
+}

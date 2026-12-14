@@ -1,0 +1,26 @@
+.dls-forward {flex:none;min-width:0;max-height:52%;display:flex;flex-direction:column;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}
+.dls-root .dls-forward-line {flex:none;display:flex;align-items:center;gap:12px;text-align:left;border:0;border-radius:0;padding:7px 14px;}
+.dls-forward-line strong,.dls-forward-line span:last-child {flex:none;color:var(--dls-brand);}
+.dls-forward code,.dls-forward pre,.dls-forward input {font-family:var(--dls-mono);}
+.dls-forward-summary {min-width:0;flex:1;display:flex;flex-wrap:wrap;gap:2px 14px;white-space:normal;max-height:7em;overflow:auto;overscroll-behavior:contain;}
+.dls-forward-summary code {min-width:0;overflow-wrap:anywhere;white-space:normal;font-size:12px;}
+.dls-forward-line[aria-expanded=true] .dls-forward-summary {max-height:3.4em;}
+@container studio (max-width: 560px) {
+  .dls-root .dls-forward-line {flex-wrap:wrap;justify-content:space-between;gap:4px 8px;padding:5px 10px;}
+  .dls-forward-summary {order:1;flex-basis:100%;max-height:8.5em;}
+  .dls-forward-line[aria-expanded=true] .dls-forward-summary {display:none;}
+}
+.dls-forward-body {overflow:auto;overscroll-behavior:contain;padding:0 14px 10px;}
+.dls-forward small {font-size:12px;color:var(--dls-muted);}
+.dls-forward fieldset {padding:0;min-width:0;margin:0;border:0;}
+.dls-forward-port {border-top:1px solid var(--dls-line);margin:6px 0;padding-top:2px;}
+.dls-forward-port>div,.dls-forward fieldset>div:not(.dls-forward-port),.dls-forward-actions,.dls-forward label {display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;margin:5px 0;}
+.dls-forward label {margin:0;gap:6px;min-width:0;}
+.dls-forward label:has(input:not([type=checkbox])) {flex:1 1 210px;}
+.dls-root .dls-forward label :is(input:not([type=checkbox]),select) {flex:1;min-width:7em;width:auto;padding:3px 6px;}
+.dls-root .dls-forward input[type=checkbox] {width:16px;min-height:16px;margin:0;}
+.dls-forward-preview {border-radius:7px;padding:8px 12px;background:var(--dls-fill);margin-block:8px;}
+.dls-forward-preview pre {white-space:pre-wrap;user-select:text;word-break:break-word;font-size:12px;margin:5px 0;}
+.dls-forward p {margin:5px 0;}
+.dls-forward [role=alert],.dls-forward-preview p {color:var(--dls-error);}
+.dls-forward-actions progress {max-width:110px;}

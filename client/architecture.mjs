@@ -1,0 +1,1071 @@
+import { attentionStructure, drawStudioAttention, windowAttentionLabel } from './attention.mjs'
+import { studioCounts } from './repetition.mjs'
+
+// Each frame owns a local diagram. A nested edge is routed once, at the
+// lowest visible frame containing both calls, never through a child label.
+function archTone(c) {
+  const key = `${c.m?.type} ${c.m?.path?.split('.').pop()}`.toLowerCase()
+  if (/attn|attention/.test(key)) return 'gold'
+  if (/decoder|conv|linear|projection|feedforward|ffn/.test(key)) return 'peach'
+  if (/norm|pool|check|add/.test(key)) return 'mint'
+  if (/softmax|relu|sigmoid|dropout|tanh|activation/.test(key)) return 'lilac'
+  return 'sky'
+}
+function archShape(t) {
+  return Array.isArray(t?.shape) ? t.shape.join('×') || '标量' : '未采集'
+}
+function archExtent(s) {
+  return Array.from(s).reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 16 : 9), 0)
+}
+function archPorts(call, field, flow, boundary=false) {
+  const list = call[field]
+  if (call.static) {
+    const known=flow?.nodes[call.id]?.[field]
+    if(known?.length)return known.map((port,i)=>{
+      const name=boundary || list[i] || known.length>1 ? port.name : ''
+      const dims=port.shape ? archShape(port) : '未知'
+      return name ? `${name} · ${dims}` : dims
+    })
+    if(field==='inputs' && call.m.operator?.kind==='MultiheadAttention' && list.length<3)
+      return ['query','key','value'].map((name,i)=>list[i] || name)
+    if(list.length)return list
+    const op=call.m.operator
+    const dim=field==='inputs'?op?.inFeatures:op?.outFeatures
+    if(op?.kind==='Linear' && Number.isSafeInteger(dim) && dim>0)return [`…×${dim}`]
+    return ['未知']
+  }
+  return list?.length ? list.map(archShape) : [list ? '无张量' : '未采集']
+}
+function archSpan(labels) {
+  return labels.length * Math.max(...labels.map(s => archExtent(s) + 18)) + 30
+}
+function archCard(call, children, inside, counts, fused, flow) {
+  const type = String(call.m?.type || '未登记模块').split('.').pop()
+  const path = call.m?.path || type, repeated = !call.static && call.m?.instances?.length > 1
+  const name = path + (repeated ? ` 第 ${call.occurrence} 次` : '')
+  const inputs = archPorts(call,'inputs',flow), outputs = archPorts(call,'outputs',flow)
+  const short = path.length > 24 ? '…' + path.slice(-23) : path
+  const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
+  const badges=[], details=[]
+  const windowLabel=call.static && windowAttentionLabel(call.m.operator)
+  if(windowLabel)details.push(windowLabel)
+  if(call.static && call.m.external){
+    const ext=call.m.external.split('.').pop()
+    details.push(`${ext===type?'外部模块':'外部父类'} · ${ext}`)
+  }
+  if(call.static && call.conditional)details.push('条件调用')
+  else if(call.static && flow?.nodes[call.id]?.conditional)details.push('条件路径')
+  if(call.static && call.functionalSite)details.push('参数引用')
+  const layers=call.static ? call.m.layers : counts?.layers
+  if(layers>1 || (call.static && layers===1))badges.push([layers,'层'])
+  else if(call.static && type==='ModuleList' && !children && layers==null)badges.push([null,'层数未知'])
+  if(!call.static && counts?.calls>1)badges.push([counts.calls,'调用'])
+  if(counts?.heads>0)badges.push([counts.heads,'头'])
+  else if(fused || windowLabel)badges.push([null,'头数未知'])
+  const badgeWidth=badges.length?Math.max(...badges.map(([number,key])=>archExtent((number?`${number}× `:'')+key)))+20:0
+  const title = call.m?.layerNumber ? `${type}  ${call.m.layerNumber}` : type
+  const width = Math.max(216, ...details.map(s=>archExtent(s)+90+badgeWidth), archExtent(title) + 92+badgeWidth, archExtent(caption) + 90+badgeWidth, archSpan(inputs), archSpan(outputs), (inside?.width || 0) + 36)
+  const header=Math.max(50+details.length*18,10+badges.length*25)
+  const height=inside ? inside.height+header+16 : Math.max(94,header+40)
+  return { id:call.id, call, name, type, caption, details, inputs, outputs, children, inside, width, height, header, badges,badgeWidth,fused, tone:archTone(call) }
+}
+function archEnds(parent, field, flow) {
+  const input = field === 'inputs', label = input ? '输入' : '输出'
+  return archPorts(parent,field,flow,true).map((shape, i, all) => ({
+    id:field + i, field, port:i, call:parent, shape, name:label + (all.length > 1 ? ` ${i + 1}` : ''),
+    path:parent[field]?.[i]?.path, width:Math.max(136, archExtent(shape) + 36), height:46,
+    inputs:[''], outputs:[''], tone:input ? 'sky' : 'mint'
+  }))
+}
+
+// Group port evidence by lifetime. Two producers (including a passed-through
+// input) make the source ambiguous. Explicit call edges remain authoritative.
+function archLinks(parent, nodes, inputs, outputs, explicit) {
+  const sources = new Map(), links = [], connected = new Set()
+  const valid = t => Number.isSafeInteger(t?.tensorId) && t.tensorId >= 0
+  function offer(t, node, port) {
+    if (valid(t)) sources.set(t.tensorId, sources.has(t.tensorId) ? null : { node, port })
+  }
+  function accept(t, b, input) {
+    const origin = valid(t) && sources.get(t.tensorId)
+    if (!origin) return
+    const { node:a, port:output } = origin
+    links.push({ a, b, input, output, tensorId:t.tensorId })
+    connected.add(`${a.id}/${b.id}`)
+  }
+  parent?.inputs?.forEach((t,i) => offer(t, inputs[i], 0))
+  for (const node of nodes) {
+    const call = node.call
+    call.inputs?.forEach((t,i) => accept(t, node, i))
+    call.outputs?.forEach((t,i) => offer(t, node, i))
+  }
+  parent?.outputs?.forEach((t,i) => accept(t, outputs[i], 0))
+  for (const {a,b,from,to} of explicit) {
+    const key = `${a.id}/${b.id}`
+    if (connected.has(key)) continue
+    connected.add(key)
+    // Legacy edges have call-level precision. Use a common junction, not
+    // any particular tensor slot, when one side has multiple ports.
+    links.push({a,b,from,to})
+  }
+  return links
+}
+function archPort(node, output, index) {
+  if (index == null) return node.x + node.width / 2
+  const count = (output ? node.outputs : node.inputs).length
+  return node.x + 15 + (node.width - 30) * (index + .5) / count
+}
+// Two streams that meet at a single cross-link can stand side by side. The
+// bridge bends through the gap between them, preserving its exact target port.
+function archColumns(nodes, inputs, links, streams, widths) {
+  const columns = [[],[]]
+  for (const node of nodes) columns[streams.get(node)].push(node)
+  const bridges = links.filter(e=>streams.get(e.a)!==streams.get(e.b))
+  if (bridges.length!==1 || columns.some(col=>col.length<2)) return null
+  const bridge=bridges[0]
+  if (bridge.a.field || bridge.b.field || columns[streams.get(bridge.a)].at(-1)!==bridge.a ||
+      columns[streams.get(bridge.b)][1]!==bridge.b) return null
+  for(const col of columns) for(let i=1;i<col.length;i++) {
+    const parents = links.filter(e=>e.b===col[i] && e!==bridge)
+    if(parents.length!==1 || parents[0].a!==col[i-1])return null
+  }
+  const gap=86, clearance=38, width=widths[0]+widths[1]+gap
+  let height=0
+  for (const [side,col] of columns.entries()) {
+    let y=0
+    for (const n of col) {
+      n.x=(side===0 ? 0 : widths[0]+gap)+(widths[side]-n.width)/2
+      y+=n.height; n.y=y; y+=n.field==='inputs'?60:clearance
+    }
+    height=Math.max(height,y)
+  }
+  for (const n of nodes) n.y=height-n.y
+  const peer=inputs[streams.get(bridge.b)]
+  const peerEdge=links.find(e=>e.a===peer&&e.b===bridge.b)
+  const direction=streams.get(bridge.b)===1?1:-1
+  const far=(archPort(bridge.b,false,bridge.input)-archPort(bridge.b,false,peerEdge.input))*direction>0
+  const pad=far?Math.max(0,18-Math.min(peer.x,width-peer.x-peer.width)):0
+  if(pad)for(const n of nodes)n.x+=pad
+  for (const e of links) {
+    e.x1=archPort(e.a,true,e.output);e.x2=archPort(e.b,false,e.input)
+    const start=e.a.y, end=e.b.y+e.b.height
+    if (e===bridge) {
+      const lane=pad+widths[0]+gap/2
+      e.cross=true
+      // If the bridge enters the far port, go around the external input
+      // instead of drawing through its connection to the nearer port.
+      const outer=direction>0?Math.max(e.x2,peer.x+peer.width+18):Math.min(e.x2,peer.x-18)
+      const detour=far?`V${height+18}H${outer}`:''
+      e.path=`M${e.x1} ${start}V${start-22}H${lane}${detour}V${end+19}H${e.x2}V${end+3}`
+    } else {
+      e.path=`M${e.x1} ${start}V${(start+end)/2}H${e.x2}V${end+3}`
+    }
+  }
+  return {nodes,links,width:width+2*pad,height:height+(far?26:0)}
+}
+// Keep cards in model order for tracing and keyboard navigation. Only their
+// coordinates change. A late external input belongs beside its first producer
+// row, just below the port that reads it. Other rows keep a common centreline.
+function archPlaceInputs(rows,inputs,outputs,links) {
+  const feeds=new Map(inputs.map(p=>[p,[]])),returns=new Map(outputs.map(p=>[p,[]]))
+  for(const e of links){feeds.get(e.a)?.push(e);returns.get(e.b)?.push(e)}
+  const centre=n=>n.x+n.width/2
+  const middle=xs=>xs.sort((a,b)=>a-b)[Math.floor((xs.length-1)/2)]
+  // Order parallel branches by their receiving ports. Avoid moving independent
+  // siblings with no evidence, and keep back edges out of the ranking pass.
+  const next=new Map()
+  for(const e of links)if(!e.feedback && !e.a.field && !e.b.field){
+    if(!next.has(e.a))next.set(e.a,[])
+    next.get(e.a).push(e)
+  }
+  for(let i=rows.length-1;i>=0;i--){
+    const row=rows[i],items=row.items.filter(n=>!n.field)
+    if(items.length<2)continue
+    const aim=new Map(items.map(n=>[n,middle((next.get(n)||[]).map(e=>archPort(e.b,false,e.input)))??centre(n)]))
+    let x=items[0].x
+    for(const n of items.sort((a,b)=>aim.get(a)-aim.get(b))){n.x=x;x+=n.width+26}
+  }
+  const placements=new Map()
+  function add(n,rank,aim){
+    if(!placements.has(rank))placements.set(rank,[])
+    placements.get(rank).push({n,aim})
+  }
+  // Compare each delayed input to the other sources of the same consumer.
+  // The geometry of a receiving slot, not the signature index, determines which
+  // side it approaches from. Set these positions before aligning the first row.
+  const delayed=[]
+  for(const [p,targets] of feeds){
+    const first=targets.reduce((r,e)=>Math.min(r,e.b.rank),Infinity)
+    const edges=targets.filter(e=>e.b.rank===first)
+    if(edges.length&&first>1)delayed.push({p,edges,rank:first-1})
+    else add(p,0,centre(p))
+  }
+  const aimOf=edges=>{
+    const xs=edges.map(e=>archPort(e.b,false,e.input)).sort((a,b)=>a-b)
+    return (xs[0]+xs.at(-1))/2
+  }
+  for(const {p,edges,rank} of delayed.sort((a,b)=>b.rank-a.rank)){
+    const aim=aimOf(edges),fixed=rows[rank].items
+    if(fixed.length===1){
+      const other=fixed[0],shared=next.get(other)?.filter(e=>e.b===edges[0].b)
+      if(shared?.length){
+        const outside=aimOf(shared)-aim
+        if((centre(other)-aim)*outside<0)other.x=aim+Math.sign(outside)*48-other.width/2
+      }
+    }
+    add(p,rank,aim)
+  }
+  for(const item of placements.get(0)||[]){
+    const direct=feeds.get(item.n).filter(e=>e.b.rank===1)
+    if(direct.length)item.aim=aimOf(direct)
+  }
+  for(const [p,origins] of returns)if(origins.length)add(p,p.rank,middle(origins.map(e=>archPort(e.a,true,e.output))))
+  for(const [rank,plan] of placements){
+    const row=rows[rank],fixed=row.items.filter(n=>!n.field || (n.field==='outputs'&&!returns.get(n)?.length))
+    plan.sort((a,b)=>a.aim-b.aim)
+    // Pack simultaneous boundary inputs in receiver order, shifting a crowded
+    // cluster evenly rather than pushing every following input to one side.
+    if(!fixed.length){
+      const packs=[]
+      let x=0
+      for(const item of plan){
+        item.x=x
+        const pack={total:item.aim-x-item.n.width/2,count:1}
+        x+=item.n.width+26
+        while(packs.length && packs.at(-1).mean>pack.total/pack.count){
+          const last=packs.pop();pack.total+=last.total;pack.count+=last.count
+        }
+        pack.mean=pack.total/pack.count;packs.push(pack)
+      }
+      let i=0
+      for(const pack of packs)for(let k=0;k<pack.count;k++){
+        const {n,x}=plan[i++];n.x=x+pack.mean
+      }
+    }else{
+      let left=Math.min(...fixed.map(n=>n.x)),right=Math.max(...fixed.map(n=>n.x+n.width))
+      const mid=(left+right)/2
+      for(const {n,aim} of plan.filter(v=>v.aim<mid).reverse()){
+        n.x=Math.min(left-28-n.width,aim-n.width/2);left=n.x
+      }
+      for(const {n,aim} of plan.filter(v=>v.aim>=mid)){
+        n.x=Math.max(right+28,aim-n.width/2);right=n.x+n.width
+      }
+    }
+    for(const {n} of plan)if(rank!==n.rank){n.rank=rank;row.items.push(n)}
+  }
+  for(const [rank,row] of rows.entries()){
+    row.items=row.items.filter(n=>n.rank===rank)
+    row.height=row.items.reduce((h,n)=>Math.max(h,n.height),0)
+  }
+}
+
+// A horizontal branch is shared only by wires leaving the exact same port.
+// Reserve space for the arrow tips. Disjoint horizontal spans may reuse a row.
+function archTracks(row) {
+  const groups=new Map()
+  for(const segment of row.segments||[]){
+    const {from,to,key}=segment
+    if(!groups.has(key))groups.set(key,{from,lo:from,hi:from,segments:[]})
+    const g=groups.get(key)
+    g.lo=Math.min(g.lo,to);g.hi=Math.max(g.hi,to);g.segments.push(segment)
+  }
+  const bars=[...groups.values()].filter(g=>g.lo!==g.hi)
+  // When two left turns overlap, let the left-hand source turn first. Reverse
+  // the order for right turns so neither bar cuts through the other's stem.
+  bars.sort((a,b)=>{
+    const da=a.lo+a.hi-2*a.from,db=b.lo+b.hi-2*b.from
+    return (da>0)-(db>0)||(da>0?b.from-a.from:a.from-b.from)
+  })
+  const tracks=[]
+  for(const bar of bars){
+    let i=0
+    if(bars.length>256)i=tracks.length
+    else for(let j=0;j<tracks.length;j++)if(tracks[j].some(g=>bar.lo<g.hi+10&&bar.hi>g.lo-10))i=j+1
+    if(!tracks[i])tracks[i]=[]
+    tracks[i].push(bar)
+    for(const segment of bar.segments)segment.edge[segment.property]=i
+    const destinations=new Map(bar.segments.map(s=>[s.to,s]))
+    if(destinations.size<2)continue
+    // Only a genuine branch of a common source receives a junction dot.
+    const forks=[...destinations.keys()].filter(x=>x>bar.lo&&x<bar.hi)
+    if(bar.from>bar.lo&&bar.from<bar.hi&&!destinations.has(bar.from))forks.push(bar.from)
+    for(const x of forks){
+      const segment=destinations.get(x)||bar.segments[0]
+      const edge=segment.edge
+      if(!edge.forks)edge.forks=[]
+      edge.forks.push({x,atEnd:segment.property==='endTrack'})
+    }
+  }
+  row.tracks=tracks.length
+}
+
+function archRoute(nodes,rows,links){
+  const sides={left:[],right:[]}
+  let left=Infinity,right=-Infinity
+  for(const n of nodes){left=Math.min(left,n.x);right=Math.max(right,n.x+n.width)}
+  if(!nodes.length)return {nodes,links,width:0,height:0}
+  // Give long connections a lane on the side of their receiving port. Reuse
+  // the same lane for non-overlapping residuals and identical source ports.
+  const routes=new Map()
+  // When a legacy edge has only module-level evidence, a multi-output
+  // producer does not tell us which output it used. Keep these lines separate.
+  const origin=(e,i)=>`${e.a.id}/${e.output??(e.a.outputs.length===1?0:`unknown-${i}`)}/${!!e.conditional}`
+  for(const [i,e] of links.entries()){
+    e.x1=archPort(e.a,true,e.output);e.x2=archPort(e.b,false,e.input)
+    if(!e.feedback && e.b.rank<=e.a.rank+1)continue
+    const offset=e.x2-(e.b.x+e.b.width/2)
+    const side=e.feedback?'right':offset<0?'left':offset>0?'right':
+      e.x1+e.x2<left+right?'left':'right'
+    const key=`${origin(e,i)}/${side}`
+    if(!routes.has(key))routes.set(key,{side,edges:[],lo:e.a.rank,hi:e.a.rank})
+    const route=routes.get(key)
+    route.lo=Math.min(route.lo,e.b.rank);route.hi=Math.max(route.hi,e.b.rank);route.edges.push(e)
+  }
+  for(const route of [...routes.values()].sort((a,b)=>a.lo-b.lo||a.hi-b.hi)){
+    const lanes=sides[route.side]
+    let i=lanes.length>256?-1:lanes.findIndex(last=>last<route.lo)
+    if(i<0)i=lanes.length
+    lanes[i]=route.hi
+    const x=route.side==='left'?left-22-i*15:right+22+i*15
+    for(const e of route.edges)e.lane=x
+  }
+  const margin=lanes=>lanes.length?30+(lanes.length-1)*15:0
+  const dx=margin(sides.left)-left,width=right-left+margin(sides.left)+margin(sides.right)
+  for(const n of nodes)n.x+=dx
+  // A cycle closing at a first or last rank needs its own outer gutter.
+  const bottom={tracks:0},top=rows.at(-1)
+  const segment=(row,edge,from,to,key,property)=>{
+    if(!row.segments)row.segments=[]
+    row.segments.push({edge,from,to,key,property})
+  }
+  for(const [i,e] of links.entries()){
+    e.x1+=dx;e.x2+=dx
+    const key=origin(e,i)
+    if(e.lane!=null){
+      e.lane+=dx
+      segment(rows[e.b.rank-1]||bottom,e,e.lane,e.x2,`lane/${e.lane}/${key}`,'endTrack')
+    }
+    segment(rows[e.a.rank],e,e.x1,e.lane??e.x2,key,'track')
+  }
+  for(const row of [...rows,bottom])archTracks(row)
+  const gap=row=>row.tracks?44+(row.tracks-1)*14:30
+  let height=top.tracks?gap(top):0
+  for(let r=rows.length-1;r>=0;r--){
+    const row=rows[r]
+    row.top=height
+    for(const n of row.items)n.y=height+(n.field==='inputs'?0:(row.height-n.height)/2)
+    height+=row.height
+    if(r&&rows[r-1].items.length)height+=gap(rows[r-1])
+  }
+  if(bottom.tracks)height+=gap(bottom)
+  bottom.top=height
+  const level=(row,i=0)=>row.top-20-14*i
+  for(const e of links){
+    const bend=level(rows[e.a.rank],e.track),end=level(rows[e.b.rank-1]||bottom,e.endTrack)
+    const via=e.lane!=null?`H${e.lane}V${end}`:''
+    for(const f of e.forks||[])f.y=f.atEnd?end:bend
+    e.path=`M${e.x1} ${e.a.y}V${bend}${via}H${e.x2}V${e.b.y+e.b.height+3}`
+  }
+  return {nodes,links,width,height}
+}
+
+function archArrange(inputs, cards, outputs, links) {
+  const nodes = [...inputs,...cards,...outputs], rows = [], preceding = new Map()
+  for (const link of links) {
+    if (link.feedback) continue
+    if (!preceding.has(link.b)) preceding.set(link.b, [])
+    preceding.get(link.b).push(link.a)
+  }
+  function place(node, rank) {
+    node.rank = rank
+    const row = rows[rank] ||= { items:[], width:0, height:0, tracks:0 }
+    row.width += (row.items.length ? 26 : 0) + node.width
+    row.height = Math.max(row.height,node.height)
+    row.items.push(node)
+  }
+  for (const p of inputs) place(p,0)
+  let floor = inputs.length ? 1 : 0
+  for (const n of cards) {
+    let rank = floor
+    for (const a of preceding.get(n) || []) rank = Math.max(rank,a.rank+1)
+    while (rows[rank]?.items.length >= 3) rank++
+    place(n,rank)
+    while (rows[floor]?.items.length >= 3) floor++
+  }
+  const last = rows.length
+  for (const p of outputs) place(p,last)
+  let width = Math.max(0,...rows.map(row => row.width))
+  // Keep independent input streams in distinct columns when every layer
+  // has a unique column. A merge stays over its direct external input.
+  const streams = new Map(inputs.map((node,i)=>[node,i]))
+  const widths = inputs.map(n=>n.width)
+  let columns = inputs.length === 2 && !links.some(link=>link.feedback)
+  if (columns) for (const n of [...cards,...outputs]) {
+    const parents = preceding.get(n) || []
+    const boundary = parents.filter(p=>p.field==='inputs')
+    const sources = new Set((boundary.length ? boundary : parents).map(p=>streams.get(p)))
+    if (sources.size!==1 || sources.has(undefined)) { columns=false; break }
+    const [column] = sources
+    streams.set(n,column)
+    widths[column] = Math.max(widths[column],n.width)
+  }
+  if (columns) columns = rows.every(row=>new Set(row.items.map(n=>streams.get(n))).size===row.items.length)
+  if (columns && cards.some(node=>node.inside)) {
+    const split=archColumns(nodes,inputs,links,streams,widths)
+    if(split) return split
+  }
+  if (columns) width = widths[0]+widths[1]+48
+  for (const row of rows) {
+    let x = (width - row.width)/2
+    for (const n of row.items) {
+      const col = streams.get(n)
+      n.x = columns ? (col ? widths[0]+48 : 0) + (widths[col]-n.width)/2 : x
+      x += n.width + 26
+    }
+  }
+  archPlaceInputs(rows,inputs,outputs,links)
+  return archRoute(nodes,rows,links)
+}
+
+// Collapse parallel evidence at frame boundaries. Multiple descendants may
+// feed one sibling, but grouping never adds a dependency within a container.
+function archSourceLinks(parent,inputs,outputs,owner,edges) {
+  const links=new Map(), ports=new Map()
+  for(const e of parent?.portEdges||[]){
+    const a=e.from===parent.id?inputs[e.fromPort]:owner.get(e.from)
+    const b=e.to===parent.id?outputs[e.toPort]:owner.get(e.to)
+    if(!a||!b||a===b)continue
+    const key=`${a.id}/${b.id}`
+    const output=a.field?0:e.fromPort, input=b.field?0:e.toPort
+    if(!Number.isSafeInteger(output)||output<0||output>=a.outputs.length ||
+       !Number.isSafeInteger(input)||input<0||input>=b.inputs.length)continue
+    if(!ports.has(key))ports.set(key,new Map())
+    const slots=ports.get(key), point=`${output}/${input}`
+    slots.set(point,{input,output,exact:true,conditional:!!e.conditional && slots.get(point)?.conditional!==false})
+  }
+  function connect(a,b,props,conditional) {
+    if(!a || !b || a===b)return
+    const key=`${a.id}/${b.id}/${props.output??''}/${props.input??''}`
+    const link=links.get(key)
+    const evidence=conditional?{...props,conditional:true}:props
+    if(link) {
+      link.conditional &&= !!conditional
+      link.evidence.push(evidence)
+    } else links.set(key,{a,b,...props,conditional:!!conditional,evidence:[evidence]})
+  }
+  function add(a,b,props,conditional){
+    if(!a||!b||a===b)return
+    const slots=ports.get(`${a.id}/${b.id}`)
+    if(!slots)return connect(a,b,props,conditional)
+    for(const {input,output,exact,conditional:optional} of slots.values()){
+      connect(a,b,{...props,input,output,exact},conditional||optional)
+    }
+  }
+  for(const {a,b,from,to,conditional} of edges)add(a,b,{from,to},conditional)
+  for(const input of [true,false]) {
+    const refs=input?parent?.inRefs:parent?.outRefs
+    const conditions=input?parent?.conditionalInRefs:parent?.conditionalOutRefs
+    const optional=new Set(conditions?.map(([port,id])=>`${port}/${id}`))
+    for(const [port,id] of refs || []) {
+      const conditional=optional.has(`${port}/${id}`)
+      if(input)add(inputs[port],owner.get(id),{output:0,slot:true,to:id},conditional)
+      else add(owner.get(id),outputs[port],{input:0,slot:true,from:id},conditional)
+    }
+  }
+  return [...links.values()]
+}
+
+// Registration order can differ from forward dependencies.
+function archSourceOrder(cards, links) {
+  const next = new Map(cards.map(card=>[card,[]])), pending = new Map(cards.map(card=>[card,0]))
+  for (const {a,b} of links) {
+    next.get(a).push(b)
+    pending.set(b,pending.get(b)+1)
+  }
+  const order = cards.filter(card=>!pending.get(card))
+  for (const card of order) for (const b of next.get(card)) {
+    pending.set(b,pending.get(b)-1)
+    if (!pending.get(b)) order.push(b)
+  }
+  return order.concat(cards.filter(card=>pending.get(card)))
+}
+
+export function architectureLayout(record, ix, opened = new Set(), counts=studioCounts(record,ix), scopeId=null, {flow}={}) {
+  const children = new Map(), roots = []
+  for (const c of ix.calls.values()) {
+    const p = ix.calls.get(c.parent)
+    if (!p || (!record.static && p.first >= c.first)) roots.push(c)
+    else {
+      if (!children.has(p)) children.set(p,[])
+      children.get(p).push(c)
+    }
+  }
+  const scope=ix.calls.get(scopeId)
+  if(scope) roots.splice(0,roots.length,scope)
+  const rootOperator=record.static && windowAttentionLabel(roots[0]?.m?.operator)
+  const flatten=scope || (!rootOperator && !roots[0]?.m?.layers && !counts.get(roots[0]?.id)?.layers)
+  const root = roots.length === 1 && children.has(roots[0]) && flatten ? roots[0] : null
+  const layerNumbers = new Map()
+  for (const info of counts.values()) info.layerIds.forEach((id,i)=>layerNumbers.set(id,`${i+1}/${info.layers}`))
+  const outgoing = new Map()
+  for (const edge of record.edges || []) {
+    if (!outgoing.has(edge.from)) outgoing.set(edge.from,[])
+    outgoing.get(edge.from).push(edge)
+  }
+  function frame(parent, list) {
+    const inputs = parent ? archEnds(parent,'inputs',flow) : []
+    const outputs = parent ? archEnds(parent,'outputs',flow) : []
+    const owner = new Map(), explicit = []
+    const cards = list.map(c => {
+      const kids = children.get(c) || []
+      const fused=!kids.length && c.m?.type==='MultiheadAttention' && ((!record.static && !c.m.operator) || c.m.operator?.kind===c.m.type)
+      const metric=counts.get(c.id)
+      let inside=null
+      if (opened.has(c.id)) {
+        if(kids.length) inside=frame(c,kids)
+        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads)
+      }
+      const card = archCard(c,kids.length,inside,metric,fused,flow)
+      if (record.static) card.layerNumber=c.m.layerNumber
+      else if (layerNumbers.has(c.id)) card.layerNumber=layerNumbers.get(c.id)
+      const queue = [c]
+      for (const child of queue) {
+        owner.set(child.id,card)
+        for (const sub of children.get(child) || []) queue.push(sub)
+      }
+      return card
+    })
+    for (const [from,a] of owner) for (const {to,conditional} of outgoing.get(from) || []) {
+      const b = owner.get(to)
+      if (record.static) {
+        if(b && a!==b)explicit.push({a,b,from,to,conditional})
+      } else if (b && a.call.first < b.call.first) explicit.push({a,b,from,to})
+    }
+    if (record.static) {
+      const links=archSourceLinks(parent,inputs,outputs,owner,explicit)
+      const order = archSourceOrder(cards,links.filter(e=>!e.slot))
+      const rank = new Map(order.map((card,i)=>[card,i]))
+      // Reusing a module at multiple sites may close a cycle. Route the
+      // returning edge around the frame rather than inventing another node.
+      for (const edge of links) if (!edge.slot && rank.get(edge.a)>rank.get(edge.b)) edge.feedback=true
+      return archArrange(inputs,order,outputs,links)
+    }
+    return archArrange(inputs,cards,outputs,archLinks(parent,cards,inputs,outputs,explicit))
+  }
+  let scene = frame(root,root ? children.get(root) : roots)
+  if (!root && roots.length===1) {
+    // A model may itself be a leaf operator. Its own boundary slots need
+    // no inferred relation to any other invocation.
+    const c = roots[0], node = scene.nodes[0]
+    const inputs = archEnds(c,'inputs',flow), outputs = archEnds(c,'outputs',flow)
+    const links = record.static ? [] : [
+      ...(c.inputs || []).map((_,input)=>({a:inputs[input],b:node,input,output:0,slot:true})),
+      ...(c.outputs || []).map((_,output)=>({a:node,b:outputs[output],input:0,output,slot:true}))
+    ]
+    scene = archArrange(inputs,[node],outputs,links)
+  }
+  const positions = new Map()
+  function locate(group,x,y) {
+    for (const n of group.nodes) if (!n.field) {
+      positions.set(n.id,{x:x+n.x+n.width/2,y:y+n.y+(n.inside ? n.header/2 : n.height/2),node:n})
+      if (n.inside) locate(n.inside,x+n.x+(n.width-n.inside.width)/2,y+n.y+n.header+4)
+    }
+  }
+  locate(scene,0,0)
+  return {...scene,positions,root,boundary:roots.length===1?roots[0]:null}
+}
+
+export function architectureAncestors(ix,selected,root) {
+  const parents=[],seen=new Set([selected])
+  let call=ix.calls.get(selected)
+  while(call) {
+    const parent=ix.calls.get(call.parent)
+    if(!parent || parent===root || seen.has(parent.id))break
+    parents.push(parent.id)
+    seen.add(parent.id)
+    call=parent
+  }
+  return new Set(parents.reverse())
+}
+// atlas-layout-end
+
+import { traceStudioInput } from './trace.mjs'
+import { studioShapeFlow } from '../plugin/core/shape-flow.js'
+
+export function studioShapeHint(text) {
+  const value=text.trim()
+  if(!value)return undefined
+  const dims=value.split(/\s*[xX×,，]\s*|\s+/u)
+  if(dims.length>16||dims.some(s=>s!=='?'&&!/^(?:0|[1-9][0-9]{0,8})$/.test(s)))return null
+  return dims.map(s=>s==='?'?s:Number(s))
+}
+
+export function studioInputRole(call,step){
+  if(call?.m?.operator?.kind!=='MultiheadAttention')return ''
+  return step.inputIndices.map(i=>['Q','K','V'][i]||'').filter(Boolean).join(' / ')
+}
+
+// Keep snapshots keyed by actual calls, including repeated uses of one module.
+export function architectureDestination(ix,scopeId,id) {
+  if(!ix.calls.has(id))return null
+  const scope=ix.calls.get(scopeId)
+  if(scopeId!=null && !scope)return null
+  if(scope && scope.id!==id && !architectureAncestors(ix,id,null).has(scope.id))return null
+  return {id,opened:id===scopeId ? new Set() : architectureAncestors(ix,id,scope)}
+}
+
+export function architectureReturn(history,level) {
+  const snapshot=history[level]
+  return snapshot ? {...snapshot,history:history.slice(0,level)} : null
+}
+
+export function architectureTraceLink(edge,trace) {
+  const {a,b}=edge
+  // Project an exact link onto a collapsed frame only if that evidence exists.
+  return (edge.evidence || [edge]).some(({from,to,input,output,exact:byPort})=>{
+    const left=a.field ? `${a.call.id}:in:${a.port}` : String(from??a.id)
+    const right=b.field ? `${b.call.id}:out:${b.port}` : String(to??b.id)
+    const direct=`${left}/${right}`
+    const exact=`${a.field||output==null?left:left+':'+output}/${b.field||input==null?right:right+':'+input}`
+    return trace.edgeIds.has(exact) || (!byPort && edge.tensorId==null && trace.edgeIds.has(direct))
+  })
+}
+
+// Ports have frame-local ids. Match their actual scene objects so identically
+// numbered ports in another expanded block never inherit the active colour.
+export function architectureSelection(group,selected,port,trace,related){
+  const current=new Set(),linked=new Set(),lit=new Set()
+  for(const n of group.nodes){
+    if(n.field){
+      if(port?.scopeId===n.call.id && port.field===n.field && port.index===n.port)current.add(n)
+    }else if(!port && n.id===selected)current.add(n)
+    else if(trace && related?.has(n.id))linked.add(n)
+  }
+  for(const edge of group.links){
+    const match=trace ? architectureTraceLink(edge,trace) : current.has(edge.a)||current.has(edge.b)
+    if(!match)continue
+    lit.add(edge);linked.add(edge.a);linked.add(edge.b)
+  }
+  return {lit,colour:n=>current.has(n)?'selected':linked.has(n)?'linked':undefined}
+}
+
+export function createArchitecture(React, api, Formula) {
+  const {createElement:h,useMemo,useState,useRef,useLayoutEffect} = React
+  const t = text => api.t?.(text) || text
+  const at = (x,y) => `translate(${x} ${y})`
+  const text = (x,y,value,cls) => h('text',{x,y,className:cls,textAnchor:'middle'},value)
+  const btn = (name,label,onClick,disabled) => h('button',{type:'button','aria-label':t(name),title:t(name),onClick,disabled},t(label))
+  return function Architecture({record,ix,selected,select,active,locateToken,onSource,onScope,shapes,initialScope=null}) {
+    const [opened,setOpened] = useState(() => new Set())
+    const [history,remember]=useState(()=>{
+      const parents=[]
+      const seen=new Set()
+      for(let cursor=ix.calls.get(initialScope);cursor?.parent&&!seen.has(cursor.id);cursor=ix.calls.get(cursor.parent)){
+        seen.add(cursor.id)
+        const parent=ix.calls.get(cursor.parent)
+        parents.unshift({scopeId:parent?.parent?parent.id:null,opened:new Set(),view:null,input:null})
+      }
+      return parents
+    }), [scopeId,setScope]=useState(initialScope)
+    useLayoutEffect(()=>{onScope?.(scopeId)},[onScope,scopeId])
+    const [input,pickInput]=useState(null)
+    const [portFocus,markPort]=useState(null)
+    const activePort=portFocus?.atSelection===selected ? portFocus : null
+    useLayoutEffect(()=>{if(portFocus && portFocus.atSelection!==selected)markPort(null)},[portFocus,selected])
+    const [table,setTable]=useState(false)
+    const [page,setPage]=useState(0)
+    const [formula,show] = useState(null)
+    const [view,move] = useState({x:0,y:0,z:1})
+    const canvas = useRef(null), drag = useRef(null), focus = useRef(null), run = useRef(record)
+    const located=useRef(null), restore=useRef(null), previousSelection=useRef(selected), previousScene=useRef(null)
+    const arrow = 'arch-'+React.useId().replace(/[^\w-]/g,'')
+    const counts = useMemo(() => studioCounts(record,ix),[record,ix])
+    const flow=useMemo(()=>record.static && ix.graph ? studioShapeFlow(ix.graph,shapes) : null,[record,ix,shapes])
+    const scene = useMemo(() => architectureLayout(record,ix,opened,counts,scopeId,{flow}),[record,ix,opened,counts,scopeId,flow])
+    const scope=ix.calls.get(scopeId), chosen=ix.calls.get(selected)
+    const tableRows=useMemo(()=>table ? [...ix.calls.values()].filter(c=>!scope || c===scope || architectureAncestors(ix,c.id,null).has(scopeId)) : [],[ix,scope,scopeId,table])
+    const candidates=useMemo(()=>{
+      const roots=new Set([scene.boundary?.id,input?.scopeId])
+      if(!scene.boundary) for(const n of scene.nodes)roots.add(n.id)
+      return [...roots].filter(id=>ix.calls.has(id)).map(id=>({id,inputs:traceStudioInput(record,ix,id,null,undefined,flow).inputs}))
+    },[scene,record,ix,input?.scopeId,flow])
+    const seed=useMemo(()=>record.static && input ? studioShapeHint(input.hint||'') : undefined,[record,input])
+    const trace=useMemo(()=>input && ix.calls.has(input.scopeId) ? traceStudioInput(record,ix,input.scopeId,input.index,seed??undefined,flow) : null,[record,ix,input,seed,flow])
+    const related=useMemo(()=>{
+      const ids=new Set(trace?.nodeIds)
+      for(const id of trace?.nodeIds||[])for(const parent of architectureAncestors(ix,id,scene.root))ids.add(parent)
+      return ids
+    },[ix,scene.root,trace])
+    const ancestor=!scene.positions.has(selected) && [...architectureAncestors(ix,selected,scene.root)].reverse().find(id=>scene.positions.has(id))
+    const lastOpen=[...opened].reverse().find(id=>typeof id==='number' && scene.positions.get(id)?.node.inside)
+    const lastGroup=scene.positions.get(lastOpen)?.node
+    useLayoutEffect(()=>{ if(formula && (formula.callId!==selected || !active)) show(null) },[selected,formula,active])
+    const box = () => ({w:canvas.current.clientWidth,h:canvas.current.clientHeight})
+    function fit(all) {
+      const {w,h} = box()
+      if (!w || !h) return
+      const z = Math.max(all ? .00001 : .79,Math.min(1.18,(w-32)/(scene.width||1),(h-30)/(scene.height||1)))
+      move({x:(w-scene.width*z)/2,y:Math.min((h-scene.height*z)/2,h-16-scene.height*z),z})
+    }
+    function center(point) {
+      if (!point) return
+      const {w,h} = box()
+      move(v => {
+        const z = point.node.inside ? Math.max(.62,Math.min(1.18,(h-42)/point.node.height,(w-48)/point.node.width)) : Math.max(.88,Math.min(1.18,v.z))
+        const target = point.node.inside ? Math.min((h-point.node.height*z)/2,h-16-point.node.height*z)+point.node.header*z/2 : h/2
+        return {x:w/2-point.x*z,y:target-point.y*z,z}
+      })
+    }
+    function zoom(factor,x=box().w/2,y=box().h/2) {
+      move(v => {
+        const z = Math.min(4,Math.max(.00001,v.z*factor))
+        return {x:x-(x-v.x)*z/v.z,y:y-(y-v.y)*z/v.z,z}
+      })
+    }
+    function toggle(id, inner=false) {
+      show(null)
+      focus.current = id
+      const next = new Set(opened)
+      const key=inner?`dot:${id}`:id
+      if(inner){next.delete(id);next.add(id)}
+      if (next.has(key)) {
+        next.delete(key)
+        if(!inner){
+          next.delete(`dot:${id}`)
+          const c=ix.calls.get(id)
+          for (const child of ix.calls.values()) {
+            let descendant=child.first>c.first && child.first<(c.end??Infinity)
+            if (record.static) {
+              let parent=ix.calls.get(child.parent)
+              while(parent && parent!==c) parent=ix.calls.get(parent.parent)
+              descendant=parent===c
+            }
+            if(descendant){
+              next.delete(child.id); next.delete(`dot:${child.id}`)
+            }
+          }
+        }
+      } else next.add(key)
+      setOpened(next)
+    }
+    function enter() {
+      if(!chosen || selected===scopeId)return
+      remember([...history,{scopeId,opened,view,input}])
+      setScope(selected);setPage(0);setOpened(new Set());pickInput(null);markPort(null);show(null)
+    }
+    function back(level) {
+      const snapshot=architectureReturn(history,level)
+      if(!snapshot)return
+      restore.current=snapshot.view
+      markPort(snapshot.input?{...snapshot.input,field:'inputs',atSelection:selected}:null)
+      remember(snapshot.history);setScope(snapshot.scopeId);setPage(0);setOpened(snapshot.opened);pickInput(snapshot.input);show(null)
+    }
+    function locate(id=selected) {
+      if(!ix.calls.has(id))return
+      if(scene.positions.has(id))return center(scene.positions.get(id))
+      if(scene.root?.id===id)return fit(true)
+      let destination=architectureDestination(ix,scopeId,id), base=opened
+      // A debugger or tree selection may leave the current subtree.
+      if(!destination) {
+        const level=history.findLastIndex(frame=>architectureDestination(ix,frame.scopeId,id))
+        const frame=architectureReturn(history,level)
+        if(!frame)return
+        remember(frame.history);setScope(frame.scopeId);pickInput(frame.input)
+        base=frame.opened;destination=architectureDestination(ix,frame.scopeId,id)
+      }
+      focus.current=id
+      setOpened(new Set([...base,...destination.opened]))
+    }
+    function jump(id,source=false) {
+      if(!architectureDestination(ix,scopeId,id))return
+      markPort(null)
+      previousSelection.current=id
+      show(null);select(id);locate(id)
+      if(source)onSource?.()
+    }
+    function chooseInput(id,index) {
+      pickInput(index==null ? null : {scopeId:id,index})
+      markPort(index==null?null:{scopeId:id,index,field:'inputs',atSelection:selected})
+      show(null)
+    }
+    useLayoutEffect(() => {
+      if (run.current !== record) {
+        run.current = record
+        located.current = null
+        focus.current = null
+        previousSelection.current=selected
+        restore.current=null
+        remember([]);setScope(null);pickInput(null);markPort(null);setTable(false);setPage(0)
+        setOpened(new Set())
+        show(null)
+      }
+    },[record])
+    useLayoutEffect(() => {
+      if (!active) return
+      const el = canvas.current
+      let previous = box()
+      const target=focus.current
+      focus.current = null
+      function position({w,h}) {
+        const point=scene.positions.get(target)
+        if (record.static && target===scene.root?.id) fit(true)
+        else if (point && (record.static || point.node.inside?.attention)) center(point)
+        else if (scene.height < h * 1.45 && scene.width < w * 1.35) fit(true)
+        else if (point) center(point)
+        else fit(false)
+      }
+      if(restore.current) {
+        move(restore.current);restore.current=null
+      } else if(previous.w && previous.h && previousScene.current!==scene)position(previous)
+      previousScene.current=scene
+      const resize = new ResizeObserver(() => {
+        const {w,h} = box()
+        if (!w || !h) return
+        const dw = w-previous.w, dh = h-previous.h
+        if (!previous.w || !previous.h) {
+          if(record.static)position({w,h})
+          else fit(false)
+        }
+        else if (dw || dh) move(v => {
+          // An input trail can consume another row. Keep a previously fitted
+          // model in view, without overriding a manually panned or zoomed view.
+          const oldWidth=scene.width*v.z,oldHeight=scene.height*v.z
+          if(v.x>=0&&v.y>=0&&v.x+oldWidth<=w-dw+1&&v.y+oldHeight<=h-dh+1){
+            const z=Math.min(v.z,Math.max(.00001,(w-32)/(scene.width||1)),Math.max(.00001,(h-32)/(scene.height||1)))
+            return {x:(w-scene.width*z)/2,y:(h-scene.height*z)/2,z}
+          }
+          return {...v,x:v.x+dw/2,y:v.y+dh/2}
+        })
+        previous = {w,h}
+      })
+      resize.observe(el)
+      function wheel(e) {
+        e.preventDefault()
+        const b = el.getBoundingClientRect()
+        zoom(e.deltaY>0 ? .88 : 1/.88,e.clientX-b.left,e.clientY-b.top)
+      }
+      el.addEventListener('wheel',wheel,{passive:false})
+      return () => { resize.disconnect(); el.removeEventListener('wheel',wheel) }
+    },[scene,active])
+    useLayoutEffect(()=>{
+      if(!active || !ix.calls.has(selected))return
+      if(record.static ? !locateToken || located.current===locateToken : previousSelection.current===selected)return
+      located.current=locateToken
+      previousSelection.current=selected
+      show(null)
+      locate()
+    },[record,ix,active,locateToken,selected,scene.root])
+    function reveal(e) {
+      const el = e.currentTarget
+      if (!el.matches(':focus-visible')) return
+      const r = el.getBoundingClientRect(), b = canvas.current.getBoundingClientRect()
+      const dx = r.left<b.left || r.right>b.right ? b.left+b.width/2-r.left-r.width/2 : 0
+      const dy = r.top<b.top || r.bottom>b.bottom ? b.top+b.height/2-r.top-r.height/2 : 0
+      if (dx || dy) move(v=>({...v,x:v.x+dx,y:v.y+dy}))
+    }
+    const action = (label,fn,props) => ({role:'button',tabIndex:0,'aria-label':label,onClick:fn,onFocus:reveal,
+      onKeyDown:e=>{if (e.key==='Enter'||e.key===' ') { e.preventDefault(); e.stopPropagation(); fn() }},...props})
+    function ends(n,colour) {
+      const label = `${n.name} ${n.shape}`
+      const canTrace=n.field==='inputs' && (n.port<n.call.inputs?.length ||
+        (record.static && !!traceStudioInput(record,ix,n.call.id,null,undefined,flow).inputs[n.port]))
+      const pressed=colour==='selected'
+      return h('g',{key:n.id,className:'arch-end',transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,
+        ...action(`${t(canTrace?'追踪':'选择')}${label}`,()=>{
+          if(pressed)return chooseInput(null,null)
+          if(canTrace)return chooseInput(n.call.id,n.port)
+          pickInput(null);show(null)
+          markPort({scopeId:n.call.id,index:n.port,field:n.field,atSelection:n.call.id});select(n.call.id)
+        },{'aria-pressed':pressed})},
+        h('title',null,`${n.path||n.name} · ${n.shape}`),
+        h('rect',{width:n.width,height:n.height,rx:20}),text(n.width/2,18,n.name,'arch-port-title'),text(n.width/2,35,n.shape,'arch-shape'))
+    }
+    function ports(n,out) {
+      const y = out ? 16 : n.height-8
+      return h('g',{className:'arch-ports'},text(14,y,out?t('出'):t('入'),'arch-port-title'),
+        (out?n.outputs:n.inputs).map((s,i)=>{
+          const x = archPort(n,out,i)-n.x
+          return h('g',{key:i},h('title',null,(out?n.call.outputs:n.call.inputs)?.[i]?.path||s),
+            h('circle',{cx:x,cy:out?0:n.height,r:3}),text(x,y,s,'arch-shape'))
+        }))
+    }
+    function card(n,colour) {
+      if (n.field) return ends(n,colour)
+      const control = !!n.children || n.fused
+      const desc = !control && n.call.m && api.formulaFor?.(n.call.m)
+      const expanded = !!n.inside
+      const y = (n.inside ? n.header/2-2 : n.height/2-2)-n.details.length*9
+      const pick = () => {
+        // Picking the box requests all direct neighbours, including a second
+        // input of a merge. Navigating the trace step list stays on its route.
+        markPort(null);pickInput(null)
+        previousSelection.current=n.id;select(n.id);show(desc && formula?.callId!==n.id ? {callId:n.id} : null)
+      }
+      const open = () => toggle(n.id)
+      const label = `${t(expanded?'收起':'展开')} ${n.name}`
+      const header = n.inside ? n.header : n.height
+      const textX=n.width/2+(n.badgeWidth-(control?32:desc?24:0))/2
+      return h('g',{key:n.id,transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,'data-related':trace?!!colour:undefined,className:'arch-card'},
+        n.inside && h('rect',{className:'arch-frame',width:n.width,height:n.height,rx:16}),
+        h('g',{className:'arch-pick',...action(`${t('选择')} ${n.name}`,pick,{'aria-pressed':colour==='selected','data-containing':!activePort&&n.id===ancestor,'data-alert':!!n.call.alert})},
+          h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,`${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
+          h('rect',{className:'arch-body',width:n.width,height:header,rx:12}),
+          !n.inside && ports(n,true),
+          n.badges.map(([num,kind],i)=>h('g',{key:kind,transform:at(9,header/2+(i-(n.badges.length-1)/2)*25)},
+            h('rect',{className:'arch-pill',x:0,y:-11,width:n.badgeWidth,height:22,rx:7}),
+            text(n.badgeWidth/2,5,`${num?`${num}× `:''}${t(kind)}`,'arch-count'))),
+          text(textX,y+1,n.layerNumber?`${n.type}  ${n.layerNumber}`:n.type,'arch-title'),
+          text(textX,y+18,n.id!==ancestor ? n.caption : record.static ? t('内含选中模块') : `${t('内含当前调用')} #${selected}`,'arch-caption'),
+          n.details.map((value,i)=>h('text',{key:i,x:textX,y:y+36+i*18,className:'arch-detail',textAnchor:'middle'},value)),
+          !n.inside && ports(n,false),
+          !control && desc && text(n.width-18,y+9,'ƒ','arch-fn')),
+        control && h('g',{className:'arch-toggle',transform:at(n.width-33,y-12),...action(label,open,{'aria-expanded':expanded})},
+          h('title',null,label),h('rect',{width:27,height:27,rx:8}),h('path',{d:expanded?'M7 13.5h13':'M7 13.5h13M13.5 7v13'})),
+        n.inside && h('g',{transform:at((n.width-n.inside.width)/2,n.header+4)},draw(n.inside)))
+    }
+    function wireTitle(edge) {
+      if(!record.static)return edge.slot ? t('模型边界') : edge.tensorId!=null ? `Tensor #${edge.tensorId}` : `#${edge.from} → #${edge.to}`
+      const lines=edge.evidence.slice(0,8).map(({from,to,conditional})=>{
+        const a=ix.calls.get(from)?.m.path || edge.a.name
+        const b=ix.calls.get(to)?.m.path || edge.b.name
+        return `${conditional?t('条件依赖')+' · ':''}${a} → ${b}`
+      })
+      if(edge.evidence.length>lines.length)lines.push('…')
+      return lines.join('\n')
+    }
+    function draw(group) {
+      if(group.attention){
+        const id=group.attention.call.id
+        return drawStudioAttention(group.attention,{h,t,action,arrow,current:formula?.callId===id?formula?.leaf?.id:null,
+          onDetail:()=>toggle(id,true),openLeaf:leaf=>{
+            markPort(null);pickInput(null)
+            previousSelection.current=id
+            select(id)
+            show(formula?.callId===id && formula.leaf?.id===leaf.id?null:{callId:id,leaf})
+          }})
+      }
+      const {lit,colour}=architectureSelection(group,selected,activePort,trace,related)
+      // Draw the active route last, including its matching arrowhead.
+      const wires=[[],[]]
+      group.links.forEach((edge,i)=>{
+        const hot=lit.has(edge)
+        wires[Number(hot)].push(h('path',{key:i,className:'arch-link',d:edge.path,markerEnd:`url(#${arrow}${hot?'-lit':''})`,
+          'data-conditional':edge.conditional,'data-lit':hot},h('title',null,wireTitle(edge))))
+        for(const {x,y} of edge.forks||[])wires[Number(hot)].push(h('circle',{key:`fork-${i}-${x}-${y}`,cx:x,cy:y,r:hot?4.6:3.2,
+          className:'arch-head','data-lit':hot,pointerEvents:'none'}))
+      })
+      return h('g',null,...wires,group.nodes.map(n=>card(n,colour(n))))
+    }
+    function callName(id) {
+      const c=ix.calls.get(id)
+      return (c?.m?.path || c?.m?.type || t('模型')) + (record.static?'':` · #${id}`)
+    }
+    function shapeLabel(shape,evidence) {
+      if(!Array.isArray(shape))return t('未知')
+      return (shape.join('×') || t('标量'))+' '+t(({measured:'实测',declared:'声明',recommended:'推荐',inferred:'推导',given:'给定'})[evidence] || '未知')
+    }
+    function inputEvidence(id,i,evidence) {
+      return flow && id===ix.graph.nodes[0]?.id && Array.isArray(shapes?.[i]) ? 'given' : evidence
+    }
+    function shapeTable() {
+      const size=80, pages=Math.ceil(tableRows.length/size), currentPage=Math.min(page,Math.max(0,pages-1))
+      const rows=tableRows.slice(currentPage*size,(currentPage+1)*size)
+      function cell(call,field) {
+        const ports=record.static ? flow?.nodes[call.id]?.[field] : call[field]
+        return h('td',null,ports?.length ? ports.map((p,i)=>h('div',{key:i},
+          h('span',null,record.static ? p.name : p.path),' ',h('code',null,shapeLabel(p.shape,
+            !record.static ? 'measured' : field==='inputs' ? inputEvidence(call.id,i,p.evidence) : p.evidence)))) :
+          t(record.static ? '未知' : ports ? '无张量' : '未采集'))
+      }
+      return h('div',{className:'arch-table'},
+        pages>1 && h('div',{className:'arch-actions'},
+          btn('形状表上一页','上一页',()=>setPage(currentPage-1),!currentPage),`${currentPage+1} / ${pages}`,
+          btn('形状表下一页','下一页',()=>setPage(currentPage+1),currentPage+1===pages)),
+        h('table',{'aria-label':t('模块形状表')},
+          h('thead',null,h('tr',null,[record.static?'模块':'调用','输入','输出'].map(s=>h('th',{key:s,scope:'col'},t(s))))),
+          h('tbody',null,rows.map(c=>h('tr',{key:c.id,'data-selected':selected===c.id},
+            h('th',{scope:'row'},h('button',{type:'button',onClick:()=>jump(c.id)},callName(c.id)),
+              flow?.nodes[c.id]?.conditional && h('span',null,t('条件路径')),
+              onSource && (c.source || c.m?.source) && btn(`${t('查看源码')} ${callName(c.id)}`,'源码',()=>jump(c.id,true))),
+            cell(c,'inputs'),cell(c,'outputs'))))),
+        flow?.gaps.length>0 && h('details',{className:'arch-gaps'},h('summary',null,`${t('全图形状证据不足')} · ${flow.gaps.length}`),
+          flow.gaps.map((gap,i)=>h('div',{key:i},t(gap)))))
+    }
+    function tracePanel() {
+      const options=candidates.flatMap(({id,inputs})=>inputs.map(({name,shape},index)=>({id,index,
+        value:`${id}/${index}`,label:[candidates.length>1 && callName(id),name || `${t('输入')} ${index+1}`,
+          Array.isArray(shape) && shapeLabel(shape,inputEvidence(id,index,inputs[index].evidence))].filter(Boolean).join(' · ')})))
+      return h('div',{className:'arch-flow'},
+        h('div',{className:'arch-actions'},
+          scope && btn('返回上一级','上一级',()=>back(history.length-1)),
+          scope && btn('返回全图','返回全图',()=>back(0)),
+          scope && h('code',{title:callName(scopeId)},callName(scopeId)),
+          btn(record.static?'只看选中模块':'只看选中调用','只看内部',enter,!chosen || scopeId===selected),
+          h('button',{type:'button','aria-expanded':table,onClick:()=>setTable(!table)},t(table?'收起形状表':'形状表')),
+          h('select',{'aria-label':t('追踪输入'),value:input?`${input.scopeId}/${input.index}`:'',disabled:!options.length,
+            onChange:e=>{const item=options.find(o=>o.value===e.target.value);chooseInput(item?.id,item?.index)}},
+            h('option',{value:''},t(options.length?'追踪输入':'无可追踪输入')),
+            options.map(o=>h('option',{key:o.value,value:o.value},o.label))),
+          trace && record.static && !ix.graph?.nodes[0]?.signature && h('input',{className:'arch-shape-hint',type:'text','aria-label':t('给定输入形状'),
+            title:t('按轴顺序填写形状，未知维用 ?。仅作本地推导，不运行模型。'),maxLength:120,placeholder:t('可选形状，如 1×5×8'),
+            value:input.hint||'',onChange:e=>pickInput({...input,hint:e.target.value}),'aria-invalid':seed===null}),
+          trace && seed===null && h('span',{role:'alert'},t('形状应为整数或 ?，用 × 分隔。当前只用源码声明。')),
+          trace && btn('清除输入追踪','清除',()=>chooseInput(null,null)),
+          trace && h('span',{role:'status'},`${trace.steps.length} ${t('步')}`)),
+        trace && h('div',{className:'arch-steps',role:'region','aria-label':t('输入路径与形状变化'),key:`${input.scopeId}/${input.index}`},
+          trace.steps.map((step,i)=>{
+            const id=step.id,c=ix.calls.get(id),name=callName(id)
+            const flags=[studioInputRole(c,step),record.static && step.callIndex>0 && `${t('调用点')} ${step.callIndex+1}`,
+              step.branch && t('分支'),step.merge && t('合并'),step.conditional && t('条件路径')].filter(Boolean)
+            const detail=[name,...flags].join(' · ')
+            return h('div',{key:i,className:'arch-step'},
+              h('button',{type:'button',onClick:()=>jump(id),'aria-current':id===selected?'step':undefined,title:detail},
+                h('strong',null,`${i+1}  ${detail}`),
+                h('span',null,shapeLabel(step.inputShape,seed&&i===0?'given':inputEvidence(id,step.inputIndex,step.inputEvidence)),' → ',shapeLabel(step.outputShape,step.outputEvidence))),
+              onSource && (c?.source || c?.m?.source) && btn(`${t('查看源码')} ${name}`,'源码',()=>jump(id,true)))
+          })),
+        trace?.gaps.length>0 && h('details',{className:'arch-gaps'},h('summary',null,`${t('形状或路径证据不足')} · ${trace.gaps.length}`),trace.gaps.map((gap,i)=>h('div',{key:i},t(gap)))),
+        table && shapeTable())
+    }
+    const current = formula && formula.callId===selected && scene.positions.has(selected) ? ix.calls.get(selected) : null
+    return h('div',{className:'dls-arch',onKeyDown:e=>{if (e.key==='Escape') show(null)}},
+      h('div',{className:'arch-tools'},
+        btn('缩小结构图','−',()=>zoom(.8)),h('span',null,`${Math.round(view.z*100)}%`),btn('放大结构图','＋',()=>zoom(1.25)),
+        btn('适应全部结构',scope?'适应':'全图',()=>fit(true)),btn('居中结构图','居中',()=>fit(false)),
+        btn(record.static?'定位选中模块':'定位选中调用',ancestor?'展开并定位':'定位',()=>locate(),!chosen||selected===scene.root?.id),
+        btn('收起一级','收起一级',()=>toggle(lastOpen,opened.has(`dot:${lastOpen}`)),!lastGroup),
+        btn('收起全部模块','收起全部',()=>{show(null);setOpened(new Set())},!lastGroup&&!current),
+        record.static && h('span',{className:'arch-static'},t('静态源码 · 未执行')),
+        lastGroup && h('code',{className:'arch-location',title:lastGroup.name},lastGroup.name,opened.has(`dot:${lastOpen}`)?'  /  Scaled Dot-Product Attention':'')),
+      tracePanel(),
+      h('div',{className:'arch-area'},
+        h('svg',{className:'arch-svg',ref:canvas,width:'100%',height:'100%',tabIndex:0,'aria-label':t('模型结构图，方向键平移，加减键缩放'),
+          onPointerDown:e=>{
+            if (e.button!==0 || e.target.closest('[role=button]')) return
+            show(null)
+            e.currentTarget.setPointerCapture(e.pointerId)
+            drag.current = [e.clientX-view.x,e.clientY-view.y]
+          },
+          onPointerMove:e=>{if (drag.current) move({...view,x:e.clientX-drag.current[0],y:e.clientY-drag.current[1]})},
+          onLostPointerCapture:()=>{drag.current=null},
+          onKeyDown:e=>{
+            const delta = {ArrowLeft:[48,0],ArrowRight:[-48,0],ArrowUp:[0,48],ArrowDown:[0,-48]}[e.key]
+            if (delta) move(v=>({...v,x:v.x+delta[0],y:v.y+delta[1]}))
+            else if (e.key==='+'||e.key==='=') zoom(1.25)
+            else if (e.key==='-') zoom(.8)
+            else if (e.key==='0') fit(true)
+            else return
+            e.preventDefault()
+          }},
+          h('defs',null,[false,true].map(hot=>h('marker',{key:String(hot),id:arrow+(hot?'-lit':''),
+            markerWidth:hot?13:8,markerHeight:hot?12:8,refX:hot?12:7,refY:hot?6:4,orient:'auto',markerUnits:'userSpaceOnUse'},
+            h('path',{d:hot?'M0 0L13 6L0 12Z':'M0 0L8 4L0 8Z',className:'arch-head','data-lit':hot})))),
+          h('g',{transform:`${at(view.x,view.y)} scale(${view.z})`},draw(scene))),
+        !scene.nodes.length && h('div',{className:'arch-none'},t(record.static?'未识别到模块':'未采集到模块调用')),
+        current && h('div',{className:'arch-formula',role:'region','aria-label':t('数学定义')},
+          h(Formula,{key:`${selected}/${formula.leaf?.id||''}`,module:formula.leaf?.module||current.m,call:current,concept:!!formula.leaf,onClose:()=>show(null)}))),
+      h('div',{className:'arch-key'},h('span',{className:'arch-swatch','data-flow':'selected'},t('当前选中')),
+        h('span',{className:'arch-swatch','data-flow':'linked'},t('关联节点')),
+        h('span',null,t(record.static?'↑ 源码依赖':'↑ 实际传递')),record.static && h('span',null,t('点线箭头 · 条件依赖')),h('span',null,t('┄ 包含子层')),h('span',null,t('虚线箭头 · 数学示意')),h('span',null,t('ƒ 基本算子公式')),h('span',null,t(record.static?'端口按声明和填写值推导 · ? 表示未知维度':'形状来自实测 · 缺少传递证据时留空'))))
+  }
+}

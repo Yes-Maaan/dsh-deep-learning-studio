@@ -1,0 +1,3 @@
+- insert:
+    - id: deep-learning-studio
+      name: '@local/deep-learning-studio'

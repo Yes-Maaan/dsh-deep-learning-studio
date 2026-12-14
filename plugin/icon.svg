@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="dls-signal" x1="6" y1="6" x2="29" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#5267DC"/><stop offset="1" stop-color="#159F9D"/>
+    </linearGradient>
+  </defs>
+  <g stroke="url(#dls-signal)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 11.5v13m18-13v13M11 10l4.8 4.9m4.4 6.2L25 26M11 26l4.8-4.9m4.4-6.2L25 10"/>
+    <rect x="5.9" y="5.5" width="6.2" height="6.2" rx="1.8"/>
+    <rect x="23.9" y="24.3" width="6.2" height="6.2" rx="1.8"/>
+    <circle cx="18" cy="18" r="4.2"/>
+  </g>
+  <g fill="url(#dls-signal)"><circle cx="27" cy="8.6" r="3.5"/><circle cx="9" cy="27.4" r="3.5"/></g>
+</svg>

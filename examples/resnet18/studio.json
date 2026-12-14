@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "model": {
+    "file": "model.py",
+    "factory": "build_model"
+  },
+  "input": {
+    "file": "model.py",
+    "factory": "build_input"
+  },
+  "config": {},
+  "seed": 17,
+  "device": "cpu"
+}

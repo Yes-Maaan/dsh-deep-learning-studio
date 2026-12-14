@@ -1,0 +1,31 @@
+.dls-formula {
+  width: 100%; min-width: 0; padding: 12px;
+  background: var(--dls-surface); color: var(--dls-ink);
+  border: 1px dashed var(--dls-brand); border-radius: 10px;
+  font-size: 13px; line-height: 1.55; text-align: left; white-space: normal;
+  overflow-wrap: anywhere; user-select: text;
+}
+.dls-formula .dls-formula-heading {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 14px;
+}
+.dls-formula .dls-formula-heading button {
+  flex: none; width: 30px; padding: 0; font-size: 18px; line-height: 1;
+}
+.dls-formula .dls-formula-source { color: var(--dls-brand); font-size: 12px; }
+.dls-formula .dls-formula-equations {
+  display: grid; grid-template-columns: minmax(max-content, 1fr); gap: 8px;
+  margin: 9px 0; padding: 12px 8px; overflow-x: auto;
+  background: var(--dls-accent); border-radius: 7px;
+}
+.dls-formula math {
+  font-family: 'Cambria Math', 'STIX Two Math', math;
+  font-size: 17px; text-transform: none; letter-spacing: normal;
+}
+.dls-formula p { color: var(--dls-muted); font-size: 12px; line-height: 1.65; }
+.dls-formula .dls-formula-params {
+  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; font-size: 12px;
+}
+.dls-formula .dls-formula-params span {
+  padding: 2px 6px; border-radius: 5px; background: var(--dls-fill);
+}

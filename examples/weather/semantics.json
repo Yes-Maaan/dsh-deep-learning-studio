@@ -1,0 +1,10 @@
+{
+  "source": "Synthetic normalized fields, random untrained weights. No scientific forecast.",
+  "axes": ["batch", "time", "variable", "pressure", "row", "column"],
+  "variables": ["air_temperature", "relative_humidity"],
+  "units": ["1", "1"],
+  "pressure_hPa": [850, 500],
+  "history_hours": [-12, -6, 0],
+  "lead_hours": [6, 12],
+  "grid_shape": [8, 12]
+}

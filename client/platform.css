@@ -1,0 +1,43 @@
+/* Anchor the studio to the existing centre track. Slot wrappers may be
+   inserted between the mount and overlay, so grid inheritance is unreliable. */
+body:has(.dls-platform-mount:not([hidden])) [data-sidebar-right-open][data-sidebar-right-panel="push"] {anchor-name:--dls-push-panel;}
+body:has(.dls-platform-mount:not([hidden])) [data-rightbar-col] {anchor-name:--dls-right-track;}
+[data-shell-overlay]:has(.dls-platform-mount:not([hidden])) {z-index:auto;}
+.dls-platform-mount {
+  position:fixed;--dls-native-left:280px;
+  top:var(--dsh-frame-chrome-top,0px);bottom:0;
+  left:var(--dsh-windows-sidebar-width,var(--dls-native-left));
+  right:anchor(--dls-push-panel left,anchor(--dls-right-track left,0px));
+  display:flex;
+  z-index:8;pointer-events:none!important;
+}
+[data-sidebar-collapsed] .dls-platform-mount {--dls-native-left:56px;}
+html[data-platform=darwin] [data-sidebar-collapsed] .dls-platform-mount,
+[data-sidebar-drawer] .dls-platform-mount {--dls-native-left:0px;}
+.dls-platform-mount > :is(.dls-platform,.dls-platform-failure) {min-width:0;min-height:0;}
+.dls-platform-mount[hidden],.dls-platform [hidden] {display:none!important;}
+.dls-desktop.dls-platform {flex-direction:column;background:transparent;pointer-events:none;overflow:hidden;}
+.dls-platform * {box-sizing:border-box;}
+.dls-platform-nav {pointer-events:auto;display:flex;align-items:center;gap:8px;flex:none;min-height:45px;padding:6px 12px;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:13px;flex-wrap:wrap;}
+.dls-platform-nav button {font:inherit;color:inherit;border:1px solid transparent;background:transparent;cursor:pointer;white-space:nowrap;border-radius:7px;padding:6px 10px;}
+.dls-platform-nav button:hover {background:var(--dls-fill);}
+.dls-platform-nav .dls-leave {border-color:var(--dls-stroke);}
+.dls-platform-nav .dls-leave:before {content:'←';padding-right:7px;}
+.dls-platform-nav button[aria-pressed=true] {background:var(--dls-accent);color:var(--dls-brand);border-color:var(--dls-stroke);font-weight:600;}
+.dls-platform-title {flex:1;min-width:95px;padding-inline:7px;display:grid;gap:1px;}
+.dls-platform-title :is(strong,small) {text-overflow:ellipsis;white-space:nowrap;overflow:hidden;}
+.dls-platform-title small {font-size:11px;color:var(--dls-muted);}
+.dls-platform-row {flex:1;min-height:0;min-width:0;display:flex;overflow:hidden;}
+.dls-platform-row > :is(div,aside){display:flex;flex:none;flex-direction:column;min-width:0;min-height:0;overflow:hidden;}
+.dls-platform-row > .dls-platform-model {flex:1;background:var(--dls-bg);}
+.dls-platform-model,.dls-platform-preview,.dls-platform-divider {pointer-events:auto;}
+.dls-native-seat {position:relative;flex:1;min-height:0;min-width:0;pointer-events:none;}
+.dls-platform-preview {flex:none;overflow:auto;max-height:35%;padding-top:10px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}
+.dls-platform-preview .dls-ref-card {max-height:none;}
+.dls-platform-divider {width:6px;flex:none;cursor:col-resize;padding:0;border:0;background:var(--dls-line);touch-action:none;}
+.dls-platform-divider:is(:hover,:focus-visible){background:var(--dls-brand);}
+.dls-platform-mount>.dls-platform-failure {pointer-events:auto;flex:1;background:var(--dsw-alias-bg-base,Canvas);}
+/* Leave the host's drawer/traffic-light controls outside the painted nav. */
+.dls-platform-mount .dls-platform-nav {margin-left:var(--dsh-frame-leading-clearance,0px);}
+@container dls-layout (max-width:960px){.dls-platform-title small{display:none}.dls-platform-nav{gap:3px;}}
+@container dls-layout (max-width:590px){.dls-platform-title{display:none}.dls-platform-nav button{padding:5px 6px;}}

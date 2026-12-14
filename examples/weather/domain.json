@@ -1,0 +1,21 @@
+{
+  "apiVersion": 1,
+  "id": "weather-grid-demo",
+  "title": "气象网格 · 多步预报样例",
+  "version": "1.0.0",
+  "access": "metadata",
+  "dataset": "合成场 · 已归一化 · 无物理单位",
+  "viewer": "axes",
+  "tensors": [
+    {"side":"inputs", "index":0, "axes":[
+      {"name":"批次","size":1}, {"name":"历史时次","size":3,"labels":["−12 小时","−6 小时","起报"]},
+      {"name":"变量","size":2,"labels":["气温","相对湿度"]}, {"name":"气压层","size":2,"labels":["850 百帕","500 百帕"]},
+      {"name":"网格行","size":8}, {"name":"网格列","size":12}
+    ]},
+    {"side":"outputs", "index":0, "axes":[
+      {"name":"批次","size":1}, {"name":"预报时效","size":2,"labels":["+6 小时","+12 小时"]},
+      {"name":"变量","size":2,"labels":["气温","相对湿度"]}, {"name":"气压层","size":2,"labels":["850 百帕","500 百帕"]},
+      {"name":"网格行","size":8}, {"name":"网格列","size":12}
+    ]}
+  ]
+}

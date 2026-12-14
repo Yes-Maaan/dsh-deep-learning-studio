@@ -1,0 +1,61 @@
+"""Build a local npm-shaped archive, without installation or registry access."""
+from hashlib import sha256
+from pathlib import Path
+import gzip
+import io
+import json
+import tarfile
+from xml.etree import ElementTree
+
+root = Path(__file__).resolve().parents[1]
+package = root / 'plugin'
+names = (
+    'package.json', 'client.js', 'cordis.patch.yml', 'icon.svg',
+    'core/records.js', 'core/extensions.js', 'host/index.js', 'host/storage.js',
+    'host/process.js', 'host/inspect-project.js', 'host/scaffold.js', 'host/experiments.js',
+    'host/graph-skill.js', 'host/atlas.js', 'host/atlas-sections.js', 'core/atlas-layout.js',
+    'host/canvas.js', 'host/legacy.js', 'core/overview.js', 'python/studio_recommend.py',
+    'core/shape-flow.js', 'core/input-spec.js', 'python/studio_signature.py', 'python/studio_quick.py',
+    'skills/dlstudio-model-graph/SKILL.md', 'skills/dlstudio-model-graph/references/model-patterns.md',
+    'python/studio_runner.py', 'python/studio_probe.py', 'python/studio_static.py',
+    'python/studio_construct.py', 'python/studio_flow.py', 'python/studio_frameworks.py',
+    'locale/zh.json', 'locale/en.json',
+)
+files = {}
+for name in names:
+    path = package / name
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(name)
+    files['package/' + name] = path.read_bytes()
+manifest = json.loads(files['package/package.json'])
+assert manifest['name'] == '@local/deep-learning-studio'
+assert manifest['engines']['dsh'] == '0.3.0-rc.1'
+for key in ('.', './client', './icon'):
+    assert manifest['exports'][key].removeprefix('./') in names
+assert manifest['name'].encode() in files['package/' + manifest['dsh']['bundle']['patch'].removeprefix('./')]
+for language in ('en', 'zh'):
+    assert json.loads(files[f'package/locale/{language}.json'])['meta']['title']
+assert ElementTree.fromstring(files['package/icon.svg']).tag.endswith('}svg')
+for file, data in files.items():
+    if file.endswith('.py'):
+        compile(data, file, 'exec')
+buffer = io.BytesIO()
+with gzip.GzipFile(mode='wb', fileobj=buffer, mtime=0) as compressed:
+    with tarfile.open(mode='w|', fileobj=compressed) as archive:
+        for name, data in files.items():
+            item = tarfile.TarInfo(name)
+            item.size = len(data)
+            archive.addfile(item, io.BytesIO(data))
+content = buffer.getvalue()
+with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as archive:
+    assert {member.name: archive.extractfile(member).read() for member in archive} == files
+target = root / 'dist' / ('deep-learning-studio-' + manifest['version'] + '.tgz')
+target.parent.mkdir(exist_ok=True)
+if target.exists():
+    if target.read_bytes() != content:
+        raise FileExistsError('同版本已有不同内容的包，请核对版本。')
+else:
+    with target.open('xb') as handle:
+        handle.write(content)
+assert target.read_bytes() == content
+print(target.name, len(files), len(content), sha256(content).hexdigest())

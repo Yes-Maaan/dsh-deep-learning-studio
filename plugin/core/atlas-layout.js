@@ -1,0 +1,785 @@
+// 由 scripts/build-atlas.mjs 从画布源码生成，请修改对应源码后重新生成。
+
+// The shared views look up modules by path and locations by node ID. Keep the
+// cyclic view index separate from the serializable, event-free source record.
+function studioSourceIndex(graph) {
+  const modules = new Map(), paths = new Map(), branches = new Set(), calls = new Map()
+  const record = {
+    static:true, runId:graph.id, name:graph.name, source:{files:graph.files},
+    modules:[], events:[], edges:graph.edges, warnings:[...graph.warnings]
+  }
+  for (const node of graph.nodes) {
+    const {id,parent,path,type,source,operator,layers,layerNumber,site,inputs=[],outputs=[]} = node
+    const {external,conditional,conditionalSite,inRefs=[],outRefs=[],conditionalInRefs=[],conditionalOutRefs=[]}=node
+    const item = {static:true,id,path,type,source,operator,layers,layerNumber,external,conditional}
+    record.modules.push(item)
+    const m = {...item,instances:[]}
+    modules.set(id,m)
+    paths.set(path,m)
+    const functionalSite=node.functionalSite
+    const location = {static:true,id,parent,m,source:site||conditionalSite||functionalSite||null,conditional,conditionalSite,functionalSite,
+      inputs,outputs,inRefs,outRefs,conditionalInRefs,conditionalOutRefs,portEdges:node.portEdges,up:[],down:[]}
+    calls.set(id,location)
+    m.instances.push(location)
+  }
+  const children=new Map()
+  for (const {parent,m} of calls.values()) {
+    if (modules.has(parent)) branches.add(modules.get(parent).path)
+    if(!children.has(parent))children.set(parent,[])
+    children.get(parent).push(m)
+  }
+  for (const [id,nodes] of children) {
+    const m=modules.get(id), only=nodes[0]
+    if(m?.path && !m.layers && nodes.length===1 && only.type==='ModuleList' && only.layers>1 && calls.get(only.id).source) {
+      m.layers=only.layers
+    }
+  }
+  for (const {from,to} of record.edges) {
+    if (!calls.has(from) || !calls.has(to)) continue
+    calls.get(from).down.push(to)
+    calls.get(to).up.push(from)
+  }
+  const ix = {static:true,graph,modules,paths,branches,calls,markers:[],actual:[],symbolic:[]}
+  return {record,ix}
+}
+
+// Intern child signatures bottom up. Each registered path contributes once,
+// including descendants that were never entered (e.g. fused projections).
+function studioLayerMembers(modules) {
+  const paths = new Map()
+  for (const m of modules.values()) {
+    for (const path of new Set([m.path, ...(m.aliases || [])])) {
+      paths.set(path, {path, m, children:new Map()})
+    }
+  }
+  for (const node of paths.values()) {
+    if (!node.path) continue
+    const dot = node.path.lastIndexOf('.')
+    node.parent = paths.get(node.path.substring(0, dot))
+    node.parent?.children.set(node.path.slice(dot + 1), node)
+  }
+
+  const signatures = new Map(), members = new Map()
+  for (const node of [...paths.values()].sort((a,b)=>b.path.length-a.path.length)) {
+    const {m, children} = node
+    const key = JSON.stringify([m.type, m.source?.file, m.source?.line, m.directParams, m.params,
+      m.operator, Array.from(children, ([name, child])=>[name, child.signature])])
+    if (!signatures.has(key)) signatures.set(key, signatures.size)
+    node.signature = signatures.get(key)
+
+    if (children.size < 2 || !children.has('0')) continue
+    const first = children.get('0')
+    if (!first.m.type) continue
+    const layers = []
+    for (let i=0; i<children.size; i++) {
+      const layer = children.get(String(i))
+      // An alias cannot identify which registered slot was invoked.
+      if (!layer || layer.signature !== first.signature || layer.m.aliases?.length > 1) break
+      layers.push(layer.m)
+    }
+    if (layers.length !== children.size) continue
+    layers.forEach((layer, index)=>members.set(layer.id, {container:node, index}))
+  }
+  return members
+}
+
+function studioCounts(record, ix) {
+  // Source stacks carry explicit layers/ordinal metadata, never execution counts.
+  const members = record.static ? new Map() : studioLayerMembers(ix.modules)
+  const totals = new Map(), groups = new Map(), result = new Map()
+  for (const event of record.events) {
+    if (event.kind !== 'enter') continue
+    const call = ix.calls.get(event.callId)
+    if (!call?.m || call.m.id !== event.moduleId) continue
+    totals.set(call.m.id, (totals.get(call.m.id) || 0) + 1)
+    const member = members.get(call.m.id)
+    if (!member) continue
+    const {container, index} = member
+    const parent = ix.calls.get(call.parent)?.m
+    // ModuleList often has no forward call. Its owner invokes each layer directly.
+    if (!parent || (parent.id !== container.m.id &&
+        !(container.m.type === 'ModuleList' && parent.id === container.parent?.m.id))) continue
+    if (!groups.has(call.parent)) groups.set(call.parent, new Map())
+    const byContainer = groups.get(call.parent)
+    if (!byContainer.has(container)) byContainer.set(container, new Map())
+    const slots = byContainer.get(container)
+    slots.set(index, slots.has(index) ? null : call.id)
+  }
+
+  for (const {id, m} of ix.calls.values()) {
+    const count = totals.get(m?.id)
+    const kind=m?.operator?.kind
+    const heads = kind==='MultiheadAttention' || (record.static && /^(?:Shifted)?WindowAttention(?:V2)?$/.test(kind)) ? m.operator.numHeads : 0
+    const item = {layers:0, calls:count > 1 ? count : 0,
+      heads:Number.isSafeInteger(heads) && heads > 0 ? heads : 0, layerIds:[]}
+    for (const [container, slots] of groups.get(id) || []) {
+      if (slots.size !== container.children.size || [...slots.values()].includes(null)) continue
+      // One badge has room for one unambiguous stack only.
+      if (item.layers) {
+        item.layers = 0
+        item.layerIds = []
+        break
+      }
+      item.layers = slots.size
+      item.layerIds = Array.from({length:slots.size}, (_,i)=>slots.get(i))
+    }
+    result.set(id, item)
+  }
+  return result
+}
+
+// Configuration only. A shift can be disabled at runtime by input geometry.
+function windowAttentionLabel(operator) {
+  if (!['WindowAttention','ShiftedWindowAttention','ShiftedWindowAttentionV2'].includes(operator?.kind)) return null
+  const vector=(values,min,join)=>Array.isArray(values) && values.length &&
+    values.every(v=>Number.isSafeInteger(v) && v>=min) ? values.join(join) : '未知'
+  return `窗口 ${vector(operator.windowSize,1,'×')} · 配置位移 ${vector(operator.shiftSize,0,'、')}`
+}
+
+// This diagram is a mathematical expansion of one call. Its parts are local
+// diagram keys only and never enter the execution tree, replay, or AI grants.
+function attentionStructure(call, detail=false, heads=0) {
+  const m=call?.m
+  if (m?.type!=='MultiheadAttention' || (m.operator && m.operator.kind!==m.type)) return null
+  const source=!!call.static
+  if (source && !m.operator) return null
+  const verified=!source && m.operator?.kind===m.type
+  const inputs=call.inputs || []
+  const arg=(index,key)=>inputs.find(t=>t.path===`args[${index}]` || t.path===`kwargs['${key}']`)
+  const mask=verified && (arg(5,'attn_mask') || arg(3,'key_padding_mask'))
+  const shape=t=>Array.isArray(t?.shape)?t.shape.join('×')||'标量':'未采集'
+  const bindings=['query','key','value'].map((k,i)=>verified ? shape(arg(i,k)) : '未核实')
+  const output=shape(call.outputs?.find(t=>['outputs[0]','outputs'].includes(t.path)))
+  const nodes=[],wires=[]
+  const add=(id,kind,title,subtitle,x,y,w,h,tone)=>{
+    const module=kind && {id:`illustration.${id}`,path:subtitle,type:kind,operator:{kind,...(kind==='Softmax'?{dim:-1}:{})}}
+    if (source && module) module.static=true
+    nodes.push({id,module,title,subtitle,x,y,w,h,tone})
+  }
+  // Coordinates are centres. Increased height is reserved only by the nested
+  // scaled dot-product panel. Both levels keep exactly the same outer ports.
+  const wire=(from,to,x,y,endY,via)=>wires.push({from,to,d:`M${x} ${y}${via||''}V${endY}`})
+  const upper=221, lower=detail?634:309, height=lower+170
+  const count=(source || verified) && Number.isSafeInteger(heads) && heads>0 ? heads : null
+  add('out',null,'输出',source ? call.outputs?.join(', ') || '形状未知' : output,280,47,174,38,'mint')
+  add('output-projection','Linear','Linear','输出投影',280,109,224,46,'sky')
+  add('concat','Concat','Concat','拼接各头',280,177,224,46,'gold')
+  wire('output-projection','out',280,86,68)
+  wire('concat','output-projection',280,154,134)
+  wire('attention','concat',280,upper,202)
+  const xs=[101,280,459]
+  for (const [i,key] of ['Q','K','V'].entries()) {
+    const x=xs[i]
+    add(key,null,key,source ? ['查询','键','值'][i] : bindings[i],x,lower+132,148,46,'mint')
+    add(`proj-${key}`,'Linear','Linear',`${key} 投影`,x,lower+56,148,50,'sky')
+    wire(key,`proj-${key}`,x,lower+109,lower+83)
+    wire(`proj-${key}`,'attention',x,lower+31,lower+2)
+  }
+  if(detail){
+    add('value','ValueMatMul','MatMul','注意力权重与 V 相乘',280,upper+83,254,48,'lilac')
+    add('softmax','Softmax','Softmax','沿键的维度归一化',190,upper+153,232,48,'mint')
+    add('mask','Mask','Mask',mask?`掩码输入 ${shape(mask)}`:'可选掩码',190,upper+223,232,48,'rose')
+    add('scale','Scale','Scale','按每头键维数缩放',190,upper+293,232,48,'gold')
+    add('score','ScoreMatMul','MatMul','Q 与转置后的 K 相乘',190,upper+363,232,48,'lilac')
+    wire('value','attention-output',280,upper+59,upper+46)
+    wire('softmax','value',190,upper+129,upper+109)
+    wire('mask','softmax',190,upper+199,upper+179)
+    wire('scale','mask',190,upper+269,upper+249)
+    wire('score','scale',190,upper+339,upper+319)
+    wire('head-Q','score',101,lower,upper+389)
+    wire('head-K','score',280,lower,upper+389)
+    wire('head-V','value',459,lower,upper+109,`V${upper+121}H366`)
+  }
+  const name=m.path||m.type
+  const owner=!source && m.instances?.length>1?`${name} · #${call.id}`:name
+  return {width:560,height,links:[],nodes:[],attention:{owner,nodes,wires,upper,lower,detail,count,verified,mask:!!mask,call}}
+}
+
+// Each frame owns a local diagram. A nested edge is routed once, at the
+// lowest visible frame containing both calls, never through a child label.
+function archTone(c) {
+  const key = `${c.m?.type} ${c.m?.path?.split('.').pop()}`.toLowerCase()
+  if (/attn|attention/.test(key)) return 'gold'
+  if (/decoder|conv|linear|projection|feedforward|ffn/.test(key)) return 'peach'
+  if (/norm|pool|check|add/.test(key)) return 'mint'
+  if (/softmax|relu|sigmoid|dropout|tanh|activation/.test(key)) return 'lilac'
+  return 'sky'
+}
+function archShape(t) {
+  return Array.isArray(t?.shape) ? t.shape.join('×') || '标量' : '未采集'
+}
+function archExtent(s) {
+  return Array.from(s).reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 16 : 9), 0)
+}
+function archPorts(call, field, flow, boundary=false) {
+  const list = call[field]
+  if (call.static) {
+    const known=flow?.nodes[call.id]?.[field]
+    if(known?.length)return known.map((port,i)=>{
+      const name=boundary || list[i] || known.length>1 ? port.name : ''
+      const dims=port.shape ? archShape(port) : '未知'
+      return name ? `${name} · ${dims}` : dims
+    })
+    if(field==='inputs' && call.m.operator?.kind==='MultiheadAttention' && list.length<3)
+      return ['query','key','value'].map((name,i)=>list[i] || name)
+    if(list.length)return list
+    const op=call.m.operator
+    const dim=field==='inputs'?op?.inFeatures:op?.outFeatures
+    if(op?.kind==='Linear' && Number.isSafeInteger(dim) && dim>0)return [`…×${dim}`]
+    return ['未知']
+  }
+  return list?.length ? list.map(archShape) : [list ? '无张量' : '未采集']
+}
+function archSpan(labels) {
+  return labels.length * Math.max(...labels.map(s => archExtent(s) + 18)) + 30
+}
+function archCard(call, children, inside, counts, fused, flow) {
+  const type = String(call.m?.type || '未登记模块').split('.').pop()
+  const path = call.m?.path || type, repeated = !call.static && call.m?.instances?.length > 1
+  const name = path + (repeated ? ` 第 ${call.occurrence} 次` : '')
+  const inputs = archPorts(call,'inputs',flow), outputs = archPorts(call,'outputs',flow)
+  const short = path.length > 24 ? '…' + path.slice(-23) : path
+  const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
+  const badges=[], details=[]
+  const windowLabel=call.static && windowAttentionLabel(call.m.operator)
+  if(windowLabel)details.push(windowLabel)
+  if(call.static && call.m.external){
+    const ext=call.m.external.split('.').pop()
+    details.push(`${ext===type?'外部模块':'外部父类'} · ${ext}`)
+  }
+  if(call.static && call.conditional)details.push('条件调用')
+  else if(call.static && flow?.nodes[call.id]?.conditional)details.push('条件路径')
+  if(call.static && call.functionalSite)details.push('参数引用')
+  const layers=call.static ? call.m.layers : counts?.layers
+  if(layers>1 || (call.static && layers===1))badges.push([layers,'层'])
+  else if(call.static && type==='ModuleList' && !children && layers==null)badges.push([null,'层数未知'])
+  if(!call.static && counts?.calls>1)badges.push([counts.calls,'调用'])
+  if(counts?.heads>0)badges.push([counts.heads,'头'])
+  else if(fused || windowLabel)badges.push([null,'头数未知'])
+  const badgeWidth=badges.length?Math.max(...badges.map(([number,key])=>archExtent((number?`${number}× `:'')+key)))+20:0
+  const title = call.m?.layerNumber ? `${type}  ${call.m.layerNumber}` : type
+  const width = Math.max(216, ...details.map(s=>archExtent(s)+90+badgeWidth), archExtent(title) + 92+badgeWidth, archExtent(caption) + 90+badgeWidth, archSpan(inputs), archSpan(outputs), (inside?.width || 0) + 36)
+  const header=Math.max(50+details.length*18,10+badges.length*25)
+  const height=inside ? inside.height+header+16 : Math.max(94,header+40)
+  return { id:call.id, call, name, type, caption, details, inputs, outputs, children, inside, width, height, header, badges,badgeWidth,fused, tone:archTone(call) }
+}
+function archEnds(parent, field, flow) {
+  const input = field === 'inputs', label = input ? '输入' : '输出'
+  return archPorts(parent,field,flow,true).map((shape, i, all) => ({
+    id:field + i, field, port:i, call:parent, shape, name:label + (all.length > 1 ? ` ${i + 1}` : ''),
+    path:parent[field]?.[i]?.path, width:Math.max(136, archExtent(shape) + 36), height:46,
+    inputs:[''], outputs:[''], tone:input ? 'sky' : 'mint'
+  }))
+}
+
+// Group port evidence by lifetime. Two producers (including a passed-through
+// input) make the source ambiguous. Explicit call edges remain authoritative.
+function archLinks(parent, nodes, inputs, outputs, explicit) {
+  const sources = new Map(), links = [], connected = new Set()
+  const valid = t => Number.isSafeInteger(t?.tensorId) && t.tensorId >= 0
+  function offer(t, node, port) {
+    if (valid(t)) sources.set(t.tensorId, sources.has(t.tensorId) ? null : { node, port })
+  }
+  function accept(t, b, input) {
+    const origin = valid(t) && sources.get(t.tensorId)
+    if (!origin) return
+    const { node:a, port:output } = origin
+    links.push({ a, b, input, output, tensorId:t.tensorId })
+    connected.add(`${a.id}/${b.id}`)
+  }
+  parent?.inputs?.forEach((t,i) => offer(t, inputs[i], 0))
+  for (const node of nodes) {
+    const call = node.call
+    call.inputs?.forEach((t,i) => accept(t, node, i))
+    call.outputs?.forEach((t,i) => offer(t, node, i))
+  }
+  parent?.outputs?.forEach((t,i) => accept(t, outputs[i], 0))
+  for (const {a,b,from,to} of explicit) {
+    const key = `${a.id}/${b.id}`
+    if (connected.has(key)) continue
+    connected.add(key)
+    // Legacy edges have call-level precision. Use a common junction, not
+    // any particular tensor slot, when one side has multiple ports.
+    links.push({a,b,from,to})
+  }
+  return links
+}
+function archPort(node, output, index) {
+  if (index == null) return node.x + node.width / 2
+  const count = (output ? node.outputs : node.inputs).length
+  return node.x + 15 + (node.width - 30) * (index + .5) / count
+}
+// Two streams that meet at a single cross-link can stand side by side. The
+// bridge bends through the gap between them, preserving its exact target port.
+function archColumns(nodes, inputs, links, streams, widths) {
+  const columns = [[],[]]
+  for (const node of nodes) columns[streams.get(node)].push(node)
+  const bridges = links.filter(e=>streams.get(e.a)!==streams.get(e.b))
+  if (bridges.length!==1 || columns.some(col=>col.length<2)) return null
+  const bridge=bridges[0]
+  if (bridge.a.field || bridge.b.field || columns[streams.get(bridge.a)].at(-1)!==bridge.a ||
+      columns[streams.get(bridge.b)][1]!==bridge.b) return null
+  for(const col of columns) for(let i=1;i<col.length;i++) {
+    const parents = links.filter(e=>e.b===col[i] && e!==bridge)
+    if(parents.length!==1 || parents[0].a!==col[i-1])return null
+  }
+  const gap=86, clearance=38, width=widths[0]+widths[1]+gap
+  let height=0
+  for (const [side,col] of columns.entries()) {
+    let y=0
+    for (const n of col) {
+      n.x=(side===0 ? 0 : widths[0]+gap)+(widths[side]-n.width)/2
+      y+=n.height; n.y=y; y+=n.field==='inputs'?60:clearance
+    }
+    height=Math.max(height,y)
+  }
+  for (const n of nodes) n.y=height-n.y
+  const peer=inputs[streams.get(bridge.b)]
+  const peerEdge=links.find(e=>e.a===peer&&e.b===bridge.b)
+  const direction=streams.get(bridge.b)===1?1:-1
+  const far=(archPort(bridge.b,false,bridge.input)-archPort(bridge.b,false,peerEdge.input))*direction>0
+  const pad=far?Math.max(0,18-Math.min(peer.x,width-peer.x-peer.width)):0
+  if(pad)for(const n of nodes)n.x+=pad
+  for (const e of links) {
+    e.x1=archPort(e.a,true,e.output);e.x2=archPort(e.b,false,e.input)
+    const start=e.a.y, end=e.b.y+e.b.height
+    if (e===bridge) {
+      const lane=pad+widths[0]+gap/2
+      e.cross=true
+      // If the bridge enters the far port, go around the external input
+      // instead of drawing through its connection to the nearer port.
+      const outer=direction>0?Math.max(e.x2,peer.x+peer.width+18):Math.min(e.x2,peer.x-18)
+      const detour=far?`V${height+18}H${outer}`:''
+      e.path=`M${e.x1} ${start}V${start-22}H${lane}${detour}V${end+19}H${e.x2}V${end+3}`
+    } else {
+      e.path=`M${e.x1} ${start}V${(start+end)/2}H${e.x2}V${end+3}`
+    }
+  }
+  return {nodes,links,width:width+2*pad,height:height+(far?26:0)}
+}
+// Keep cards in model order for tracing and keyboard navigation. Only their
+// coordinates change. A late external input belongs beside its first producer
+// row, just below the port that reads it. Other rows keep a common centreline.
+function archPlaceInputs(rows,inputs,outputs,links) {
+  const feeds=new Map(inputs.map(p=>[p,[]])),returns=new Map(outputs.map(p=>[p,[]]))
+  for(const e of links){feeds.get(e.a)?.push(e);returns.get(e.b)?.push(e)}
+  const centre=n=>n.x+n.width/2
+  const middle=xs=>xs.sort((a,b)=>a-b)[Math.floor((xs.length-1)/2)]
+  // Order parallel branches by their receiving ports. Avoid moving independent
+  // siblings with no evidence, and keep back edges out of the ranking pass.
+  const next=new Map()
+  for(const e of links)if(!e.feedback && !e.a.field && !e.b.field){
+    if(!next.has(e.a))next.set(e.a,[])
+    next.get(e.a).push(e)
+  }
+  for(let i=rows.length-1;i>=0;i--){
+    const row=rows[i],items=row.items.filter(n=>!n.field)
+    if(items.length<2)continue
+    const aim=new Map(items.map(n=>[n,middle((next.get(n)||[]).map(e=>archPort(e.b,false,e.input)))??centre(n)]))
+    let x=items[0].x
+    for(const n of items.sort((a,b)=>aim.get(a)-aim.get(b))){n.x=x;x+=n.width+26}
+  }
+  const placements=new Map()
+  function add(n,rank,aim){
+    if(!placements.has(rank))placements.set(rank,[])
+    placements.get(rank).push({n,aim})
+  }
+  // Compare each delayed input to the other sources of the same consumer.
+  // The geometry of a receiving slot, not the signature index, determines which
+  // side it approaches from. Set these positions before aligning the first row.
+  const delayed=[]
+  for(const [p,targets] of feeds){
+    const first=targets.reduce((r,e)=>Math.min(r,e.b.rank),Infinity)
+    const edges=targets.filter(e=>e.b.rank===first)
+    if(edges.length&&first>1)delayed.push({p,edges,rank:first-1})
+    else add(p,0,centre(p))
+  }
+  const aimOf=edges=>{
+    const xs=edges.map(e=>archPort(e.b,false,e.input)).sort((a,b)=>a-b)
+    return (xs[0]+xs.at(-1))/2
+  }
+  for(const {p,edges,rank} of delayed.sort((a,b)=>b.rank-a.rank)){
+    const aim=aimOf(edges),fixed=rows[rank].items
+    if(fixed.length===1){
+      const other=fixed[0],shared=next.get(other)?.filter(e=>e.b===edges[0].b)
+      if(shared?.length){
+        const outside=aimOf(shared)-aim
+        if((centre(other)-aim)*outside<0)other.x=aim+Math.sign(outside)*48-other.width/2
+      }
+    }
+    add(p,rank,aim)
+  }
+  for(const item of placements.get(0)||[]){
+    const direct=feeds.get(item.n).filter(e=>e.b.rank===1)
+    if(direct.length)item.aim=aimOf(direct)
+  }
+  for(const [p,origins] of returns)if(origins.length)add(p,p.rank,middle(origins.map(e=>archPort(e.a,true,e.output))))
+  for(const [rank,plan] of placements){
+    const row=rows[rank],fixed=row.items.filter(n=>!n.field || (n.field==='outputs'&&!returns.get(n)?.length))
+    plan.sort((a,b)=>a.aim-b.aim)
+    // Pack simultaneous boundary inputs in receiver order, shifting a crowded
+    // cluster evenly rather than pushing every following input to one side.
+    if(!fixed.length){
+      const packs=[]
+      let x=0
+      for(const item of plan){
+        item.x=x
+        const pack={total:item.aim-x-item.n.width/2,count:1}
+        x+=item.n.width+26
+        while(packs.length && packs.at(-1).mean>pack.total/pack.count){
+          const last=packs.pop();pack.total+=last.total;pack.count+=last.count
+        }
+        pack.mean=pack.total/pack.count;packs.push(pack)
+      }
+      let i=0
+      for(const pack of packs)for(let k=0;k<pack.count;k++){
+        const {n,x}=plan[i++];n.x=x+pack.mean
+      }
+    }else{
+      let left=Math.min(...fixed.map(n=>n.x)),right=Math.max(...fixed.map(n=>n.x+n.width))
+      const mid=(left+right)/2
+      for(const {n,aim} of plan.filter(v=>v.aim<mid).reverse()){
+        n.x=Math.min(left-28-n.width,aim-n.width/2);left=n.x
+      }
+      for(const {n,aim} of plan.filter(v=>v.aim>=mid)){
+        n.x=Math.max(right+28,aim-n.width/2);right=n.x+n.width
+      }
+    }
+    for(const {n} of plan)if(rank!==n.rank){n.rank=rank;row.items.push(n)}
+  }
+  for(const [rank,row] of rows.entries()){
+    row.items=row.items.filter(n=>n.rank===rank)
+    row.height=row.items.reduce((h,n)=>Math.max(h,n.height),0)
+  }
+}
+
+// A horizontal branch is shared only by wires leaving the exact same port.
+// Reserve space for the arrow tips. Disjoint horizontal spans may reuse a row.
+function archTracks(row) {
+  const groups=new Map()
+  for(const segment of row.segments||[]){
+    const {from,to,key}=segment
+    if(!groups.has(key))groups.set(key,{from,lo:from,hi:from,segments:[]})
+    const g=groups.get(key)
+    g.lo=Math.min(g.lo,to);g.hi=Math.max(g.hi,to);g.segments.push(segment)
+  }
+  const bars=[...groups.values()].filter(g=>g.lo!==g.hi)
+  // When two left turns overlap, let the left-hand source turn first. Reverse
+  // the order for right turns so neither bar cuts through the other's stem.
+  bars.sort((a,b)=>{
+    const da=a.lo+a.hi-2*a.from,db=b.lo+b.hi-2*b.from
+    return (da>0)-(db>0)||(da>0?b.from-a.from:a.from-b.from)
+  })
+  const tracks=[]
+  for(const bar of bars){
+    let i=0
+    if(bars.length>256)i=tracks.length
+    else for(let j=0;j<tracks.length;j++)if(tracks[j].some(g=>bar.lo<g.hi+10&&bar.hi>g.lo-10))i=j+1
+    if(!tracks[i])tracks[i]=[]
+    tracks[i].push(bar)
+    for(const segment of bar.segments)segment.edge[segment.property]=i
+    const destinations=new Map(bar.segments.map(s=>[s.to,s]))
+    if(destinations.size<2)continue
+    // Only a genuine branch of a common source receives a junction dot.
+    const forks=[...destinations.keys()].filter(x=>x>bar.lo&&x<bar.hi)
+    if(bar.from>bar.lo&&bar.from<bar.hi&&!destinations.has(bar.from))forks.push(bar.from)
+    for(const x of forks){
+      const segment=destinations.get(x)||bar.segments[0]
+      const edge=segment.edge
+      if(!edge.forks)edge.forks=[]
+      edge.forks.push({x,atEnd:segment.property==='endTrack'})
+    }
+  }
+  row.tracks=tracks.length
+}
+
+function archRoute(nodes,rows,links){
+  const sides={left:[],right:[]}
+  let left=Infinity,right=-Infinity
+  for(const n of nodes){left=Math.min(left,n.x);right=Math.max(right,n.x+n.width)}
+  if(!nodes.length)return {nodes,links,width:0,height:0}
+  // Give long connections a lane on the side of their receiving port. Reuse
+  // the same lane for non-overlapping residuals and identical source ports.
+  const routes=new Map()
+  // When a legacy edge has only module-level evidence, a multi-output
+  // producer does not tell us which output it used. Keep these lines separate.
+  const origin=(e,i)=>`${e.a.id}/${e.output??(e.a.outputs.length===1?0:`unknown-${i}`)}/${!!e.conditional}`
+  for(const [i,e] of links.entries()){
+    e.x1=archPort(e.a,true,e.output);e.x2=archPort(e.b,false,e.input)
+    if(!e.feedback && e.b.rank<=e.a.rank+1)continue
+    const offset=e.x2-(e.b.x+e.b.width/2)
+    const side=e.feedback?'right':offset<0?'left':offset>0?'right':
+      e.x1+e.x2<left+right?'left':'right'
+    const key=`${origin(e,i)}/${side}`
+    if(!routes.has(key))routes.set(key,{side,edges:[],lo:e.a.rank,hi:e.a.rank})
+    const route=routes.get(key)
+    route.lo=Math.min(route.lo,e.b.rank);route.hi=Math.max(route.hi,e.b.rank);route.edges.push(e)
+  }
+  for(const route of [...routes.values()].sort((a,b)=>a.lo-b.lo||a.hi-b.hi)){
+    const lanes=sides[route.side]
+    let i=lanes.length>256?-1:lanes.findIndex(last=>last<route.lo)
+    if(i<0)i=lanes.length
+    lanes[i]=route.hi
+    const x=route.side==='left'?left-22-i*15:right+22+i*15
+    for(const e of route.edges)e.lane=x
+  }
+  const margin=lanes=>lanes.length?30+(lanes.length-1)*15:0
+  const dx=margin(sides.left)-left,width=right-left+margin(sides.left)+margin(sides.right)
+  for(const n of nodes)n.x+=dx
+  // A cycle closing at a first or last rank needs its own outer gutter.
+  const bottom={tracks:0},top=rows.at(-1)
+  const segment=(row,edge,from,to,key,property)=>{
+    if(!row.segments)row.segments=[]
+    row.segments.push({edge,from,to,key,property})
+  }
+  for(const [i,e] of links.entries()){
+    e.x1+=dx;e.x2+=dx
+    const key=origin(e,i)
+    if(e.lane!=null){
+      e.lane+=dx
+      segment(rows[e.b.rank-1]||bottom,e,e.lane,e.x2,`lane/${e.lane}/${key}`,'endTrack')
+    }
+    segment(rows[e.a.rank],e,e.x1,e.lane??e.x2,key,'track')
+  }
+  for(const row of [...rows,bottom])archTracks(row)
+  const gap=row=>row.tracks?44+(row.tracks-1)*14:30
+  let height=top.tracks?gap(top):0
+  for(let r=rows.length-1;r>=0;r--){
+    const row=rows[r]
+    row.top=height
+    for(const n of row.items)n.y=height+(n.field==='inputs'?0:(row.height-n.height)/2)
+    height+=row.height
+    if(r&&rows[r-1].items.length)height+=gap(rows[r-1])
+  }
+  if(bottom.tracks)height+=gap(bottom)
+  bottom.top=height
+  const level=(row,i=0)=>row.top-20-14*i
+  for(const e of links){
+    const bend=level(rows[e.a.rank],e.track),end=level(rows[e.b.rank-1]||bottom,e.endTrack)
+    const via=e.lane!=null?`H${e.lane}V${end}`:''
+    for(const f of e.forks||[])f.y=f.atEnd?end:bend
+    e.path=`M${e.x1} ${e.a.y}V${bend}${via}H${e.x2}V${e.b.y+e.b.height+3}`
+  }
+  return {nodes,links,width,height}
+}
+
+function archArrange(inputs, cards, outputs, links) {
+  const nodes = [...inputs,...cards,...outputs], rows = [], preceding = new Map()
+  for (const link of links) {
+    if (link.feedback) continue
+    if (!preceding.has(link.b)) preceding.set(link.b, [])
+    preceding.get(link.b).push(link.a)
+  }
+  function place(node, rank) {
+    node.rank = rank
+    const row = rows[rank] ||= { items:[], width:0, height:0, tracks:0 }
+    row.width += (row.items.length ? 26 : 0) + node.width
+    row.height = Math.max(row.height,node.height)
+    row.items.push(node)
+  }
+  for (const p of inputs) place(p,0)
+  let floor = inputs.length ? 1 : 0
+  for (const n of cards) {
+    let rank = floor
+    for (const a of preceding.get(n) || []) rank = Math.max(rank,a.rank+1)
+    while (rows[rank]?.items.length >= 3) rank++
+    place(n,rank)
+    while (rows[floor]?.items.length >= 3) floor++
+  }
+  const last = rows.length
+  for (const p of outputs) place(p,last)
+  let width = Math.max(0,...rows.map(row => row.width))
+  // Keep independent input streams in distinct columns when every layer
+  // has a unique column. A merge stays over its direct external input.
+  const streams = new Map(inputs.map((node,i)=>[node,i]))
+  const widths = inputs.map(n=>n.width)
+  let columns = inputs.length === 2 && !links.some(link=>link.feedback)
+  if (columns) for (const n of [...cards,...outputs]) {
+    const parents = preceding.get(n) || []
+    const boundary = parents.filter(p=>p.field==='inputs')
+    const sources = new Set((boundary.length ? boundary : parents).map(p=>streams.get(p)))
+    if (sources.size!==1 || sources.has(undefined)) { columns=false; break }
+    const [column] = sources
+    streams.set(n,column)
+    widths[column] = Math.max(widths[column],n.width)
+  }
+  if (columns) columns = rows.every(row=>new Set(row.items.map(n=>streams.get(n))).size===row.items.length)
+  if (columns && cards.some(node=>node.inside)) {
+    const split=archColumns(nodes,inputs,links,streams,widths)
+    if(split) return split
+  }
+  if (columns) width = widths[0]+widths[1]+48
+  for (const row of rows) {
+    let x = (width - row.width)/2
+    for (const n of row.items) {
+      const col = streams.get(n)
+      n.x = columns ? (col ? widths[0]+48 : 0) + (widths[col]-n.width)/2 : x
+      x += n.width + 26
+    }
+  }
+  archPlaceInputs(rows,inputs,outputs,links)
+  return archRoute(nodes,rows,links)
+}
+
+// Collapse parallel evidence at frame boundaries. Multiple descendants may
+// feed one sibling, but grouping never adds a dependency within a container.
+function archSourceLinks(parent,inputs,outputs,owner,edges) {
+  const links=new Map(), ports=new Map()
+  for(const e of parent?.portEdges||[]){
+    const a=e.from===parent.id?inputs[e.fromPort]:owner.get(e.from)
+    const b=e.to===parent.id?outputs[e.toPort]:owner.get(e.to)
+    if(!a||!b||a===b)continue
+    const key=`${a.id}/${b.id}`
+    const output=a.field?0:e.fromPort, input=b.field?0:e.toPort
+    if(!Number.isSafeInteger(output)||output<0||output>=a.outputs.length ||
+       !Number.isSafeInteger(input)||input<0||input>=b.inputs.length)continue
+    if(!ports.has(key))ports.set(key,new Map())
+    const slots=ports.get(key), point=`${output}/${input}`
+    slots.set(point,{input,output,exact:true,conditional:!!e.conditional && slots.get(point)?.conditional!==false})
+  }
+  function connect(a,b,props,conditional) {
+    if(!a || !b || a===b)return
+    const key=`${a.id}/${b.id}/${props.output??''}/${props.input??''}`
+    const link=links.get(key)
+    const evidence=conditional?{...props,conditional:true}:props
+    if(link) {
+      link.conditional &&= !!conditional
+      link.evidence.push(evidence)
+    } else links.set(key,{a,b,...props,conditional:!!conditional,evidence:[evidence]})
+  }
+  function add(a,b,props,conditional){
+    if(!a||!b||a===b)return
+    const slots=ports.get(`${a.id}/${b.id}`)
+    if(!slots)return connect(a,b,props,conditional)
+    for(const {input,output,exact,conditional:optional} of slots.values()){
+      connect(a,b,{...props,input,output,exact},conditional||optional)
+    }
+  }
+  for(const {a,b,from,to,conditional} of edges)add(a,b,{from,to},conditional)
+  for(const input of [true,false]) {
+    const refs=input?parent?.inRefs:parent?.outRefs
+    const conditions=input?parent?.conditionalInRefs:parent?.conditionalOutRefs
+    const optional=new Set(conditions?.map(([port,id])=>`${port}/${id}`))
+    for(const [port,id] of refs || []) {
+      const conditional=optional.has(`${port}/${id}`)
+      if(input)add(inputs[port],owner.get(id),{output:0,slot:true,to:id},conditional)
+      else add(owner.get(id),outputs[port],{input:0,slot:true,from:id},conditional)
+    }
+  }
+  return [...links.values()]
+}
+
+// Registration order can differ from forward dependencies.
+function archSourceOrder(cards, links) {
+  const next = new Map(cards.map(card=>[card,[]])), pending = new Map(cards.map(card=>[card,0]))
+  for (const {a,b} of links) {
+    next.get(a).push(b)
+    pending.set(b,pending.get(b)+1)
+  }
+  const order = cards.filter(card=>!pending.get(card))
+  for (const card of order) for (const b of next.get(card)) {
+    pending.set(b,pending.get(b)-1)
+    if (!pending.get(b)) order.push(b)
+  }
+  return order.concat(cards.filter(card=>pending.get(card)))
+}
+
+function architectureLayout(record, ix, opened = new Set(), counts=studioCounts(record,ix), scopeId=null, {flow}={}) {
+  const children = new Map(), roots = []
+  for (const c of ix.calls.values()) {
+    const p = ix.calls.get(c.parent)
+    if (!p || (!record.static && p.first >= c.first)) roots.push(c)
+    else {
+      if (!children.has(p)) children.set(p,[])
+      children.get(p).push(c)
+    }
+  }
+  const scope=ix.calls.get(scopeId)
+  if(scope) roots.splice(0,roots.length,scope)
+  const rootOperator=record.static && windowAttentionLabel(roots[0]?.m?.operator)
+  const flatten=scope || (!rootOperator && !roots[0]?.m?.layers && !counts.get(roots[0]?.id)?.layers)
+  const root = roots.length === 1 && children.has(roots[0]) && flatten ? roots[0] : null
+  const layerNumbers = new Map()
+  for (const info of counts.values()) info.layerIds.forEach((id,i)=>layerNumbers.set(id,`${i+1}/${info.layers}`))
+  const outgoing = new Map()
+  for (const edge of record.edges || []) {
+    if (!outgoing.has(edge.from)) outgoing.set(edge.from,[])
+    outgoing.get(edge.from).push(edge)
+  }
+  function frame(parent, list) {
+    const inputs = parent ? archEnds(parent,'inputs',flow) : []
+    const outputs = parent ? archEnds(parent,'outputs',flow) : []
+    const owner = new Map(), explicit = []
+    const cards = list.map(c => {
+      const kids = children.get(c) || []
+      const fused=!kids.length && c.m?.type==='MultiheadAttention' && ((!record.static && !c.m.operator) || c.m.operator?.kind===c.m.type)
+      const metric=counts.get(c.id)
+      let inside=null
+      if (opened.has(c.id)) {
+        if(kids.length) inside=frame(c,kids)
+        else if(fused) inside=attentionStructure(c,opened.has(`dot:${c.id}`),metric?.heads)
+      }
+      const card = archCard(c,kids.length,inside,metric,fused,flow)
+      if (record.static) card.layerNumber=c.m.layerNumber
+      else if (layerNumbers.has(c.id)) card.layerNumber=layerNumbers.get(c.id)
+      const queue = [c]
+      for (const child of queue) {
+        owner.set(child.id,card)
+        for (const sub of children.get(child) || []) queue.push(sub)
+      }
+      return card
+    })
+    for (const [from,a] of owner) for (const {to,conditional} of outgoing.get(from) || []) {
+      const b = owner.get(to)
+      if (record.static) {
+        if(b && a!==b)explicit.push({a,b,from,to,conditional})
+      } else if (b && a.call.first < b.call.first) explicit.push({a,b,from,to})
+    }
+    if (record.static) {
+      const links=archSourceLinks(parent,inputs,outputs,owner,explicit)
+      const order = archSourceOrder(cards,links.filter(e=>!e.slot))
+      const rank = new Map(order.map((card,i)=>[card,i]))
+      // Reusing a module at multiple sites may close a cycle. Route the
+      // returning edge around the frame rather than inventing another node.
+      for (const edge of links) if (!edge.slot && rank.get(edge.a)>rank.get(edge.b)) edge.feedback=true
+      return archArrange(inputs,order,outputs,links)
+    }
+    return archArrange(inputs,cards,outputs,archLinks(parent,cards,inputs,outputs,explicit))
+  }
+  let scene = frame(root,root ? children.get(root) : roots)
+  if (!root && roots.length===1) {
+    // A model may itself be a leaf operator. Its own boundary slots need
+    // no inferred relation to any other invocation.
+    const c = roots[0], node = scene.nodes[0]
+    const inputs = archEnds(c,'inputs',flow), outputs = archEnds(c,'outputs',flow)
+    const links = record.static ? [] : [
+      ...(c.inputs || []).map((_,input)=>({a:inputs[input],b:node,input,output:0,slot:true})),
+      ...(c.outputs || []).map((_,output)=>({a:node,b:outputs[output],input:0,output,slot:true}))
+    ]
+    scene = archArrange(inputs,[node],outputs,links)
+  }
+  const positions = new Map()
+  function locate(group,x,y) {
+    for (const n of group.nodes) if (!n.field) {
+      positions.set(n.id,{x:x+n.x+n.width/2,y:y+n.y+(n.inside ? n.header/2 : n.height/2),node:n})
+      if (n.inside) locate(n.inside,x+n.x+(n.width-n.inside.width)/2,y+n.y+n.header+4)
+    }
+  }
+  locate(scene,0,0)
+  return {...scene,positions,root,boundary:roots.length===1?roots[0]:null}
+}
+
+function architectureAncestors(ix,selected,root) {
+  const parents=[],seen=new Set([selected])
+  let call=ix.calls.get(selected)
+  while(call) {
+    const parent=ix.calls.get(call.parent)
+    if(!parent || parent===root || seen.has(parent.id))break
+    parents.push(parent.id)
+    seen.add(parent.id)
+    call=parent
+  }
+  return new Set(parents.reverse())
+}
+
+export {studioSourceIndex, studioCounts, architectureLayout}
