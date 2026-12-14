@@ -17,6 +17,7 @@
 !/verification/transformer/demo.json
 !/verification/stacked/demo.json
 node_modules/
+.pnpm-store/
 __pycache__/
 *.py[cod]
 .venv/

@@ -5,8 +5,12 @@ import gzip
 import io
 import json
 import tarfile
+from argparse import ArgumentParser
 from xml.etree import ElementTree
 
+parser = ArgumentParser(description=__doc__)
+parser.add_argument('--npm', action='store_true', help='build the public DSH package without changing the linked plugin')
+args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 package = root / 'plugin'
 names = (
@@ -29,6 +33,19 @@ for name in names:
     files['package/' + name] = path.read_bytes()
 manifest = json.loads(files['package/package.json'])
 assert manifest['name'] == '@local/deep-learning-studio'
+if args.npm:
+    local = manifest['name'].encode()
+    public = 'dsh-deep-learning-studio'
+    manifest.pop('private')
+    manifest.update(name=public, keywords=['dsh-plugin', 'deepseek-harness', 'pytorch'],
+                    repository={'type': 'git', 'url': 'git+https://github.com/Yes-Maaan/dsh-deep-learning-studio.git', 'directory': 'plugin'},
+                    license='UNLICENSED')
+    files['package/package.json'] = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()
+    for entry in ('package/cordis.patch.yml', 'package/client.js'):
+        if files[entry].count(local) != 1:
+            raise ValueError(f'Unexpected plugin identifier in {entry}')
+        files[entry] = files[entry].replace(local, public.encode())
+    files['package/README.md'] = (root / 'scripts' / 'npm-readme.md').read_bytes()
 assert manifest['engines']['dsh'] == '0.3.0-rc.1'
 for key in ('.', './client', './icon'):
     assert manifest['exports'][key].removeprefix('./') in names
@@ -49,7 +66,7 @@ with gzip.GzipFile(mode='wb', fileobj=buffer, mtime=0) as compressed:
 content = buffer.getvalue()
 with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as archive:
     assert {member.name: archive.extractfile(member).read() for member in archive} == files
-target = root / 'dist' / ('deep-learning-studio-' + manifest['version'] + '.tgz')
+target = root / 'dist' / (manifest['name'].split('/')[-1] + '-' + manifest['version'] + '.tgz')
 target.parent.mkdir(exist_ok=True)
 if target.exists():
     if target.read_bytes() != content:

@@ -4,7 +4,22 @@ Deep Learning Studio 是 DeepSeek Harness（DSH）的深度学习插件。它从
 
 ## 安装与快速体验
 
-1. 使用 DSH `0.3.0-rc.1`，下载 [0.8.3 插件包](https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.3/deep-learning-studio-0.8.3.tgz)，通过 DSH 的插件管理安装本地归档并启用。也可在仓库根目录运行 `python scripts/package.py` 生成同版归档。
+使用 DSH `0.3.0-rc.1` 时，可在终端直接安装到 `web` 配置。已在同一配置中链接本地开发版的用户请先解除旧链接，避免重复注册。
+
+```sh
+dsh plugin --profile web add https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.3/dsh-deep-learning-studio-0.8.3.tgz
+```
+
+如果网络无法直连 GitHub Release，也可以在本仓库根目录用 Python 3.10 或更新版本打包并安装。
+
+```sh
+python scripts/package.py --npm
+dsh plugin --profile web add ./dist/dsh-deep-learning-studio-0.8.3.tgz
+```
+
+### 使用步骤
+
+1. 安装后重新打开对应的 DSH 配置，确认插件已启用。也可手动下载 [0.8.3 插件包](https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.3/dsh-deep-learning-studio-0.8.3.tgz) 进行本地安装。
 2. 在本地会话中打开含 Python 模型的项目，或用本仓库的 [Transformer 示例](examples/stacked/model.py) 体验静态分析。需要可用的 Python 解释器。
 3. 在会话标题栏点 **平台模式**，查看模型并展开分组。点平台左上角的 **会话模式** 返回。也可从侧栏的“深度学习工作台”选择或新建工程。
 
