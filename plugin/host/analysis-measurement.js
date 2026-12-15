@@ -86,52 +86,74 @@ export async function readMeasurement(binding,args,signal){
 // Module names may be supplied dynamically by user code. Exclude arbitrary
 // labels, filenames and tensor paths. Bound both individual calls and pages.
 const modulePath=path=>path===''?'':path.length<=192&&/^[\p{L}_0-9]+(?:\.[\p{L}_0-9]+)*$/u.test(path)?label(path,null):null
-export function measurementPage(record,shapes,offset=0){
+function measurementIndex(record){
   const modules=new Map(record.modules.map(m=>[m.id,modulePath(m.path)]))
   const calls=new Map(),entered=new Set()
   for(const e of record.events){
     if(e.kind==='enter'){
       entered.add(e.moduleId)
-      calls.set(e.callId,{enter:e,upstream:new Set()})
+      calls.set(e.callId,{enter:e,offset:calls.size,upstream:new Set(),consumers:0})
     }else calls.get(e.callId).exit=e
   }
   for(const {from,to} of record.edges){
-    if(calls.get(from).exit.seq<calls.get(to).enter.seq)calls.get(to).upstream.add(from)
+    const source=calls.get(from),target=calls.get(to)
+    if(source.exit.seq<target.enter.seq&&!target.upstream.has(from)){
+      target.upstream.add(from)
+      source.consumers++
+    }
   }
-  check(offset<calls.size,'实测分页超出本次调用范围。')
-  const missing=record.modules.filter(m=>!entered.has(m.id))
-  const gaps={unexecuted:missing.slice(0,24).map(m=>modules.get(m.id)),unexecutedCount:missing.length,
-    unexecutedTruncated:missing.length>24,warnings:record.warnings.length,
+  const unexecuted=[]
+  let unexecutedCount=0
+  for(const m of record.modules)if(!entered.has(m.id)){
+    unexecutedCount++
+    if(unexecuted.length<24)unexecuted.push(modules.get(m.id))
+  }
+  const gaps={unexecuted,unexecutedCount,
+    unexecutedTruncated:unexecutedCount>24,warnings:record.warnings.length,
     ...(record.statsGap==='complex'?{statsGap:'complex'}:{}),
     note:'仅列本次模块边界。未进入的注册模块不证明分支原因。upstream 仅含直接观测依赖，缺边不代表独立。null 表示未采集或已隐藏。'}
+  return {calls,modules,gaps}
+}
+
+function measurementRow({enter,exit,upstream},modules){
+  const {callId,parentCallId,moduleId}=enter
+  const row={callId,parentCallId:parentCallId??null,modulePath:modules.get(moduleId)}
+  const ports=rows=>{
+    if(rows.length>32)row.truncated=true
+    return rows.slice(0,32).map(t=>{
+      if(t.shape.length<=16)return t.shape
+      row.truncated=true
+      return null
+    })
+  }
+  row.inputs=ports(enter.inputs)
+  row.outputs=ports(exit.outputs)
+  const identities=new Map()
+  for(let i=0;i<row.inputs.length;i++){
+    const {tensorId}=enter.inputs[i]
+    if(!positive(tensorId))continue
+    if(!identities.has(tensorId))identities.set(tensorId,[])
+    identities.get(tensorId).push(i)
+  }
+  const shared=[...identities.values()].filter(group=>group.length>1)
+  if(shared.length)row.sharedInputs=shared
+  row.upstream=[]
+  for(const from of upstream){
+    if(row.upstream.length===64){row.truncated=true;break}
+    row.upstream.push(from)
+  }
+  if(parentCallId!=null&&enter.inputs.length&&!upstream.size)row.noObservedProducer=true
+  return row
+}
+
+export function measurementPage(record,shapes,offset=0){
+  const {calls,modules,gaps}=measurementIndex(record)
+  check(offset<calls.size,'实测分页超出本次调用范围。')
   const page={shapes,total:calls.size,offset,nextOffset:null,gaps,calls:[]}
-  let size=0,index=0
-  for(const {enter,exit,upstream} of calls.values()){
-    if(index++<offset)continue
-    const {callId,parentCallId,moduleId}=enter
-    const row={callId,parentCallId:parentCallId??null,modulePath:modules.get(moduleId)}
-    const ports=rows=>{
-      if(rows.length>32)row.truncated=true
-      return rows.slice(0,32).map(t=>{
-        if(t.shape.length<=16)return t.shape
-        row.truncated=true
-        return null
-      })
-    }
-    row.inputs=ports(enter.inputs)
-    row.outputs=ports(exit.outputs)
-    const identities=new Map()
-    for(let i=0;i<row.inputs.length;i++){
-      const {tensorId}=enter.inputs[i]
-      if(!positive(tensorId))continue
-      if(!identities.has(tensorId))identities.set(tensorId,[])
-      identities.get(tensorId).push(i)
-    }
-    const shared=[...identities.values()].filter(group=>group.length>1)
-    if(shared.length)row.sharedInputs=shared
-    row.upstream=[...upstream].slice(0,64)
-    if(upstream.size>64)row.truncated=true
-    if(parentCallId!=null&&enter.inputs.length&&!upstream.size)row.noObservedProducer=true
+  let size=0
+  for(const call of calls.values()){
+    if(call.offset<offset)continue
+    const row=measurementRow(call,modules)
     size+=Buffer.byteLength(JSON.stringify(row))
     if(page.calls.length&&(size>12000||page.calls.length>=32))break
     page.calls.push(row)
@@ -139,4 +161,75 @@ export function measurementPage(record,shapes,offset=0){
   const next=offset+page.calls.length
   if(next<calls.size)page.nextOffset=next
   return page
+}
+
+const samePorts=(a,b)=>a.length===b.length&&a.every(({shape},i)=>
+  shape.length===b[i].shape.length&&shape.every((n,j)=>n===b[i].shape[j]))
+const bytes=value=>Buffer.byteLength(JSON.stringify(value))
+
+// Keep the original enter order for lookup. A numbered family is only a
+// sampling hint, never evidence that distinct modules share weights or edges.
+export function measurementOverview(record,shapes){
+  const {calls,modules,gaps}=measurementIndex(record)
+  check(calls.size,'实测分页超出本次调用范围。')
+  const paths=new Map(),families=new Map(),root=record.events[0].callId
+  let firstStage,lastStage,last
+  const branches=[],stages=[]
+  for(const call of calls.values()){
+    const {moduleId,parentCallId}=call.enter,path=modules.get(moduleId)
+    const key=path??moduleId
+    if(!paths.has(key))paths.set(key,{first:call,count:0})
+    const group=paths.get(key)
+    group.count++
+    group.last=call
+    last=call
+    if(!group.changed&&group.first!==call&&(!samePorts(group.first.enter.inputs,call.enter.inputs)||
+      !samePorts(group.first.exit.outputs,call.exit.outputs)))group.changed=call
+    if(parentCallId===root){firstStage??=call;lastStage=call;stages.push(call)}
+    const {enter,exit,upstream,consumers}=call
+    if(consumers>1||upstream.size>1||enter.inputs.length>1||exit.outputs.length>1||
+      (upstream.size===1&&calls.get(upstream.values().next().value).consumers>1))branches.push(call)
+    if(path&&/\d$/.test(path)){
+      const family=path.replace(/\d+$/,'')
+      if(!families.has(family))families.set(family,{first:call})
+      families.get(family).last=call
+    }
+  }
+  const selected=new Set([calls.get(root),firstStage,lastStage,last])
+  selected.delete(undefined)
+  for(const group of paths.values())if(group.changed){
+    selected.add(group.first).add(group.changed).add(group.last)
+  }
+  for(const group of families.values())if(group.first.enter.parentCallId===root)selected.add(group.first).add(group.last)
+  for(const call of branches)selected.add(call)
+  for(const group of paths.values())if(group.count>1)selected.add(group.first).add(group.last)
+  for(const call of stages)selected.add(call)
+  for(const group of families.values())selected.add(group.first).add(group.last)
+  if(calls.size<=32)for(const call of calls.values())selected.add(call)
+
+  gaps.note+=' 总览省略的调用已执行，详情按 offset 查阅。'
+  const result={shapes,total:calls.size,gaps,overview:true,calls:[],omitted:calls.size,truncated:false}
+  // Reserve space for the largest possible count and flag. Long Unicode names
+  // can exhaust the budget by themselves. Keep counts and exact input shapes.
+  let remaining=12*1024-bytes(result)
+  while(remaining<4096&&gaps.unexecuted.length){
+    remaining+=bytes(gaps.unexecuted.pop())
+    gaps.unexecutedTruncated=true
+  }
+  check(remaining>=0,'入口形状超出实测总览预算，请按页查看。')
+  for(const call of selected){
+    if(remaining<96||result.calls.length>=48)break
+    const row=measurementRow(call,modules)
+    row.offset=call.offset
+    const group=paths.get(row.modulePath??call.enter.moduleId)
+    if(group.count>1){row.pathCalls=group.count;row.shapeChanged=!!group.changed}
+    const size=bytes(row)+1
+    if(size>remaining)continue
+    remaining-=size
+    result.calls.push(row)
+    result.omitted--
+  }
+  result.calls.sort((a,b)=>a.offset-b.offset)
+  result.truncated=result.omitted>0||result.calls.some(row=>row.truncated)||gaps.unexecutedTruncated
+  return result
 }

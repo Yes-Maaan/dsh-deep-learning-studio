@@ -1,5 +1,6 @@
 import {check,digest,runId,Notice,locateSource} from './storage.js'
 import {studioRevision,prepareDrawing} from './graph-skill.js'
+import {withDrawingFills} from './drawing-overview.js'
 import {findLegacyDiagram,restoreLegacyDiagram} from './legacy.js'
 
 // No extra project file or custom session event is required. DSH stores the
@@ -41,7 +42,9 @@ export async function lastDisplayRequest(binding){
       try{args=JSON.parse(d.arguments)}catch{continue}
       if(args?.action==='display'&&args.revision===r.revision&&args.model===r.model&&/^[a-f0-9]{16}$/.test(r.model)&&
         args.requestId===r.requestId&&(r.requestId===undefined||runId(r.requestId))){
-        return {model:r.model,id:r.id,checksum:r.checksum,revision:r.revision,args}
+        // The checksum checked by drawingFor covers the expanded steps. Never
+        // resolve a saved call against a new run or a different measurement.
+        return {model:r.model,id:r.id,checksum:r.checksum,revision:r.revision,args:withDrawingFills(args,r.fills)}
       }
     }
     end=start

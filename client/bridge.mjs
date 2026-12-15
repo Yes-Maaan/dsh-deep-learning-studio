@@ -63,9 +63,24 @@ async function checkedRead(remote, session, location, signal, limit) {
 export function observeStudioDrawing(ctx,session,signal,notify){
   const binding=ctx.sessions?.binding?.(session), events=binding?.eventSource
   if(!events?.subscribe||signal.aborted)return ()=>{}
-  let closed=false,timer,last=-1,seenReceipt=-1
+  let closed=false,queued=false,last=-1,seenReceipt=-1
+  const live=()=>!closed&&!signal.aborted&&ctx.sessions.binding(session)===binding
+  function schedule(){
+    if(queued)return
+    queued=true
+    queueMicrotask(async()=>{
+      if(!live()){queued=false;return}
+      const seq=seenReceipt
+      try{await notify(()=>live()&&seq===seenReceipt)}
+      finally{
+        queued=false
+        // One trailing read covers all receipts that arrived during the command.
+        if(live()&&seq!==seenReceipt)schedule()
+      }
+    })
+  }
   function changed(){
-    if(closed||ctx.sessions.binding(session)!==binding)return
+    if(!live())return
     const snapshot=events.getSnapshot()
     if(last===snapshot.revision)return
     last=snapshot.revision
@@ -73,14 +88,13 @@ export function observeStudioDrawing(ctx,session,signal,notify){
     if(!change||!['append','replace'].includes(change.kind))return
     const receipt=change.entries.slice(-128).reverse().find(({event,type})=>type==='event'&&event?.type==='tool/result'&&
         event.data?.message?.content?.some?.(item=>item?.type==='text'&&typeof item.text==='string'&&
-          (item.text.startsWith('{"canvas":"dlstudio/v1"')||item.text.startsWith('实测绘图未通过。'))))
+          (item.text.startsWith('{"canvas":"dlstudio/v1"')||/^(?:实测|静态)绘图未通过。/.test(item.text))))
     if(!receipt || (receipt.event.seq??0)<=seenReceipt)return
     seenReceipt=receipt.event.seq??0
-    clearTimeout(timer)
-    timer=setTimeout(()=>{if(!closed&&ctx.sessions.binding(session)===binding)notify()},50)
+    schedule()
   }
   const remove=events.subscribe(changed)
-  const close=()=>{if(closed)return;closed=true;clearTimeout(timer);remove();signal.removeEventListener('abort',close)}
+  const close=()=>{if(closed)return;closed=true;remove();signal.removeEventListener('abort',close)}
   signal.addEventListener('abort',close,{once:true})
   return close
 }
@@ -265,8 +279,9 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
     experiments: async()=>dlsExperimentExcerpts(await project('experiments'),row=>checkedRead(remote,session,row,signal,256*1024),signal),
     watchDrawing:fn=>observeStudioDrawing(ctx,session,signal,fn),
     async canvasHint(requestId){
-      const {drawing,measurementIssue}=await project('canvasHint')
+      const {drawing,measurementIssue,drawingIssue}=await project('canvasHint')
       if(requestId&&measurementIssue?.requestId===requestId)return {issue:measurementIssue.message}
+      if(requestId&&drawingIssue?.requestId===requestId)return {issue:drawingIssue.message}
       return drawing
     },
     async readDrawing(graph,displayId){

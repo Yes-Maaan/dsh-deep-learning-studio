@@ -98,6 +98,79 @@ test('检查不落盘，子图和分页只展示有界信息，过期证据和�
   assert.equal(await readFile(path.join(root,save.path),'utf8'),doc)
 })
 
+test('总览首查保留首末、条件和原索引，缺口按原分页定向查找',async t=>{
+  const {graph,binding}=await project(t)
+  const root={...graph.nodes[0],outRefs:[[0,43]],conditionalOutRefs:[[0,43]],
+    portEdges:[{from:1,fromPort:1,to:3,toPort:0},{from:43,fromPort:0,to:1,toPort:0,conditional:true}]}
+  const many={...graph,nodes:[root,...Array.from({length:42},(_,i)=>({...graph.nodes[1],id:i+2,path:`f${i}`}))]}
+  const revision=studioRevision(binding,many)
+  const overview=graphSection(many,revision,undefined,0,[],true,true)
+  assert.equal(overview.limited,true)
+  assert.equal(overview.childCount,42)
+  assert.deepEqual(overview.inRefs,root.inRefs)
+  assert.deepEqual(overview.conditionalOutRefs,root.conditionalOutRefs)
+  assert.deepEqual(overview.portEdges.at(-1),[43,0,1,0,null,true])
+  assert.equal(overview.children[0].id,2)
+  assert.equal(overview.children.at(-1).id,43)
+  assert.equal(graphSection(many,revision,1,overview.children.at(-1).offset).children[0].id,43)
+  assert.ok(Buffer.byteLength(JSON.stringify(overview))<15*1024)
+  let tool
+  registerGraphSkill({skills:{register(){}},tools:{register:t=>tool=t}},()=>binding,async()=>many)
+  const call=extra=>tool.execute({action:'inspect',model:many.id,overview:true,...extra},{})
+  assert.deepEqual(JSON.parse(await call({})),JSON.parse(JSON.stringify(overview)))
+  for(const options of [{overview:1},{offset:0},{moduleId:1},{measurementOffset:0}])assert.doesNotMatch(await call(options),/^\{/)
+})
+
+test('快速交图只复用确定尺寸，保留手写形状，重开时核对补齐后的图解',async t=>{
+  const {binding,graph}=await project(t)
+  graph.nodes[0].signature={inputs:[{name:'image',kind:'tensor',shape:['B',4]},{name:'label',kind:'tensor',shape:['B',4]}]}
+  graph.nodes[0].portEdges=[{from:1,fromPort:0,to:2,toPort:0},{from:1,fromPort:1,to:3,toPort:0}]
+  graph.nodes[2].conditional=true
+  const entries=[],session={get seq(){return entries.length},readEvents:async(a,b)=>entries.slice(a,b),inheritedEventCount:0}
+  let tool
+  registerGraphSkill({skills:{register(){}},tools:{register:t=>tool=t}},()=>binding,async()=>graph)
+  const args={action:'display',model:graph.id,revision:studioRevision(binding,graph),overview:true,shapes:[[2,4],[2,4]],
+    topics:[{title:'投影',steps:[{moduleId:2,title:'左路',from:[],input:[2,4]},{moduleId:3,title:'条件支路',from:[],conditional:true}]}]}
+  const text=await tool.execute(args,{signal:t.signal})
+  const receipt=JSON.parse(text)
+  assert.deepEqual(receipt.fills,[[0,0,null,[2,2]]])
+  assert.ok(text.length<2048)
+  assert.equal(args.topics[0].steps[0].output,undefined)
+  const shown=await drawingFor(binding,graph)
+  assert.deepEqual(shown.topics[0].nodes[1].inputs,['[2,4]'])
+  assert.deepEqual(shown.topics[0].nodes[1].outputs,['[2,2]'])
+  entries.push({type:'tool/call',data:{callId:'s',name:'dlstudio_graph',arguments:JSON.stringify(args)}},
+    {type:'tool/result',data:{message:{role:'tool',toolCallId:'s',content:[{type:'text',text}]}}})
+  async function reopen(){const fresh={...binding,session,state:{}};await drawingHint(fresh);return drawingFor(fresh,graph)}
+  assert.deepEqual(await reopen(),shown)
+  receipt.fills[0][3][0]=77
+  entries[1].data.message.content[0].text=JSON.stringify(receipt)
+  await assert.rejects(reopen(),/变化/)
+  const legacy=JSON.parse(await tool.execute({...args,overview:false},{signal:t.signal}))
+  assert.equal(legacy.fills,undefined)
+  assert.deepEqual((await drawingFor(binding,graph)).topics[0].nodes[1].outputs,['未知'])
+})
+
+test('缺少复用边但存在多个调用点时不自动填形状，静态交图错误只影响对应请求',async t=>{
+  const {binding,graph}=await project(t)
+  graph.nodes[0].signature={inputs:[{name:'image',kind:'tensor',shape:[2,4]},{name:'label',kind:'tensor',shape:[2,4]}]}
+  graph.nodes[0].portEdges=[{from:1,fromPort:0,to:2,toPort:0}]
+  graph.nodes[1].derivedPorts={callSites:[graph.nodes[0].source,{file:'network.py',line:2}]}
+  let tool
+  registerGraphSkill({skills:{register(){}},tools:{register:t=>tool=t}},()=>binding,async()=>graph)
+  const requestId='c'.repeat(32)
+  const args={action:'display',model:graph.id,revision:studioRevision(binding,graph),overview:true,requestId,shapes:[[2,4],[2,4]],
+    topics:[{title:'重复',steps:[{moduleId:2,title:'共享层',from:[]}]}]}
+  const failure=await tool.execute({...args,revision:'2'.repeat(64)},{signal:t.signal})
+  assert.match(failure,/静态绘图未通过。.*版本/)
+  assert.equal(binding.state.drawingIssue.requestId,requestId)
+  assert.equal(binding.state.drawing,undefined)
+  const ok=JSON.parse(await tool.execute(args,{signal:t.signal}))
+  assert.equal(ok.fills,undefined)
+  assert.equal(binding.state.drawingIssue,undefined)
+  assert.deepEqual((await drawingFor(binding,graph)).topics[0].nodes[1].outputs,['未知'])
+})
+
 test('跨会话、工作区链接和分页边界均受限',async t=>{
   const {root,graph,binding}=await project(t)
   const many={...graph,nodes:[graph.nodes[0],...Array.from({length:42},(_,i)=>({...graph.nodes[1],id:i+2,path:`f${i}`}))]}

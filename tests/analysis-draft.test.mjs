@@ -21,6 +21,7 @@ test('分析提示词只携带安全入口和本轮编号，不携带工程内�
 test('指定入口直接简查，先交付画布，保留重绘和按需详解',()=>{
   const prompt=studioGraphPrompt(graph,requestId)
   assert.match(prompt,/直接用 dlstudio_graph inspect .*model=.*compact=true.*本轮 revision/)
+  assert.match(prompt,/inspect.*overview=true[\s\S]*display.*overview=true/)
   assert.doesNotMatch(prompt,/列举入口|逐路说明|逐端口填写/)
   assert.match(prompt,/简短确认，不逐层复述/)
   assert.ok(prompt.length<320)
@@ -59,6 +60,7 @@ test('实测草稿只按本轮关联编号读取脱敏调用，不写入原值�
   assert.deepEqual(await prepare(),{status:'applied'})
   const [{prompt}]=requests
   assert.match(prompt,/^\/dlstudio-model-graph /)
+  assert.match(prompt,/inspect.*overview=true.*measurementId=[\s\S]*display.*measured=true.*overview=true/)
   for(const term of [`measurementId=${requestId}`,`requestId=${requestId}`,'measurement.shapes','同源分叉','依赖','实测','不要另跑前向'])assert.ok(prompt.includes(term),term)
   assert.doesNotMatch(prompt,/private|8834212|7{32}|只做静态/)
   assert.doesNotMatch(studioGraphPrompt(privateGraph,requestId),/measurementId/)
@@ -148,6 +150,9 @@ test('图解与实测桥接绑定当前会话，核对入口、版本、图解�
     {action:'readDrawing',root:'p',model,revision,displayId},{action:'quickArm',root:'p',ticket,requestId,trustPartial:true},
     {action:'quickRevoke',root:'p',ticket},{action:'quickRunAfter',root:'p',ticket,requestId,mode:'ai',displayId},
     {action:'open',runId},{action:'restoreMeasured',root:'p',model,revision,runId}])
+  responses.canvasHint.drawingIssue={requestId,message:'静态入口已变化'}
+  assert.deepEqual(await api.canvasHint(requestId),{issue:'静态入口已变化'})
+  assert.deepEqual(await api.canvasHint('0'.repeat(32)),drawing)
   for(const patch of [{model:'old'},{revision:'old'},{id:'old'},{topics:null}]){
     responses.readDrawing={drawing:{...drawing,...patch}}
     await assert.rejects(api.readDrawing(graph,displayId),/不匹配/)

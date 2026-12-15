@@ -173,6 +173,15 @@ for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普�
   const first=await inspect(0)
   assert.equal(first.nextOffset,32)
   assert.equal(first.origin.reused,false)
+  const brief=await tool({action:'inspect',overview:true,measurementId:requestId})
+  assert.equal(brief.overview,true)
+  assert.deepEqual(brief.measurement.shapes,shapes)
+  assert.deepEqual(brief.measurement.origin,first.origin)
+  assert.deepEqual(brief.measurement.calls.at(-1).sharedInputs,[[0,1]])
+  assert.equal(brief.measurement.calls.at(-1).modulePath,'out')
+  assert.ok(brief.measurement.calls.some(c=>c.pathCalls===35))
+  assert.equal(brief.measurement.gaps.statsGap,complex?'complex':undefined)
+  assert.doesNotMatch(JSON.stringify(brief.measurement),/"stats"|"mean"|"slice"|"values"|tensorId/)
   const reader=client('reader','read-only'),otherId='e'.repeat(32)
   const target={model,revision:(await reader.send('inspectProject',{model,python:exe})).revision}
   const {rows,active}=await reader.send('measurementList',target)
@@ -214,9 +223,14 @@ for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普�
     assert.deepEqual(call.outputs,exit.outputs.map(t=>t.shape))
     assert.deepEqual(call.upstream,record.edges.filter(e=>e.to===call.callId).map(e=>e.from))
   }
-  const receipt=await tool({action:'display',requestId,shapes:first.shapes})
+  const idOf=path=>brief.children.find(c=>c.path===path).id
+  const topics=[{title:'投影与汇合',steps:[{moduleId:idOf('shared'),title:'多次投影',from:[]},
+    {moduleId:idOf('out'),title:'双线性输出',from:[1]}]}]
+  const receipt=await tool({action:'display',requestId,measured:true,overview:true,shapes:first.shapes,topics})
+  assert.deepEqual(receipt.fills,[[0,1,null,[2,2]]])
   assert.equal((await send('inspectProject',{model,python:exe})).revision,revision)
   const {drawing}=await send('readDrawing',{model,revision,displayId:receipt.id})
+  assert.deepEqual(drawing.topics[0].nodes.at(-1).outputs,['[2,2]'])
   assert.equal(drawing.requestId,requestId);assert.deepEqual(drawing.shapes,first.shapes)
   assert.equal((await send('restoreMeasured',{model,revision,runId:ok.runId})).sha256,ok.sha256)
   assert.equal(runs,1)

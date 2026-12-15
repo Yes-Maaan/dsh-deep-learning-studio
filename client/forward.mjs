@@ -341,7 +341,7 @@ export function createForward(React,api){
     const match=useStudioExperimentMatch(React,api,graph,resolved,matchSource,visible&&modelPane)
     const hold=studioExperimentHold(match)
     const hideEnvironment=checking||hold||!!(matchSource&&resolved.error)
-    const manualRecovery=useRef(!!restored)
+    const manualRecovery=useRef(!!restored),userEditing=useRef(false)
     const edited=useRef(!!initial),modified=useRef(!!restored)
     React.useLayoutEffect(()=>{
       if(!fields)return
@@ -440,7 +440,7 @@ export function createForward(React,api){
       if(hold||manualRecovery.current||hasFailure||repairBusy||!studioAutoPreflight(analysis,launch,{visible,modelPane,permit,preview,pending,scope,previous:autoScope.current}))return
       const timer=setTimeout(()=>{
         if(!document.hidden&&api.modelPaneActive?.()&&!request.current&&!live.current)submit('preview',false,true)
-      },400)
+      },userEditing.current?400:0)
       return ()=>clearTimeout(timer)
     },[ai,visible,modelPane,permit,preview,pending,launch.field,scope,hasFailure,repairBusy,hold])
     const result=debug&&debug.status!=='idle'
@@ -518,6 +518,7 @@ export function createForward(React,api){
       finally{if(request.current===token)request.current=null}
     }
     function change(set,value){
+      userEditing.current=true
       if(set!==setPath){edited.current=true;modified.current=true;touched.current=true}
       autoScope.current=null;reset();onInvalidate(null);onDirty?.(true);set(value)
     }

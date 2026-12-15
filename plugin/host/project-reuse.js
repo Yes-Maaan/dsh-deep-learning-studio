@@ -121,7 +121,7 @@ export function createProjectReuse(ctx){
     const row=await index.get(current.workspace,req.runId)
     check(row,noProof)
     compare(current,row,graph)
-    if(row.experiment)await checkExperiment(ctx,binding,row.experiment,signal)
+    if(row.experiment)await checkExperiment(ctx,binding,row.experiment,signal,current)
     const result=await verified(binding,graph,row,row.shapes)
     check(row.config===result.record.source.configDigest,wrongInput)
     await checkRequest(binding,req)
@@ -214,8 +214,8 @@ export function createProjectReuse(ctx){
       return result
     },
     async match(binding,graph,body,signal){
-      const {experiment,spec}=await experimentSpec(ctx,binding,graph,body,signal)
       const current=await stamp(binding,signal)
+      const {experiment,spec}=await experimentSpec(ctx,binding,graph,body,signal,current)
       check(current.head===experiment.head,wrongExperiment)
       const config=hash(JSON.stringify(spec)),modelVersion=version(current.workspace,graph)
       const saved=await index.list(current.workspace)
@@ -249,10 +249,10 @@ export function createProjectReuse(ctx){
         if(body.experiment)check(sameExperiment(body.experiment,row.experiment),wrongExperiment)
         let spec
         if(row.experiment&&(body.inputs!==null||body.params!==null||body.experiment)){
-          const verifiedSpec=await experimentSpec(ctx,binding,graph,{...body,experiment:row.experiment},signal)
+          const verifiedSpec=await experimentSpec(ctx,binding,graph,{...body,experiment:row.experiment},signal,current)
           spec=verifiedSpec.spec
         }else{
-          if(row.experiment)await checkExperiment(ctx,binding,row.experiment,signal)
+          if(row.experiment)await checkExperiment(ctx,binding,row.experiment,signal,current)
           spec=inputSpec(graph,body)
         }
         if(spec)check(hash(JSON.stringify(spec))===row.config,wrongInput)
@@ -279,8 +279,11 @@ export function createProjectReuse(ctx){
       return {record,link:{persistent:true,req,row,shapes:row.shapes,revision:studioRevision(binding,graph)}}
     },
     async finish(binding,link,graph,signal){
-      if(link.row.experiment)await checkExperiment(ctx,binding,link.row.experiment,signal)
-      compare(await stamp(binding,signal),link.row,graph)
+      // Never reuse the earlier read's stamp. The config and mapping reads are
+      // bracketed by this fresh stamp and an independent matching end stamp.
+      const current=await stamp(binding,signal)
+      if(link.row.experiment)await checkExperiment(ctx,binding,link.row.experiment,signal,current)
+      compare(current,link.row,graph)
       await checkRequest(binding,link.req)
     },
     async restore(binding,graph,id,signal){

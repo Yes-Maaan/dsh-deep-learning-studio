@@ -12,10 +12,10 @@ const targetChanged='实验配置与所选模型入口不符。请重新选择�
 
 // The browser supplies a reference, never executable instructions or the config
 // passed to the model. Reconstruct it from the checked-out, committed bytes.
-export async function checkExperiment(ctx,binding,ref,signal){
+export async function checkExperiment(ctx,binding,ref,signal,start){
   check(ref&&Object.keys(ref).length===4&&typeof ref.file==='string'&&digest(ref.digest)&&
     typeof ref.mode==='string'&&Object.hasOwn(scales,ref.mode)&&typeof ref.head==='string',changed)
-  const current=await mappedSource(binding,await readExperimentFile(ctx,binding,ref.file,signal))
+  const current=await readExperimentFile(ctx,binding,ref.file,signal,start,mappedSource)
   binding.guard()
   check(current.head===ref.head,'实验配置的 Git 提交已变化。请刷新配置列表并重新核验。')
   check(current.file===ref.file&&current.digest===ref.digest,changed)
@@ -88,8 +88,8 @@ export function checkExperimentForm(plan,spec){
   }
 }
 
-export async function experimentSpec(ctx,binding,graph,body,signal){
-  const source=await checkExperiment(ctx,binding,body.experiment,signal)
+export async function experimentSpec(ctx,binding,graph,body,signal,start){
+  const source=await checkExperiment(ctx,binding,body.experiment,signal,start)
   const plan=resolveSettings(binding,graph,source,body.experiment.mode)
   check(plan.model===graph.id,targetChanged)
   let spec

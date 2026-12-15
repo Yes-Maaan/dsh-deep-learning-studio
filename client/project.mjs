@@ -545,20 +545,20 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       }catch(e){if(key===token.current){queue(null);announce(textOf(e))}}
       finally{if(adopting.current===key)adopting.current=null}
     }
-    checkRef.current=async()=>{
+    checkRef.current=async(current=()=>true)=>{
       if(!visible||!started.current)return
       const now=token.current
       try{
-        const hint=await api.canvasHint(binding)
-        if(now!==token.current||!hint)return
+        const hint=await api.canvasHint(waiting?round.requestId:binding)
+        if(!current()||now!==token.current||!hint)return
         if(hint.issue){announce(hint.issue);return}
         if(hint.id===handled.current)return
         queue(hint)
-      }catch{if(now===token.current)announce(t('未能同步会话重绘，请重新分析。'))}
+      }catch{if(current()&&now===token.current)announce(t('未能同步会话重绘，请重新分析。'))}
     }
     effect(()=>{
       if(!visible)return
-      const unsubscribe=api.watchDrawing(()=>checkRef.current?.())
+      const unsubscribe=api.watchDrawing(current=>checkRef.current?.(current))
       if(!started.current){started.current=true;start(choice,true)}
       else{
         if(graph&&(choosing||reusing))checkMeasurement(false)
@@ -646,7 +646,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
           note('默认只读分析源码，不执行项目。更换解释器后点“重新分析”。')),
         h('p',null,t('需要补画或复核时，在会话中输入 '),h('code',null,'/dlstudio-model-graph'),t('，再说明希望展开的模块和输入。'))),
       view&&handover&&div('ai-wait',h('strong',null,t(round.reused?'AI + Skill · 复用实测':binding?'AI + Skill · 本次实测':'AI + Skill · 仅源码')),
-        h('span',{role:'status'},t(draft==='expired'?'关联已过期':waiting&&!draft?'已恢复实测关联。若已发送，请等待图解。尚未发送时可重新准备草稿。':waiting?'请在对话栏编辑并发送草稿。收到匹配的图解后将自动更新。':binding?'已核验实测。准备草稿不会再次运行。':'仅按源码准备绘图草稿，不运行项目。')),
+        h('span',{role:'status'},t(draft==='expired'?'关联已过期':waiting&&!draft?'已恢复实测关联。若已发送，请等待图解。尚未发送时可重新准备草稿。':waiting?'草稿已准备，请在对话栏确认发送。若已发送，无需重复操作，画布会自动更新。':binding?'已核验实测。准备草稿不会再次运行。':'仅按源码准备绘图草稿，不运行项目。')),
         !handoff&&btn('重新准备草稿',()=>prepareDraft(),{disabled:busy||!!incoming}),binding&&sourceAction,
         btn(waiting?'取消等待':'返回选择',switchMode,{disabled:busy})),
       handover&&handoff,

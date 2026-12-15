@@ -107,16 +107,16 @@ export function studioGraphPrompt(graph,requestId,measured=false,statsGap,reused
   const label=!experiment&&typeof name==='string'&&/^(?=.{1,40}$)[\p{L}_][\p{L}\p{N}_]*(?: \[[A-Z][A-Z0-9_]{0,15}\])?$/u.test(name)&&
     !/(?:password|api_?key|secret|credential|access_?token|bearer|[a-f0-9]{32})/i.test(name)?`「${name}」`:''
   if(measured===true)return [
-    `/dlstudio-model-graph 请用 dlstudio_graph inspect 检查${label||'当前入口'}（model=${id}，compact=true，measurementId=${requestId}）。`,
+    `/dlstudio-model-graph 用 dlstudio_graph inspect 查${label||'当前入口'}（model=${id}，overview=true，measurementId=${requestId}）。`,
     (reused?'本轮复用已核验的合成前向记录，未重新运行。':'本轮已完成一次合成前向。')+(statsGap==='complex'?'复数统计缺失。请标明这一限制，保留实测形状，不补造统计值。':''),
     ...experiment?[studioExperimentPrompt(experiment)]:[],
-    '先核对 measurement 的调用、模块路径、形状、依赖与覆盖缺口，再结合源码绘制。区分实测与推导，按原端口索引核对同源分叉，禁止按同形猜边。记录失效时请说明，不要另跑前向。',
-    `请用同一 revision 和 measurement.shapes 调用 dlstudio_graph display，顶层回传 requestId=${requestId} 和 measured=true，在本会话画布交付总览和必要专题。`
+    '核对实测依赖、同源分叉和缺口，证据够就直接交图，不逐页遍历。不要另跑前向。',
+    `一次 dlstudio_graph display 交付总览和必要专题，沿用 revision，shapes 取 measurement.shapes，requestId=${requestId}，measured=true，overview=true。`
   ].join('\n')
   return [
-    `/dlstudio-model-graph 请直接用 dlstudio_graph inspect 检查当前入口${label}（model=${id}，compact=true），沿用本轮 revision。`,
-    '按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。区分张量与控制参数，核对同源分叉。详细数据流用 portShapes 按原序号补缺。静态分析，无需代运行。',
-    `入口和版本一致时，先用一次 dlstudio_graph display 在会话画布交付简图和必要的局部专题，顶层原样回传 requestId=${requestId}。默认简短确认，不逐层复述。`
+    `/dlstudio-model-graph 直接用 dlstudio_graph inspect 查${label||'当前入口'}（model=${id}，compact=true，overview=true），沿用本轮 revision。`,
+    '按真实配置建议小尺寸，保留多输入、多输出与汇合。详细数据流按需用 portShapes 补缺，无需代运行。',
+    `证据够就用一次 dlstudio_graph display 交付简图和必要局部专题，overview=true，requestId=${requestId}。简短确认，不逐层复述。`
   ].join('\n')
 }
 

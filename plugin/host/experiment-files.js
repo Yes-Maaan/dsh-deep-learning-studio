@@ -56,10 +56,11 @@ export function experimentMeta(doc) {
   return meta
 }
 
-async function verified(ctx, binding, signal, action) {
+async function verified(ctx, binding, signal, action, start) {
   const limited = AbortSignal.any([signal, AbortSignal.timeout(15000)])
   try {
-    const start = await projectStamp(ctx, binding, limited)
+    // Only the caller's opening check can be shared. Always sample again after all reads.
+    start ??= await projectStamp(ctx, binding, limited)
     const git = options => gitConfiguration(ctx, binding, limited, { ...options, head: start.head })
     const value = await action(git)
     const end = await projectStamp(ctx, binding, limited)
@@ -146,18 +147,20 @@ async function checkedText(data, blob, git) {
   return normalized.replace(/^\uFEFF/, '')
 }
 
-export async function readExperimentFile(ctx, binding, file, signal) {
+export async function readExperimentFile(ctx, binding, file, signal, start, mapSource) {
   check(priority(file), unavailable)
   return verified(ctx, binding, signal, async git => {
-    const row = [...entries(await git({ file }))].find(item => item.file === file)
+    const [tree, index] = await Promise.all([git({ file }), git({ file, index: true })])
+    const row = [...entries(tree)].find(item => item.file === file)
     check(row, unavailable)
     check(!row.reason, row.reason)
     const { mode, blob } = row
-    check(await git({ file, index: true }) === `${mode} ${blob} 0\t${file}\0`, changed)
+    check(index === `${mode} ${blob} 0\t${file}\0`, changed)
     binding.guard()
     const text = await checkedText(await readCopy(binding.root, file), blob, git)
-    return { file, digest: hash(text), text }
-  })
+    const source = { file, digest: hash(text), text }
+    return mapSource ? mapSource(binding, source) : source
+  }, start)
 }
 
 // The component index belongs to the same checkout, but must not become a

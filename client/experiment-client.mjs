@@ -151,19 +151,37 @@ export function studioExperimentContext(analysis){
   return {plan,experiment:plan?.experiment,match:match?plan?.experiment:null}
 }
 
+// Mark the first match only when it actually starts. Effect cleanup can cancel
+// the microtask during a Strict Mode replay without delaying the real request.
+export function scheduleStudioExperimentMatch(previous,scope,api,request,publish){
+  let current=true,timer
+  async function run(){
+    if(!current)return
+    previous.current=scope
+    let result
+    try{
+      const {row,notice}=await api.experimentMatch(request)
+      result={request,row,notice}
+    }catch(error){result={request,error:String(error?.message||error)}}
+    if(current)publish(result)
+  }
+  if(previous.current===scope)timer=setTimeout(run,250)
+  else queueMicrotask(run)
+  return ()=>{current=false;clearTimeout(timer)}
+}
+
 export function useStudioExperimentMatch(React,api,graph,resolved,experiment,active){
   const [result,setResult]=React.useState(null),[retry,refresh]=React.useState(0)
-  const request=React.useMemo(()=>studioExperimentRequest(graph,resolved,experiment),[graph,resolved,experiment,retry])
+  const previous=React.useRef(null)
+  const identity=JSON.stringify([graph.projectId,graph.id,graph.revision,experiment,retry])
+  const scope=React.useMemo(()=>({identity}),[identity,api])
+  // Rebuilt form objects with identical command payloads must not restart a match.
+  const payload=React.useMemo(()=>JSON.stringify(studioExperimentRequest(graph,resolved,experiment)),[graph,resolved,experiment])
+  const request=React.useMemo(()=>JSON.parse(payload),[payload,scope])
   React.useEffect(()=>{
     if(!active||!request||result?.request===request)return
-    let current=true
-    const timer=setTimeout(()=>{
-      api.experimentMatch(request).then(({row,notice})=>{
-        if(current)setResult({request,row,notice})
-      }).catch(error=>{if(current)setResult({request,error:String(error?.message||error)})})
-    },250)
-    return ()=>{current=false;clearTimeout(timer)}
-  },[request,active,result])
+    return scheduleStudioExperimentMatch(previous,scope,api,request,setResult)
+  },[scope,api,request,active,result])
   if(!request)return null
   if(result?.request!==request)return {pending:true}
   return {...result,retry:()=>refresh(n=>n+1),retest:()=>setResult({request,notice:'已选择重新实测，请核对运行环境。'})}

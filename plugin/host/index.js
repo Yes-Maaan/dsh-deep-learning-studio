@@ -379,7 +379,7 @@ export function apply(ctx) {
       check(known && Object.hasOwn(known,body.file) && known[body.file]===body.sha256,'源码已变化，请重新分析当前项目。')
       return locateSource(binding,{source:{files:known}},body.file)
     }
-    if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog),measurementIssue:state.measurementIssue}
+    if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog),measurementIssue:state.measurementIssue,drawingIssue:state.drawingIssue}
     if(action==='experimentList'){
       try{
         const result=await experimentFiles(ctx,binding,signal)
