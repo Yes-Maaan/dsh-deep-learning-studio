@@ -229,7 +229,7 @@ test('训练圆卡核对三类选项并定位模型清单外的项目代码，�
   ],profiles:[{id:'main',config:a,select:{model:'net',loss:'score',optimizer:'adam',scheduler:'decay'}}],experiments:[]}
   const firstConfig=JSON.stringify({...JSON.parse(config(5)),lr:0.003})
   const repo=await fixture(t,{index,firstConfig})
-  const objective='def score(pred, truth):\n    return (pred - truth).abs().mean()\n'
+  const objective='def score(pred, truth):\n    mae = (pred-truth).abs().mean()\n    mse = (pred-truth).square().mean()\n    return .4 * mae + .6 * mse\n'
   const train=`from torch.optim import AdamW as Optim
 from torch.optim.lr_scheduler import StepLR
 from objective import score
@@ -268,7 +268,8 @@ schedule.step()
   assert.match(JSON.stringify(selected[0].details),/pred.*truth.*0\.4/)
   assert.match(JSON.stringify(selected[1].details),/0\.003/)
   assert.doesNotMatch(JSON.stringify(cards),/private-marker|never execute|net\.parameters\(/)
-  for(const [i,role,line,text] of [[0,'definition',1,'def score'],[1,'construct',5,'Optim('],[2,'call',8,'schedule.step']]){
+  assert.deepEqual(selected[0].formula.terms.map(t=>[t.name,t.weight]),[['mae',.4],['mse',.6]])
+  for(const [i,role,line,text] of [[0,'definition',1,'def score'],[0,'formula',4,'return .4'],[1,'construct',5,'Optim('],[2,'call',8,'schedule.step']]){
     const site=selected[i].sites.find(s=>s.role===role)
     assert.equal(site?.line,line,JSON.stringify(selected[i]))
     const doc=await api.trainingSource(current,cards.snapshot,site)

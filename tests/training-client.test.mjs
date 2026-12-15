@@ -1,9 +1,28 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {trainingCodeRows,trainingContextKey,trainingDetailGroups,trainingReader,trainingSections} from '../client/training.mjs'
+import {lossEquations,trainingCodeRows,trainingContextKey,trainingDetailGroups,trainingReader,trainingSections} from '../client/training.mjs'
 
 const experiment={head:'a',digest:'b',file:'configs/one.json',mode:'original'}
 const context={model:'network',revision:'v1',experiment,runId:'run1'}
+
+test('损失卡首屏直接按项换行，系数 1 省略，零权重与可选项分开保留',()=>{
+  const terms=['charbonnier','balanced_l1','ssim','focal','dice','lpips'].map((name,i)=>
+    ({name,weight:[1,.2,.05,.1,.1,.1][i],optional:i===5}))
+  const formula={kind:'sum',terms,line:23}
+  const rows=lossEquations(formula)
+  assert.deepEqual(rows.map(row=>row.terms.length),[2,2,1,1])
+  assert.deepEqual(rows.map(row=>row.optional),[false,false,false,true])
+  assert.deepEqual(rows.flatMap(r=>r.terms.map(t=>t.weight)),['','0.2','0.05','0.1','0.1','0.1'])
+  assert.equal(rows.at(-1).terms[0].label,'LPIPS')
+  terms[1].weight=0
+  assert.equal(lossEquations(formula)[0].terms[1].weight,'0')
+  const item={kind:'loss',name:'Combo',source:'code'}
+  assert.equal(trainingSections({items:[item,{...item,formula}]})[0].rows[0].formula,formula)
+  for(const [kind,part] of [['mse','²'],['mae','|'],['ce','∑'],['bce','log'],['logits','log']]){
+    const [result]=lossEquations({kind,reduction:'none'})
+    assert.ok(result.expression.includes(part));assert.equal(result.reduction,'none')
+  }
+})
 
 test('身份按字段值核对，区分配置、模型版本和实测，平移或重新渲染不使请求失效',()=>{
   const key=trainingContextKey(context)

@@ -41,6 +41,33 @@ function sourceTargets(items){
   return targets
 }
 
+// Only a closed set of math forms can cross this boundary. Project text
+// cannot supply MathML tags, CSS, URLs or command payloads.
+export function lossFormula(row){
+  const raw=row.formula
+  if(row.kind!=='loss'||!raw||!Number.isSafeInteger(raw.line)||raw.line<row.line||raw.line>1048576)return
+  const {kind,line,reduction}=raw
+  if(kind!=='sum'){
+    const types={mse:['MSELoss','mse_loss'],mae:['L1Loss','l1_loss'],ce:['CrossEntropyLoss','cross_entropy'],
+      bce:['BCELoss','binary_cross_entropy'],logits:['BCEWithLogitsLoss','binary_cross_entropy_with_logits']}
+    if(typeof kind!=='string'||!Object.hasOwn(types,kind)||line!==row.line||!['mean','sum','none'].includes(reduction))return
+    const [cls,fn]=types[kind]
+    if(!(row.role==='construct'&&['torch.nn.'+cls,'torch.nn.modules.loss.'+cls].includes(row.name))&&
+       !(row.role==='call'&&row.name==='torch.nn.functional.'+fn))return
+    return {kind,line,reduction}
+  }
+  if(row.role!=='definition'||!Array.isArray(raw.terms)||raw.terms.length<2||raw.terms.length>12)return
+  const terms=[]
+  for(const term of raw.terms){
+    const {name,weight,optional}=term??{}
+    if(typeof name!=='string'||!/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(name)||
+       /password|passwd|private|secret|credential|token|api_?key|auth|bearer|cookie|(?:^|_)(?:sk|ghp|hf|key)_|[a-f0-9]{24}|[0-9]{12}/i.test(name)||
+       !Number.isFinite(weight)||weight<0||weight>1e6||typeof optional!=='boolean'||terms.some(t=>t.name===name))return
+    terms.push({name,weight,optional})
+  }
+  if(!terms[0].optional)return {kind,line,terms}
+}
+
 // No paths are accepted by the location request. Keep each scan's private
 // source allowlist independent from forward evidence and the model file list.
 function sourceSites(rows,locations){
@@ -51,8 +78,9 @@ function sourceSites(rows,locations){
         !Number.isSafeInteger(line)||line<1||line>1048576||!Array.isArray(details)||details.length>12)continue
     try{if(!projectFile(file))continue}catch{continue}
     const id=String(locations.length)
-    locations.push({file,sha256,line})
-    accepted.push({kind,name,site:{id,name,file,line,role},details:details.filter(d=>clean(d?.label)&&clean(d.value))
+    const formula=lossFormula(row)
+    locations.push({file,sha256,line,formulaLine:formula?.line})
+    accepted.push({kind,name,formula,site:{id,name,file,line,role},details:details.filter(d=>clean(d?.label)&&clean(d.value))
       .map(({label,value})=>({label,value}))})
   }
   return accepted
@@ -73,7 +101,10 @@ export function trainingItems(declarations,sites){
   const result=[],grouped=new Map()
   for(const item of declarations){
     const {kind,name,source,details}=item
-    const matches=sites.filter(row=>corresponds(item,row))
+    // A name or external package is insufficient to bind a test constructor
+    // to a configuration. Its exact reduction belongs to its source card.
+    const matches=sites.filter(row=>corresponds(item,row)&&
+      (kind!=='loss'||item.entry?.file||!row.formula))
     const links=matches.map(row=>row.site)
     const fields=[...details]
     if(item.entry?.external&&item.name!==item.entry.external&&!fields.some(d=>d.value===item.entry.external))fields.push({label:'外部实现',value:item.entry.external})
@@ -97,6 +128,18 @@ export function trainingItems(declarations,sites){
     if(!linked.length||linked.some(item=>item.sites.length!==group.sites.length))result.push(group)
     else for(const item of linked)item.details.push(...group.details.map(d=>({...d,label:`源码 ${d.label}`})))
   }
+  for(const item of result){
+    if(item.kind!=='loss')continue
+    const rows=sites.filter(row=>item.sites.includes(row.site))
+    const definitions=rows.filter(row=>row.site.role==='definition')
+    const sources=definitions.length?definitions:rows.filter(row=>row.site.role==='construct'||
+      row.site.name.startsWith('torch.nn.functional.'))
+    // A call in another file or a second definition cannot select a formula.
+    if(sources.length!==1||!sources[0].formula)continue
+    const {site,formula}=sources[0]
+    item.formula=formula
+    if(formula.line!==site.line)item.sites.unshift({...site,id:`f${site.id}`,line:formula.line,role:'formula'})
+  }
   return result
 }
 
@@ -111,14 +154,15 @@ export async function trainingView(ctx,binding,graph,body,signal){
   const previous=state.training
   if(body.action==='trainingSource'){
     check(previous?.graph===graph&&runId(body.snapshot)&&body.snapshot===previous.snapshot&&
-      typeof body.site==='string'&&/^(?:0|[1-9]\d?)$/.test(body.site),expired)
-    const location=previous.locations[Number(body.site)]
-    check(location,expired)
+      typeof body.site==='string'&&/^f?(?:0|[1-9]\d?)$/.test(body.site),expired)
+    const location=previous.locations[Number(body.site.replace(/^f/,''))]
+    const line=body.site.startsWith('f')?location?.formulaLine:location?.line
+    check(line,expired)
     const {experiment}=previous
     if(experiment)await trainingExperiment(ctx,binding,graph,experiment,signal)
     await verifyModel(binding,graph)
     check((await projectIndex(ctx,binding,experiment,signal)).stamp===previous.indexStamp,expired)
-    const {file,line,sha256}=location
+    const {file,sha256}=location
     const checked=await locateSource(binding,{source:{files:{[file]:sha256}}},file)
     check(state.training===previous,expired)
     return {...checked,line}

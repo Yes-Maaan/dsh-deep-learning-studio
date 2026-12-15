@@ -45,7 +45,7 @@
 .dls-training-warnings p+p {margin-top:4px;}
 .dls-training-details > details {flex:none;}
 .dls-training-details article {
-  flex:none; display:grid; gap:6px; padding:9px; background:var(--dls-bg);
+  flex:none; display:grid; grid-template-columns:minmax(0,1fr); gap:6px; padding:9px; background:var(--dls-bg);
   border:1px solid var(--dls-line); border-radius:10px;
 }
 .dls-training-details summary {font-size:12px; color:var(--dls-muted);}
@@ -57,6 +57,14 @@
   color:var(--dls-muted); background:var(--dls-fill);
 }
 .dls-training-name span[data-source=config] {color:var(--dls-brand); background:var(--dls-accent);}
+.dls-training .dls-loss-math {
+  display:grid; grid-template-columns:minmax(max-content,1fr); gap:4px; padding:7px 8px;
+  border-radius:7px; background:var(--dls-accent); overflow-x:auto; scrollbar-width:thin; user-select:text;
+}
+.dls-loss-line {display:flex; align-items:baseline; gap:5px; flex-wrap:wrap;}
+.dls-loss-line math {font:16px 'Cambria Math','STIX Two Math',math; color:var(--dls-ink);}
+.dls-loss-line mtext {font-family:'Cambria Math','STIX Two Math',math;}
+.dls-loss-line small {color:var(--dls-muted); font-size:11px;}
 .dls-training-details dt {max-width:48%;}
 .dls-training-details :is(dt,dd) {overflow-wrap:anywhere;}
 .dls-training-details dl > div:last-child {border-bottom:0;}

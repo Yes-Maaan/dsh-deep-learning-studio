@@ -42,12 +42,77 @@ class TrainingSources(unittest.TestCase):
         self.assertEqual(data['partial'], partial or error, data)
         self.assertLessEqual(len(data['sites']), 96)
         for row in data['sites']:
-            self.assertEqual(set(row), {'kind', 'role', 'name', 'file', 'line', 'sha256', 'details'})
+            self.assertEqual(set(row)-{'formula'}, {'kind', 'role', 'name', 'file', 'line', 'sha256', 'details'})
+            if 'formula' in row:
+                self.assertEqual(row['kind'], 'loss')
+                self.assertGreaterEqual(row['formula']['line'], row['line'])
             self.assertEqual(hashlib.sha256((root / row['file']).read_bytes()).hexdigest(), row['sha256'])
             self.assertLessEqual(len(row['details']), 12)
             for detail in row['details']:
                 self.assertTrue(all(type(detail[k]) is str for k in ('label', 'value')))
         return data['sites']
+
+    def test_weighted_return_and_conditional_update_with_three_inputs(self):
+        self.write('objective.py', '''class CompositeLoss:
+    def forward(self, pred, logits, target):
+        if self.metric is not None:
+            def transform(x): return x.flatten()
+        robust = smooth(pred, target)
+        balanced = weighted(pred, target)
+        structure = similarity_loss(pred, target)
+        focal = classify(logits, target)
+        dice = overlap(logits, target)
+        terms = dict(robust=robust, balanced_l1=balanced, ssim=structure, focal=focal, dice=dice)
+        total = robust + .2 * balanced + structure * .05 + .1 * focal + .1 * dice
+        if self.metric is not None:
+            terms['lpips'] = self.metric(transform(pred), transform(target))
+            total = total + .1 * terms['lpips']
+        return total, terms
+''')
+        self.write('test_model.py', '''from objective import CompositeLoss
+CompositeLoss()(pred, logits, target)
+''')
+        rows = [r for r in self.scan() if r['name'] == 'CompositeLoss']
+        formula = next(r['formula'] for r in rows if r['role'] == 'definition')
+        self.assertEqual(formula['line'], 11)
+        self.assertEqual(formula['kind'], 'sum')
+        self.assertEqual([(v['name'], v['weight'], v['optional']) for v in formula['terms']], [
+            ('robust', 1, False), ('balanced_l1', .2, False), ('ssim', .05, False),
+            ('focal', .1, False), ('dice', .1, False), ('lpips', .1, True)])
+        call = next(r for r in rows if r['role'] == 'call')
+        self.assertEqual({d['label']: d['value'] for d in call['details']}, {'输出': 'pred', '目标': 'target'})
+        self.assertNotIn('formula', call)
+
+    def test_unverified_totals_are_not_shown_and_optional_update_remains_optional(self):
+        for stmt in ['total += weight * aux', 'total *= 2', 'total = total + unknown', 'total = -total',
+                     'total.add_(aux)', 'if enabled: return aux', 'if enabled: total = aux',
+                     'if enabled: total += aux\\n    else: total += other', 'total += 0.5 * secret']:
+            self.write('objective.py', 'def weighted_loss(pred, y):\n    base = f(pred)\n    aux = f(y)\n'
+                       '    other = g(y)\n    secret = g(pred)\n    total = base + .5 * other\n    '
+                       + stmt.replace('\\n', '\n') + '\n    return total\n')
+            with self.subTest(stmt=stmt):
+                self.assertNotIn('formula', self.scan()[0])
+        self.write('objective.py', 'def weighted_loss(pred, y):\n    base = f(pred)\n    aux = f(y)\n'
+                   '    total = base\n    if enabled: total += .375 * aux\n    return total\n')
+        formula = self.scan()[0]['formula']
+        self.assertEqual(formula['terms'][1], dict(name='aux', weight=.375, optional=True))
+
+    def test_standard_loss_requires_known_import_and_reduction(self):
+        self.write('entry.py', '''from torch import nn as n
+from torch.nn import functional as F
+m = n.MSELoss()
+v = n.L1Loss(reduction='sum')
+b = F.binary_cross_entropy_with_logits(pred, target, reduction='none')
+a = F.mse_loss(pred, target, reduction=mode)
+c = F.cross_entropy(pred, target, weight=w)
+d = n.CrossEntropyLoss(label_smoothing=.2)
+e = n.MSELoss(**params)
+f = n.BCELoss()
+g = F.cross_entropy(pred, target)
+''')
+        formulas = [r['formula'] for r in self.scan() if 'formula' in r]
+        self.assertEqual([(r['line'], r['kind'], r['reduction']) for r in formulas], [
+            (3, 'mse', 'mean'), (4, 'mae', 'sum'), (5, 'logits', 'none'), (10, 'bce', 'mean'), (11, 'ce', 'mean')])
 
     def test_aliases_groups_loss_and_step(self):
         self.write('train.py', '''from torch import nn as n, optim as op

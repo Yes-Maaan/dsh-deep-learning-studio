@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {trainingDeclarations} from '../plugin/host/training-declarations.js'
-import {trainingItems} from '../plugin/host/training-cards.js'
+import {trainingItems,lossFormula} from '../plugin/host/training-cards.js'
 import {parseExperiment,parseProjectIndex} from '../plugin/host/experiment-parser.js'
 
 const read=name=>JSON.parse(readFileSync(new URL(`../plugin/skills/algorithm-development/examples/migration/${name}`,import.meta.url),'utf8'))
@@ -11,6 +11,31 @@ const graph={nodes:[{signature:{entry}}]}
 const sample=()=>({graph,index:read('实验项目.json'),config:read('config.json'),file:'config.json'})
 const text=row=>row.details.map(x=>`${x.label} ${x.value}`).join(' ')
 const select=(data,kind)=>trainingDeclarations(data).items.filter(x=>x.kind===kind)
+
+test('损失公式仅接收受限项及确切来源，不把测试调用或同名候选当成定义',()=>{
+  const terms=[{name:'mae',weight:1,optional:false},{name:'dice',weight:0.2,optional:true}]
+  const formula={kind:'sum',line:23,terms},row={kind:'loss',name:'MixLoss',line:5,role:'definition',formula}
+  assert.deepEqual(lossFormula(row),formula)
+  for(const bad of [{weight:Infinity},{weight:-1},{name:'secret'},{name:'x<mi>'},{name:'../x'},{optional:'true'}])
+    assert.equal(lossFormula({...row,formula:{...formula,terms:[terms[0],{...terms[1],...bad}]}}),undefined)
+  for(const change of [{role:'call'},{kind:'optimizer'},{line:24},{formula:{kind:'mae',line:5,reduction:'mean'}}])
+    assert.equal(lossFormula({...row,...change}),undefined)
+  const make=(file,id)=>({...row,details:[],site:{file,name:row.name,role:row.role,id,line:5}})
+  const item={kind:'loss',name:row.name,source:'config',details:[],entry:{file:'a.py',symbol:'MixLoss'}}
+  const [single]=trainingItems([item],[make('a.py','1')])
+  assert.deepEqual(single.formula,formula)
+  assert.deepEqual(single.sites.map(s=>[s.role,s.line]),[['formula',23],['definition',5]])
+  const [ambiguous,...sources]=trainingItems([{...item,entry:undefined}],[make('a.py','1'),make('b.py','2')])
+  assert.equal(ambiguous.formula,undefined)
+  assert.equal(sources.length,2)
+  assert.ok(sources.every(s=>s.source==='code'&&s.formula))
+  const constructed={kind:'loss',name:'torch.nn.MSELoss',role:'construct',line:22,formula:{kind:'mse',line:22,reduction:'mean'}}
+  const [configured,testCase]=trainingItems([{kind:'loss',name:'MSELoss',source:'config',details:[{label:'归约',value:'sum'}]}],
+    [{...constructed,formula:lossFormula(constructed),details:[],site:{...constructed,file:'test.py',id:'2'}}])
+  assert.equal(configured.formula,undefined)
+  assert.equal(testCase.source,'code')
+  assert.equal(testCase.formula.reduction,'mean')
+})
 
 test('随包索引的构造与输入绑定仅供声明，普通配置继续拒绝，重复字段不进入两种来源',()=>{
   for(const folder of ['minimal','migration']){

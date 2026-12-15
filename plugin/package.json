@@ -1,6 +1,6 @@
 {
   "name": "@local/deep-learning-studio",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "private": true,
   "description": "用随包技能初始化或检查实验项目，查看 PyTorch 模型与张量形状，按模块调试一次本地前向，支持会话绘图与实测回放。",
   "type": "module",

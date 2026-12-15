@@ -12,6 +12,7 @@ import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from studio_static import sources, dotted, identifier
+from studio_loss_formula import loss_body, loss_sum, standard_loss, target_slots
 
 PREFIX = 'DLSTUDIO_TRAINING_V1 '
 PRIVATE = re.compile(r'password|passwd|private|secret|credential|token|api[._-]?key|access[._-]?key|auth|'
@@ -105,12 +106,14 @@ def group_details(arg):
     return {'参数组': str(len(arg.elts)), **groups}
 
 
-def details(node, kind, name, role, groups):
+def details(node, kind, name, role, groups, slots=None):
     fields = {kw.arg: kw.value for kw in node.keywords}
     extra = {}
     if role == 'call' and kind == 'loss':
-        for i, key in enumerate(('input', 'target')):
-            if i < len(node.args):
+        if slots is None:
+            slots = (0, 1) if len(node.args) <= 2 or name.startswith('torch.nn.') else (0, None)
+        for i, key in zip(slots, ('input', 'target')):
+            if i is not None and i < len(node.args) and not any(isinstance(n, ast.Starred) for n in node.args[:i+1]):
                 fields[key] = node.args[i]
         extra = {'输出': value(fields.get('input')), '目标': value(fields.get('target'))}
     if role == 'construct':
@@ -155,11 +158,12 @@ class Scan(ast.NodeVisitor):
         self.requested = requested
         self.partial = False
         self.symbols, self.files, self.sites = {}, {}, {}
+        self.loss_slots = {}
 
     def warn(self, *_):
         self.partial = True
 
-    def emit(self, node, ref, fields):
+    def emit(self, node, ref, fields, formula=None):
         kind, name, role = ref
         if not safe(name):
             return
@@ -170,6 +174,8 @@ class Scan(ast.NodeVisitor):
         items = [dict(label=k, value=v) for k, v in fields.items() if v is not None]
         self.sites[key] = dict(kind=kind, name=name, role=role, file=self.file, line=node.lineno,
                                sha256=self.files[self.file], details=items[:12])
+        if formula:
+            self.sites[key]['formula'] = formula
 
     def declarations(self, body, prefix=''):
         for node in body:
@@ -193,7 +199,12 @@ class Scan(ast.NodeVisitor):
                 self.warn()
             elif kinds:
                 kind = next(iter(kinds))
-                self.emit(node, (kind, name, 'definition'), {})
+                formula = None
+                if kind == 'loss':
+                    fn = loss_body(node)
+                    self.loss_slots[name] = target_slots(fn) if name not in self.loss_slots else (0, None)
+                    formula = loss_sum(fn, safe)
+                self.emit(node, (kind, name, 'definition'), {}, formula)
                 ref = (kind, name, 'construct' if cls else 'call')
                 mod = self.file[:-3].replace('/', '.').removesuffix('.__init__')
                 for alias in {key, mod + '.' + name, mod.removeprefix('src.') + '.' + name}:
@@ -315,7 +326,8 @@ class Scan(ast.NodeVisitor):
                 and len(node.args) + len(node.keywords) >= 2):
             ref = ('loss', name, 'call')
         if ref:
-            self.emit(node, ref, details(node, *ref, self.groups))
+            formula = standard_loss(node, ref[1], ref[2]) if ref[0] == 'loss' else None
+            self.emit(node, ref, details(node, *ref, self.groups, self.loss_slots.get(ref[1])), formula)
 
     def run(self, root):
         budget, trees = 400000, {}
