@@ -160,7 +160,8 @@ export function createWorkspaceHome(React,ctx,t) {
       h('div',{className:'dls-ws-preview'},h('strong',null,t('目标目录')),h('code',null,target || t('选择父目录并填写项目名称后可预览完整路径。')),
         h('p',null,t('请选择 Git 仓库以外的父目录。新目录将初始化本地 Git 仓库，生成 PyTorch 示例模型、配置、测试、说明和研发目录。已有目录不会被覆盖。')),
         h('code',null,'src/model.py · configs/studio.json · 测试/test_model.py'),
-        h('p',null,t('新会话会预备 algorithm-development 技能草稿，待你检查后手动发送。不会自动提交、安装依赖或训练。'))),
+        h('p',null,t('新会话只准备 /algorithm-development 初始化草稿，由你手动发送。创建不会写入项目指令，也不会提交、安装依赖或训练。')),
+        h('p',null,t('本地开发和远程实验分工由技能先核对，再展示拟写内容或差异。即使开启完全访问，也须另行批准写入。'))),
       feedback,h('div',{className:'dls-ws-actions'},action(created?'重试连接':'确认创建',confirm,created?'next':'plus','dls-ws-primary',!target || disabled),
         action(created?'返回工作区':'取消',()=>{showForm(false);report('');setCreated(null);setParent('');setName('')},null,'',!!busy)))
     const row = ws => {

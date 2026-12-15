@@ -462,9 +462,9 @@ function createWorkbench(React, api) {
     const [forwardBusy,onPending]=state(false)
     const [modelPane,onModelPane]=state(false)
     const [sourceRecord,useRecord]=state(null)
-    const [skill,draft]=state('正在准备技能草稿…')
+    const [skill,draft]=state(api.binding.created?'正在准备技能草稿…':'')
     const [created,showCreated]=state(api.binding.created)
-    const preparing=ref(false)
+    const preparing=ref(false),autoPrepared=ref(false)
     const [reference,setReference]=state(null), current=ref(null)
     current.current=reference
     const changeReference=React.useCallback(value=>{current.current=value;setReference(value)},[])
@@ -478,14 +478,19 @@ function createWorkbench(React, api) {
       changeReference(null);showProject(value);list(null);notify(null)
       if(!value && !r)edit(true)
     }
-    async function prepare(){
-      if(!created || preparing.current)return
+    async function prepare(kind){
+      if(!platform?.active||preparing.current)return
       preparing.current=true;draft('正在检查目标会话的技能…')
-      try {await api.prepareSkill();draft('已准备 /algorithm-development 草稿，请在右侧补充目标后手动发送。')}
+      try {
+        await api.prepareSkill(kind)
+        draft(kind==='create'?'已准备 /algorithm-development 初始化草稿。请补充目标后手动发送。写入项目分工规则需另行批准。':
+          '已准备分工检查草稿，请在当前对话手动发送。技能会先只读核对，写入前另行征求批准。')
+        if(kind==='review')api.revealConversation?.()
+      }
       catch(e){draft(e.message || '技能草稿尚未就绪。')}
       finally{preparing.current=false}
     }
-    api.onChatReady=created&&!skill.startsWith('已准备')?prepare:null
+    api.onChatReady=created&&!autoPrepared.current?()=>{autoPrepared.current=true;prepare('create')}:null
     api.onChatFailure=created?()=>draft(t('会话未就绪，稍后可重新准备草稿。')):null
     effect(()=>{
       if(restore && connected && !project){
@@ -531,11 +536,14 @@ function createWorkbench(React, api) {
         div('name', h('strong', null, api.binding.title || t('深度学习工作台')), h('small', { title: workspace }, connected ? workspace || t('当前会话') : t('未连接会话 · 本地只读')))),
       div('tools',btn('切换工作区',api.goHome,{disabled:!!busy}),
         btn('全屏', () => execute('全屏', () => document.fullscreenElement === root.current ? document.exitFullscreen() : root.current.requestFullscreen())))),
-      created&&div('project-created',h('strong',null,created.git?t('项目已创建 · Git 已初始化'):t('项目已创建 · Git 尚未初始化')),' ',(created.warnings||[]).join(' '),' ',t(skill),
-        !skill.startsWith('已准备')&&btn('准备技能草稿',prepare),btn('关闭提示',()=>showCreated(null))),
+      (created||skill)&&div('project-created',created&&h('strong',null,created.git?t('项目已创建 · Git 已初始化'):t('项目已创建 · Git 尚未初始化')),' ',(created?.warnings||[]).join(' '),' ',h('span',{role:'status'},t(skill)),
+        !skill.startsWith('已准备')&&btn('准备技能草稿',()=>prepare(created?'create':'review'),{disabled:preparing.current}),
+        btn('关闭提示',()=>{showCreated(null);draft('')},{disabled:preparing.current})),
       div('project-nav',connected && btn('项目模型',()=>projectMode(true),{'aria-pressed':project}),
         btn('推理诊断',()=>projectMode(false),{'aria-pressed':!project,disabled:forwardBusy}),
         btn('历史', () => history ? list(null) : execute('正在读取历史', async () => list(await api.list())), { disabled: !connected || !!busy || forwardBusy, 'aria-pressed': !!history }),
+        connected&&platform&&!created&&btn('检查项目分工',()=>prepare('review'),{disabled:preparing.current||!!busy||forwardBusy,
+          title:t('仅准备 /algorithm-development 检查草稿。由你发送，写入项目指令需另行批准。')}),
         !project && h('span',{className:'dls-divider'}),
         !project && r && btn(setup ? '返回记录' : '新建诊断', () => { edit(!setup); preview(null); list(null);changeReference(null) }, { disabled: !!busy }), !project&&importButton,
         !project && connected && btn(shared===undefined?'查询引用授权':shared===null?'未绑定 · 刷新':`已绑定 ${shared.runId.slice(0,8)} #${shared.callId}`,()=>execute('正在核对授权',async()=>{

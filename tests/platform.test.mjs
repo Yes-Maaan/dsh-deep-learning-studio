@@ -1,8 +1,89 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {studioNativeStyles,studioPaneWidths} from '../client/platform.mjs'
+import {studioNativeStyles,studioPaneWidths,studioPlatformModes} from '../client/platform.mjs'
 import {studioChatBinding} from '../client/conversation.mjs'
+
+function modeFixture(){
+  const modes=studioPlatformModes(),registry={archivedSessionIds:[]}
+  const row=(id,cwd)=>({id,cwd})
+  const list={phase:'ready',state:'idle',byId:{a:row('a','D:\\Lab'),b:row('b','/other'),c:row('c','d:/lab/')}}
+  const enter=(id,prior,extra)=>modes.enter({sessionId:id,workspace:list.byId[id].cwd,...extra},prior)
+  const show=(id,panel=null)=>{modes.sync(id,list,registry,panel);return modes.current()}
+  return {modes,registry,list,enter,show}
+}
+
+test('A 平台切到 B 普通对话再回 A，复原偏好但不复用创建信息、工作台实例、历史或运行授权',()=>{
+  const {enter,show}=modeFixture()
+  assert.equal(show('a'),null)
+  enter('a','',{created:{path:'D:\\Lab'},mode:'history',runId:'id',ticket:'token'})
+  const original=show('a')
+  assert.equal(original.active,true);assert.ok(original.created)
+  assert.equal(show('a'),original)
+  assert.equal(show('b'),null);assert.equal(show('c'),null)
+  const restored=show('a')
+  assert.equal(restored.active,true);assert.notEqual(restored.serial,original.serial)
+  assert.deepEqual(Object.keys(restored).sort(),['active','serial','sessionId','title','workspace'])
+  assert.equal(restored.workspace,'D:\\Lab')
+})
+
+test('双平台和同目录不同会话各自独立，手动退出只清除当前选择，销毁后无记忆',()=>{
+  const {modes,enter,show}=modeFixture()
+  enter('a');show('a');enter('b','a');show('b')
+  assert.equal(show('a').sessionId,'a');assert.equal(show('b').sessionId,'b')
+  assert.equal(show('c'),null);enter('c');show('c')
+  modes.leave();assert.equal(show('c'),null);assert.equal(show('a').sessionId,'a')
+  modes.leave();assert.equal(show('b').sessionId,'b');assert.equal(show('a'),null)
+  modes.dispose();assert.equal(show('b'),null)
+})
+
+test('短暂空挂载、选择器和慢连接不串用项目，意外切到第三个会话取消待进入的项目',()=>{
+  const {modes,enter,show}=modeFixture()
+  enter('a');show('a');assert.equal(show(''),null);assert.equal(show('a').active,true)
+  modes.suspend();assert.equal(show('a','deep-learning-studio'),null)
+  enter('b','a',{created:{name:'new'}})
+  for(const value of [show('a','deep-learning-studio'),show('a'),show('')]){
+    assert.equal(value.pending,true);assert.equal(value.active,undefined)
+  }
+  assert.equal(show('b').created.name,'new')
+  assert.equal(show('b','settings'),null)
+  assert.equal(show('b').created,undefined)
+  enter('c','b',{created:{name:'discard'}})
+  assert.equal(show('a').sessionId,'a');assert.equal(show('c'),null)
+})
+
+test('未就绪时不消费新建意图，旧会话重新挂载后取消未完成的跳转',()=>{
+  const {show,enter,list,registry}=modeFixture()
+  enter('a');show('a');show('c')
+  registry.phase='loading';assert.equal(show('a'),null)
+  registry.phase='ready';assert.equal(show('a').active,true)
+  enter('b','a',{created:{}});show('');assert.equal(show('a').active,true)
+  assert.equal(show('b'),null)
+  enter('b','a',{created:{name:'new'}});registry.phase='pending'
+  assert.equal(show('b').pending,true)
+  registry.phase='ready';registry.archivedSessionIds=['b'];assert.equal(show('b'),null)
+  registry.archivedSessionIds=[];assert.equal(show('b'),null)
+  list.ids=['b','c'];assert.equal(show('a'),null)
+  list.ids.push('a');assert.equal(show('a'),null)
+})
+
+test('改工作树、归档、删除、远端或子会话不会复用原偏好，加载中的空清单不误删',()=>{
+  for(const change of [({list})=>{delete list.byId.a},({list})=>{list.byId.a.remote=true},
+    ({list})=>{list.byId.a.parentId='parent'},({registry})=>registry.archivedSessionIds.push('a'),
+    ({list})=>{list.projectionsBySession={a:{values:{workingDirectory:{path:'D:/new'}}}}}]){
+    const f=modeFixture();f.enter('a');f.show('a');f.show('b')
+    change(f);assert.equal(f.show('b'),null)
+    f.list.byId.a={id:'a',cwd:'D:/Lab'};f.registry.archivedSessionIds=[];delete f.list.projectionsBySession
+    assert.equal(f.show('a'),null)
+  }
+  const {list,show,enter}=modeFixture()
+  enter('a');show('a');list.phase='pending';const before=list.byId.a;delete list.byId.a
+  assert.equal(show('a'),null)
+  list.phase='ready';list.byId.a={...before,cwd:'d:/lab/'}
+  assert.equal(show('a').sessionId,'a')
+  list.byId.a.cwd='D:/Elsewhere';assert.equal(show('a'),null)
+  enter('a');assert.equal(show('a').workspace,'D:/Elsewhere')
+})
 
 test('窄屏只在平台内换页，宽屏没有负宽或超出一列的情况',()=>{
   for(let n=0;n<3200;n+=7.25)for(const want of [100,390,800,5000]){

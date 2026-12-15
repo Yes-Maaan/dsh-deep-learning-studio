@@ -1,3 +1,5 @@
+import { studioWorkspaceKey, studioWorkspaceSession } from './workspaces.mjs'
+
 // AppFrame allocates both sidebars. Split only its available centre track.
 export function studioPaneWidths(total,chatWidth=460) {
   const width=Math.max(0,total), compact=width<800
@@ -25,24 +27,76 @@ export function studioNativeStyles(id,chat) {
     ${session}{--dsh-chat-content-width:${Math.max(160,chat.width-48)}px!important;--dsh-composer-card-max-width:${Math.max(160,chat.width-16)}px!important;}`:''
 }
 
-export function createStudioPlatform(React,ctx,t,css,tabs,BoundStudio,Boundary) {
-  const h=React.createElement
-  registerExperimentTabs(React,ctx,t,css,tabs)
-  let snapshot=null,serial=0
+// Retain only a local directory key for each opted-in conversation. An actual
+// workspace binding, including a new-project receipt, belongs to one mount.
+export function studioPlatformModes(){
+  const preferred=new Map()
+  let snapshot=null,serial=0,pending=null
   const subs=new Set()
   const watch=fn=>{subs.add(fn);return ()=>subs.delete(fn)}
   const current=()=>snapshot
-  const set=next=>{snapshot=next;for(const fn of subs)fn()}
-  const leave=()=>{if(snapshot?.active)set({...snapshot,active:false})}
-  const home=()=>{set(null);ctx.layout.selectPanel('deep-learning-studio')}
-  function enter(binding,fromPicker=false) {
-    const id=binding.sessionId
-    if(!id)return
-    const same=snapshot?.sessionId===id && snapshot.workspace===binding.workspace && !fromPicker
-    const next={...binding,serial:same?snapshot.serial:++serial,active:true}
-    set(next)
-    if(fromPicker && tabs.mounted()!==id)ctx.uiWorkspace.openSession(id)
+  function set(next){
+    if(next===snapshot)return
+    snapshot=next
+    for(const fn of subs)fn()
   }
+  function enter(binding,previous=''){
+    const key=studioWorkspaceKey(binding.workspace)
+    if(!binding.sessionId||!key)return
+    pending={binding,key,previous,detached:false}
+    set({sessionId:binding.sessionId,workspace:binding.workspace,pending:true})
+  }
+  function leave(){
+    if(!snapshot)return
+    preferred.delete(snapshot.sessionId)
+    pending=null
+    set(null)
+  }
+  function suspend(){pending=null;set(null)}
+  function sync(mounted,list,registry,panel){
+    // A picker can request B before DSH has unmounted A. It must not briefly
+    // restore A or deliver B's initialization request to an intervening C.
+    if(pending&&!mounted)pending.detached=true
+    if(pending&&mounted&&mounted!==pending.binding.sessionId&&(mounted!==pending.previous||pending.detached))pending=null
+    if(pending&&panel!=null&&panel!=='deep-learning-studio')pending=null
+    const ready=list?.phase==='ready'&&!!registry&&!['pending','loading','error'].includes(registry.phase)
+    if(!ready){
+      // Do not consume a new-project request or re-create a background view
+      // before the archive list is known. Keep an already verified live view.
+      if(!pending&&(mounted!==snapshot?.sessionId||panel!=null||!studioWorkspaceSession(list,registry,mounted)))set(null)
+      return
+    }
+    const members=list.ids?new Set(list.ids):null
+    const local=id=>(!members||members.has(id))&&studioWorkspaceSession(list,registry,id)
+    for(const [id,key] of preferred){
+      const row=local(id)
+      if(!row||studioWorkspaceKey(row.path)!==key)preferred.delete(id)
+    }
+    if(pending&&!local(pending.binding.sessionId))pending=null
+    if(pending && (panel!=null||!mounted||mounted!==pending.binding.sessionId))return
+    const row=mounted&&local(mounted)
+    if(panel!=null||!row){if(!pending)set(null);return}
+    const key=studioWorkspaceKey(row.path)
+    if(pending){
+      const request=pending
+      pending=null
+      if(request.key!==key){preferred.delete(mounted);set(null);return}
+      preferred.set(mounted,key)
+      set({...request.binding,workspace:row.path,active:true,serial:++serial})
+      return
+    }
+    if(preferred.get(mounted)!==key){set(null);return}
+    if(snapshot?.sessionId===mounted&&snapshot.workspace===row.path&&snapshot.active)return
+    set({sessionId:mounted,workspace:row.path,title:row.path.split(/[\\/]/).filter(Boolean).at(-1)||row.path,active:true,serial:++serial})
+  }
+  return {watch,current,enter,leave,suspend,sync,dispose(){pending=null;snapshot=null;preferred.clear();subs.clear()}}
+}
+
+export function createStudioPlatform(React,ctx,t,css,tabs,BoundStudio,Boundary) {
+  const h=React.createElement
+  registerExperimentTabs(React,ctx,t,css,tabs)
+  const {watch,current,enter,leave,suspend,sync,dispose}=studioPlatformModes()
+  const home=()=>{suspend();ctx.layout.selectPanel('deep-learning-studio')}
   function HeaderToggle({sessionId,useSessions}) {
     const ready=useSessions(values=>!!studioWorkspaceSession(values,null,sessionId))
     const target=React.useSyncExternalStore(watch,current)
@@ -52,7 +106,7 @@ export function createStudioPlatform(React,ctx,t,css,tabs,BoundStudio,Boundary) 
     const toggle=()=>{
       const row=studioWorkspaceSession(ctx.sessions.list.getSnapshot(),null,sessionId)
       if(!row || tabs.mounted()!==sessionId)return
-      enter({sessionId,workspace:row.path,title:row.path.split(/[\\/]/).filter(Boolean).at(-1)})
+      enter({sessionId,workspace:row.path,title:row.path.split(/[\\/]/).filter(Boolean).at(-1)},sessionId)
     }
     return h('button',{type:'button',onClick:toggle,'data-dls-mode-toggle':'',disabled:mounted!==sessionId,
       title:t(mounted!==sessionId?'当前会话的原生侧栏尚未就绪':'在当前会话打开深度学习平台'),style:{display:'inline-flex',alignItems:'center',gap:5,color:'inherit',fontSize:12,
@@ -60,30 +114,29 @@ export function createStudioPlatform(React,ctx,t,css,tabs,BoundStudio,Boundary) 
       h('svg',{width:15,height:15,viewBox:'0 0 20 20',stroke:'currentColor',fill:'none',strokeWidth:1.5,'aria-hidden':true},
         h('rect',{x:1.5,y:2.5,width:17,height:15,rx:2}),h('path',{d:'M12 3v14M4 7h5M4 10h4M4 13h5'})),t('平台模式'))
   }
-  function StudioSurface({useSessions,useWorkspaces}) {
+  function StudioSurface({useSessions,useWorkspaces,usePanelInfo}) {
     const state=React.useSyncExternalStore(watch,current)
     const mounted=React.useSyncExternalStore(tabs.subscribe,tabs.mounted)
     const list=useSessions(s=>s), registry=useWorkspaces(s=>s)
+    const panel=usePanelInfo(s=>s.activePanelId)
     const id=state?.sessionId
-    const row=state && studioWorkspaceSession(list,registry,id)
-    const matches=!!(state && mounted===id && row)
-    const changed=matches && studioWorkspaceKey(row.path)!==studioWorkspaceKey(state.workspace)
-    const sessionKey=React.useRef('')
+    const row=state?.active && studioWorkspaceSession(list,registry,id)
     React.useLayoutEffect(()=>{
-      if(!state){sessionKey.current='';return}
-      if(matches){
-        sessionKey.current=id
-        if(changed)set({sessionId:id,workspace:row.path,title:row.path.split(/[\\/]/).at(-1),active:state.active,serial:++serial})
-      } else if(sessionKey.current===id && (mounted || !row)) { sessionKey.current='';set(null) }
-    },[id,mounted,matches,changed,row?.path])
-    if(!matches || changed)return null
-    return h('div',{className:'dls-platform-mount',hidden:!state.active},h('style',null,css),
+      sync(mounted,list,registry,panel)
+    },[state,mounted,list,registry,panel])
+    if(panel!=null||!row||mounted!==id||row.path!==state.workspace)return null
+    return h('div',{className:'dls-platform-mount'},h('style',null,css),
       h(Boundary,{key:state.serial,exit:leave},h(BoundStudio,{binding:state,home,platform:{active:state.active,tabs,leave}})))
   }
-  ctx.effect(()=>()=>{snapshot=null;subs.clear()})
+  ctx.effect(()=>dispose)
   ctx.slots.inject('conversation.session.header.actions',()=>ctx.slots.register({name:'conversation.session.header.actions',id:'dlstudio-mode',order:-21},HeaderToggle))
   ctx.slots.inject('shell.overlay',()=>ctx.slots.register({name:'shell.overlay',id:'dlstudio-platform',order:12},StudioSurface))
-  return {enter:binding=>enter(binding,true),leave,home}
+  return {enter(binding){
+    const mounted=tabs.mounted()
+    enter(binding,mounted)
+    if(mounted!==binding.sessionId)ctx.uiWorkspace.openSession(binding.sessionId)
+    else ctx.layout.selectPanel(null)
+  },leave,home}
 }
 
 export function createStudioColumns(React,api) {

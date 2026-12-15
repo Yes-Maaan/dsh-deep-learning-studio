@@ -50,17 +50,38 @@ export function appendStudioDraft(ctx, api, ref, text) {
   return true
 }
 
-export const studioSkillPrompt='/algorithm-development 请检查当前新建算法项目的代码、配置、测试、Git 和研发目录。结合我补充的研究目标梳理需求、基线和评价方法，保留现有成果，按规范分阶段确认。不要自动安装依赖、训练、提交或推送。'
+const studioDivisionReview='请按当前 algorithm-development 技能的“初始化或改造项目时的写入审批”流程，先只读检查项目指令。核对本地唯一源码和本地 Git、远端冻结副本与过程文件、轻量结构化记录回传，以及仅回传通过评价且明确获批晋升的基线权重和最小配置。已有等效条款请说明并跳过。缺失或冲突时先展示项目、目标文件路径、拟写全文或修改差异及影响，保留无关条款。单独询问“是否批准将以上分工规则写入该项目的项目指令？”并等待明确答复。完全访问或整体改造授权不能代替本次批准。拒绝、跳过或未明确同意均不写。目标或内容有实质变化时重新确认。批准写入不授权上传、训练、晋升或回传。'
+export const studioSkillPrompt='/algorithm-development 请初始化当前新建算法项目。'+studioDivisionReview+'检查已有代码、配置、测试、Git 和研发目录，结合我补充的目标梳理需求、基线和评价方法。不要自动安装依赖、训练、提交或推送。'
+export const studioReviewPrompt='/algorithm-development 请对当前已有算法项目做分工规则改造前的检查。'+studioDivisionReview+'本次只检查分工规则，不重建项目，不更改其他文件，不执行 Git 或远程操作。'
 
-export async function prepareStudioSkill(ctx,api,reference,valid) {
-  const {sessionId}=api.context()
-  if(!sessionId || reference?.sessionId!==sessionId || !valid()) throw new Error('新项目会话尚未就绪。')
+export async function prepareStudioSkill(ctx,api,reference,valid,kind='create') {
+  const {sessionId,workspace}=api.context()
+  if(!sessionId || reference?.sessionId!==sessionId || !valid()) throw new Error('项目会话尚未就绪。')
   const binding=reference.binding
-  if(!await api.skillsAvailable()) throw new Error('新项目会话中没有可用的 algorithm-development 技能，未写入草稿。')
-  if(!valid() || ctx.sessions.binding(sessionId)!==binding || api.context().sessionId!==sessionId) throw new Error('目标会话已改变，未写入草稿。')
+  const project=studioWorkspaceKey(workspace)
+  function current(){
+    const live=binding?.session.getSnapshot()
+    return project&&valid()&&binding?.sessionId===sessionId&&reference.binding===binding&&ctx.sessions.binding(sessionId)===binding&&
+      live?.sessionId===sessionId&&!live.removed&&live.openState==='open'&&api.context().sessionId===sessionId&&
+      studioWorkspaceKey(api.context().workspace)===project&&studioWorkspaceKey(studioWorkspaceSession(ctx.sessions.list.getSnapshot(),null,sessionId)?.path)===project
+  }
+  if(!current()||!['create','review'].includes(kind))throw new Error('目标会话已改变，未写入草稿。')
+  if(!await api.skillsAvailable('algorithm-development')) throw new Error('当前会话没有可用的 algorithm-development 技能，未写入草稿。')
+  if(!current())throw new Error('目标会话已改变，未写入草稿。')
+  const prompt=kind==='create'?studioSkillPrompt:studioReviewPrompt
   const editor=ctx.conversation.input.for(binding.ctx)
-  if(editor.state.getSnapshot().draft?.includes(studioSkillPrompt))return true
-  return appendStudioDraft(ctx,api,reference,studioSkillPrompt)
+  const state=editor.state.getSnapshot()
+  if(state.phase!=='plain'||!editor.canInsertReferences()||typeof state.draft!=='string'||!Array.isArray(state.attachmentIds))
+    throw new Error('输入框正忙或不可编辑，请稍后重试。')
+  const occupied='已有草稿或附件，已保留。请处理后再准备技能草稿。'
+  if(state.attachmentIds.length)throw new Error(occupied)
+  if(state.draft===prompt)return true
+  if(state.draft.length)throw new Error(occupied)
+  if(!current())throw new Error('目标会话已改变，未写入草稿。')
+  const result=ctx.conversation.input.requestDraftInitialization(binding,{prompt,whenDraftExists:'keep'})
+  if(result==='preserved')throw new Error(occupied)
+  if(result!=='applied')throw new Error('技能草稿未写入，请稍后重试。')
+  return true
 }
 
 export function studioGraphPrompt(graph,requestId,measured=false,statsGap) {
@@ -222,7 +243,7 @@ function studioHelpTransport(ctx,api,target,valid) {
 
 // The original conversation owns the editor, attachments and draft throughout.
 export function studioChatBinding(ctx,api,tabs) {
-  let active = null
+  let active = null, retry
   const sessionId=api.context().sessionId
   const valid=ref=>!!ref && ref===active && tabs.mounted()===sessionId
   api.forwardHelp=studioHelpTransport(ctx,api,()=>active,valid)
@@ -231,18 +252,32 @@ export function studioChatBinding(ctx,api,tabs) {
     const target=active
     return prepareStudioGraphDraft(ctx,api,target,{...options,valid:()=>valid(target)&&options.valid()})
   }
-  api.prepareSkill = ()=>{
+  api.prepareSkill = async kind=>{
+    if(!active&&retry&&tabs.mounted()===sessionId)await retry()
     const target=active
-    return prepareStudioSkill(ctx,api,target,()=>valid(target))
+    return prepareStudioSkill(ctx,api,target,()=>valid(target),kind)
   }
   return {
     attach(){
-      const release=retainStudioChat(ctx,sessionId,ref=>{
-        if(tabs.mounted()!==sessionId)return
-        active=ref
-        api.onChatReady?.()
-      },()=>{active=null;api.onChatFailure?.()})
-      return ()=>{active=null;release()}
+      let release,finish,waiting
+      function connect(first=false){
+        if(finish)return waiting
+        release?.()
+        waiting=new Promise(resolve=>{finish=()=>{finish=null;resolve()}})
+        const failed=()=>{active=null;finish?.();api.onChatFailure?.()}
+        try{
+          release=retainStudioChat(ctx,sessionId,ref=>{
+            finish?.()
+            if(tabs.mounted()!==sessionId)return
+            active=ref
+            if(first)api.onChatReady?.()
+          },failed)
+        }catch{failed()}
+        return waiting
+      }
+      retry=connect
+      connect(true)
+      return ()=>{retry=null;active=null;finish?.();release?.()}
     }
   }
 }

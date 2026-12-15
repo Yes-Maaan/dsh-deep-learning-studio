@@ -63,6 +63,12 @@ test('新建独立 main 仓库，生成非空的源码、诊断配置、冒烟�
   assert.deepEqual(readdirSync(path.join(target, '.git/refs/heads')), [])
   assert.ok(!existsSync(path.join(target, '.git/index')))
   assert.ok(!existsSync(path.join(target, '.git/hooks')))
+  assert.ok(!existsSync(path.join(target,'AGENTS.md')))
+  assert.match(read('README.md'),/algorithm-development.*另行获得本人批准/)
+  assert.match(read('实验资料/说明.md'),/Git 仅在本地.*冻结/s)
+  assert.match(read('实验资料/说明.md'),/轻量结构化.*完整日志.*远端.*另行批准/)
+  assert.match(read('基线/登记.md'),/通过评价.*明确获批晋升.*最小加载配置.*SHA-256.*严格加载.*不覆盖.*不纳入 Git/)
+  assert.match(read('.gitignore'),/^基线\/权重\/$/m)
   for (const file of result.files) {
     assert.ok(!path.isAbsolute(file) && !file.includes('..'))
     assert.ok(read(file).trim())
