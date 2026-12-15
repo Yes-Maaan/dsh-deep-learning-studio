@@ -8,7 +8,7 @@ Deep Learning Studio 是 DeepSeek Harness（DSH）的深度学习插件。它从
 
 ### 桌面端安装（推荐）
 
-本地开发版从 `0.10.1` 起要求 DeepSeek Harness `>=0.3.0-rc.2`，不设版本上限。升级后若遇到实际兼容问题，再针对受影响的接口适配。已发布版本请核对各自的宿主要求。
+插件 `0.28.0` 要求 DeepSeek Harness `>=0.3.0-rc.2`。若仍在使用 `0.3.0-rc.1`，请保留 [0.8.4](https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/tag/v0.8.4) 或在安装命令中指定 `dsh-deep-learning-studio@0.8.4`。
 
 先启动一次桌面应用以初始化配置，然后完全退出应用，在系统终端执行以下命令。安装公开的 [npm 插件包](https://www.npmjs.com/package/dsh-deep-learning-studio) 无需登录。
 
@@ -28,11 +28,11 @@ dsh plugin --profile web add dsh-deep-learning-studio
 
 ### 通过 GitHub Release 安装固定版本
 
-需要固定到 [v0.8.4](https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/tag/v0.8.4) 时，可按使用的配置选择下面一条命令。
+需要固定到 [v0.28.0](https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/tag/v0.28.0) 时，可按使用的配置选择下面一条命令。
 
 ```sh
-dsh plugin --profile desktop add https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.4/dsh-deep-learning-studio-0.8.4.tgz
-dsh plugin --profile web add https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.8.4/dsh-deep-learning-studio-0.8.4.tgz
+dsh plugin --profile desktop add https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.28.0/dsh-deep-learning-studio-0.28.0.tgz
+dsh plugin --profile web add https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/download/v0.28.0/dsh-deep-learning-studio-0.28.0.tgz
 ```
 
 ### 使用步骤

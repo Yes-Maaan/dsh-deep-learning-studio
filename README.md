@@ -8,7 +8,7 @@
 
 在 **DeepSeek Harness** 里读懂一个 PyTorch 模型。从全网简图展开到单个算子，沿高亮连线追踪张量，或在模块输入和输出处暂停一次前向，核对实际形状。
 
-**源码版 0.28.0** 新增损失公式展示。点开损失卡可以逐项检查权重和可选项，再跳到计算这一项的代码行。[查看训练组件](#查看训练组件)
+**0.28.0** 新增损失公式展示。点开损失卡可以逐项检查权重和可选项，再跳到计算这一项的代码行。[查看训练组件](#查看训练组件)
 
 [安装](#安装) · [模型图解](#跟着示例看模型) · [断点调试](#断点调试) · [异常回放](#异常回放) · [实验管理](#实验管理) · [完整指南](GUIDE.md)
 
@@ -18,8 +18,9 @@
 
 | 选择版本 | DSH 版本要求 | 安装方式 |
 | --- | --- | --- |
-| [源码版 0.28.0](plugin/package.json) · 体验下文全部功能 | `>=0.3.0-rc.2` | 链接本地 `plugin` 目录 |
-| [npm 发布版 0.8.4](https://www.npmjs.com/package/dsh-deep-learning-studio) · 基础图解与诊断 | `0.3.0-rc.1` | 在「添加插件」填包名，或使用终端短命令 |
+| [npm 0.28.0](https://www.npmjs.com/package/dsh-deep-learning-studio) · [GitHub Release](https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/tag/v0.28.0) | `>=0.3.0-rc.2` | 在「添加插件」填包名，或使用[终端短命令](#安装-npm-发布版) |
+| [源码版](plugin/package.json) | `>=0.3.0-rc.2` | 链接本地 `plugin` 目录 |
+| [旧版 0.8.4](https://github.com/Yes-Maaan/dsh-deep-learning-studio/releases/tag/v0.8.4) | `0.3.0-rc.1` | 保留旧版或指定 `dsh-deep-learning-studio@0.8.4` |
 
 桌面端请先启动一次 DSH，完全退出后再执行终端命令，安装完成后重新打开。**同一配置只安装一个版本**，切换前先在插件管理中移除旧版。
 

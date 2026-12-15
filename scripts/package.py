@@ -49,7 +49,7 @@ if args.release:
     local = manifest['name'].encode()
     public = 'dsh-deep-learning-studio'
     manifest.pop('private')
-    manifest.update(name=public, version='0.8.4', keywords=['dsh-plugin', 'deepseek-harness', 'pytorch'],
+    manifest.update(name=public, keywords=['dsh-plugin', 'deepseek-harness', 'pytorch'],
                     repository={'type': 'git', 'url': 'git+https://github.com/Yes-Maaan/dsh-deep-learning-studio.git', 'directory': 'plugin'},
                     license='UNLICENSED')
     files['package/package.json'] = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()
@@ -57,7 +57,8 @@ if args.release:
         if files[entry].count(local) != 1:
             raise ValueError(f'Unexpected plugin identifier in {entry}')
         files[entry] = files[entry].replace(local, public.encode())
-    files['package/README.md'] = (root / 'scripts' / 'release-readme.md').read_bytes()
+    readme = (root / 'scripts' / 'release-readme.md').read_text(encoding='utf-8')
+    files['package/README.md'] = readme.replace('{{version}}', manifest['version']).replace('{{engine}}', manifest['engines']['dsh']).encode()
     assert f"/v{manifest['version']}/{public}-{manifest['version']}.tgz".encode() in files['package/README.md']
 assert manifest['engines']['dsh'] == '>=0.3.0-rc.2'
 for key in ('.', './client', './icon'):
