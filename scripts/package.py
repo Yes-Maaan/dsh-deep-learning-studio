@@ -24,7 +24,7 @@ names = (
     'core/shape-flow.js', 'core/input-spec.js', 'python/studio_signature.py', 'python/studio_quick.py',
     'skills/dlstudio-model-graph/SKILL.md', 'skills/dlstudio-model-graph/references/model-patterns.md',
     *('skills/algorithm-development/' + item for item in (
-        'SKILL.md', 'references/standard.md', 'references/project-layout.md', 'references/migration.md',
+        'SKILL.md', 'templates/实验总结模板.md', 'references/standard.md', 'references/project-layout.md', 'references/migration.md',
         'references/experiment-design.md', 'references/freeze-and-run.md', 'references/git-conventions.md',
         'references/evaluation-and-promotion.md', 'scripts/check_project.py',
         'examples/minimal/实验项目.json', 'examples/minimal/src/model.py', 'examples/minimal/configs/studio.json',

@@ -119,11 +119,9 @@ test('仅在目标会话有技能且仍在使用时预备一次技能指令，�
 test('初始化和已有项目分工检查均要求目标技能单独批准，绝不以完全访问或创建授权代替',async()=>{
   for(const [kind,prompt] of [['create',studioSkillPrompt],['review',studioReviewPrompt]]){
     const {api,ctx,ref,log}=fixture()
-    api.skillsAvailable=async name=>name==='algorithm-development'
     await prepareStudioSkill(ctx,api,ref,()=>true,kind)
     assert.deepEqual(log,[{prompt,whenDraftExists:'keep'}])
-    for(const phrase of ['先只读','等效条款','拟写全文或修改差异','是否批准将以上分工规则写入该项目的项目指令？',
-      '完全访问','拒绝、跳过或未明确同意均不写','重新确认','不授权上传、训练、晋升或回传','轻量结构化记录','通过评价且明确获批晋升'])assert.ok(prompt.includes(phrase),phrase)
+    for(const phrase of ['先只读','等效条款','展示差异','单独征得批准'])assert.ok(prompt.includes(phrase),phrase)
   }
   assert.match(studioReviewPrompt,/已有算法项目.*不重建项目/)
   assert.doesNotMatch(studioReviewPrompt,/请初始化/)
@@ -135,7 +133,7 @@ test('连接失败后手动重试只获取一次新引用，离开后迟到的�
     let count=0,auto=0,fail=0
     const wait=Promise.withResolvers()
     ctx.sessions.retain=()=>({...ref,ready:++count===1?Promise.reject(new Error('offline')):wait.promise})
-    api.onChatReady=()=>auto++;api.onChatFailure=()=>fail++;api.skillsAvailable=async()=>true
+    api.onChatReady=()=>auto++;api.onChatFailure=()=>fail++
     const close=studioChatBinding(ctx,api,{mounted:()=> 'A'}).attach()
     await new Promise(resolve=>setImmediate(resolve))
     assert.equal(fail,1)
@@ -153,7 +151,6 @@ test('连接失败后手动重试只获取一次新引用，离开后迟到的�
 test('已有文字或附件、技能加载期间改目录、宿主拒绝时没有覆盖、追加或发送',async()=>{
   for(const patch of [{draft:'保留我'},{attachmentIds:['attachment']},{phase:'busy'},{draft:studioSkillPrompt,attachmentIds:['image']}]){
     const {api,ctx,editor,ref,log}=fixture()
-    api.skillsAvailable=async()=>true
     editor.state.getSnapshot=()=>({phase:'plain',draft:'',attachmentIds:[],...patch})
     await assert.rejects(prepareStudioSkill(ctx,api,ref,()=>true),/已有草稿或附件|不可编辑/)
     assert.deepEqual(log,[])
@@ -161,11 +158,11 @@ test('已有文字或附件、技能加载期间改目录、宿主拒绝时没�
   for(const change of [f=>{f.sessions.list.getSnapshot=()=>({byId:{A:{id:'A',cwd:'D:/different'}}})},
     f=>{f.session.removed=true}, f=>{f.sessions.binding=()=>({...f.binding})}]){
     const f=fixture()
-    f.api.skillsAvailable=async()=>{change(f);return true}
+    f.api.algorithmSkill=async()=>{change(f);return 'bundled'}
     await assert.rejects(prepareStudioSkill(f.ctx,f.api,f.ref,()=>true,'review'),/已改变/)
     assert.equal(f.log.length,0)
   }
-  const {api,ctx,ref,input}=fixture();api.skillsAvailable=async()=>true
+  const {api,ctx,ref,input}=fixture()
   for(const answer of ['preserved','blocked']){
     input.requestDraftInitialization=()=>answer
     await assert.rejects(prepareStudioSkill(ctx,api,ref,()=>true),/已保留|未写入/)

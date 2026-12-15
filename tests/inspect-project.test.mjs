@@ -206,7 +206,7 @@ class Estimator(nn.Module):
     assert.deepEqual(await readdir(folder),['net.py'])
   }
   assert.equal(projects.size,3);assert.equal(new Set(requests.map(r=>r.revision)).size,3)
-  assert.deepEqual(skills.map(s=>s.name).sort(),['algorithm-development','dlstudio-algorithm-development','dlstudio-model-graph'])
+  assert.deepEqual(skills.map(s=>s.name).sort(),['algorithm-development','dlstudio-model-graph'])
 })
 
 test('rejects project, linked and WindowsApps interpreters, invalid IDs and passthrough sandboxes', async t => {

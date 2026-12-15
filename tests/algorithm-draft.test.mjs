@@ -24,22 +24,23 @@ function fixture(){
   return {catalog,remote,state,ref,commands,writes,prepare:kind=>prepareStudioSkill(ctx,api,ref,()=>true,kind)}
 }
 
-test('随包 v1 初始化与规范检查只核对当前会话，重复准备不追加，不提交',async()=>{
-  for(const [kind,prompt] of [['create',studioSkillPrompt],['audit',studioAuditPrompt]]){
+test('三种草稿均使用同一随包短命令，重复准备不追加，不提交',async()=>{
+  for(const [kind,prompt] of [['create',studioSkillPrompt],['audit',studioAuditPrompt],['review',studioReviewPrompt]]){
     const f=fixture()
     f.catalog.skills[0].path=path.replaceAll('/','\\').toLowerCase()
     await f.prepare(kind)
     await f.prepare(kind)
     assert.deepEqual(f.commands,Array(2).fill(['A','/dlstudio {"action":"algorithmSkill"}']))
     assert.deepEqual(f.writes,[{prompt,whenDraftExists:'keep'}])
-    assert.match(prompt,/^\/algorithm-development .*实验项目标准 v1/)
-    assert.ok(prompt.includes('实验项目.json'))
+    assert.match(prompt,/^\/algorithm-development /)
+    assert.equal(prompt.split('/algorithm-development').length,2)
+    assert.ok(prompt.length<180)
   }
-  for(const text of ['当前项目','只读','纯数据仓库','消费项目','改造建议','受影响的实验','验证与回退','不写文件','不运行项目','不读样本或权重','单独'])assert.ok(studioAuditPrompt.includes(text),text)
+  for(const text of ['当前项目','只读','纯数据目录','改造建议','实验版本','总结模板','不写文件','不运行项目','不读样本或权重'])assert.ok(studioAuditPrompt.includes(text),text)
 })
 
-test('同名覆盖、来源缺失、旧宿主或查询异常不写入 v1 指令，不透出路径，分工检查仍可单独使用',async()=>{
-  for(const kind of ['create','audit'])for(const [patch,error] of [
+test('同名覆盖、来源缺失、旧宿主或查询异常时所有快捷入口均保留草稿，不透出路径',async()=>{
+  for(const kind of ['create','audit','review'])for(const [patch,error] of [
     [f=>{f.catalog.skills=[{name,path:'/private/project/SKILL.md'}]},/同名/],
     [f=>{f.catalog.skills=[{name}]},/技能预览/],
     [f=>{f.catalog.bundle={version:1}},/技能预览/],
@@ -50,8 +51,6 @@ test('同名覆盖、来源缺失、旧宿主或查询异常不写入 v1 指令�
     const f=fixture();patch(f)
     await assert.rejects(f.prepare(kind),e=>error.test(e.message)&&!/private|SKILL.md|package/.test(e.message))
     assert.deepEqual(f.writes,[])
-    await f.prepare('review')
-    assert.deepEqual(f.writes,[{prompt:studioReviewPrompt,whenDraftExists:'keep'}])
   }
   const f=fixture();f.catalog.skills=[]
   await assert.rejects(f.prepare('audit'),/没有可用/)
@@ -60,19 +59,15 @@ test('同名覆盖、来源缺失、旧宿主或查询异常不写入 v1 指令�
   assert.deepEqual(f.writes,[])
 })
 
-test('预设个人版占用主名时，只用路径核实过的随包专用入口，不覆盖已有草稿',async()=>{
-  for(const kind of ['create','audit']){
+test('同名技能未解析到随包文件时不回退到其他命令，恢复来源后正常重试',async()=>{
+  for(const kind of ['create','audit','review']){
     const f=fixture()
-    f.catalog.skills=[{name,path:'/user/old'},{name:'dlstudio-algorithm-development',path}]
-    assert.equal(await f.prepare(kind),'alias')
-    assert.equal(await f.prepare(kind),'alias')
-    assert.match(f.state.draft,/^\/dlstudio-algorithm-development /)
-    f.catalog.skills[0].path=path
-    await assert.rejects(f.prepare(kind),/已保留/)
-    assert.equal(f.writes.length,1)
-    f.state.draft=''
-    f.catalog.skills[0].path=f.catalog.skills[1].path='/user/old'
+    f.catalog.skills=[{name,path:'/user/old'},{name:'other',path}]
     await assert.rejects(f.prepare(kind),/同名/)
+    assert.equal(f.writes.length,0)
+    f.catalog.skills[0].path=path
+    assert.equal(await f.prepare(kind),true)
+    assert.match(f.state.draft,/^\/algorithm-development /)
     assert.equal(f.writes.length,1)
   }
 })

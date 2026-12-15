@@ -13,7 +13,7 @@ import { experimentFiles } from './experiment-files.js'
 import { localProfiles } from './experiment-mapping.js'
 import { checkExperiment, experimentPlan, experimentSpec } from './experiment-forward.js'
 import { validateStudioInputs } from '../core/input-spec.js'
-import { algorithmSkill, studioAlgorithmSkill } from './bundled-skills.js'
+import { algorithmSkill } from './bundled-skills.js'
 import { registerGraphSkill, studioRevision, exportGraph, measuredCalls } from './graph-skill.js'
 import { drawingHint, drawingFor } from './canvas.js'
 import { clearMeasurement, linkMeasurement } from './analysis-measurement.js'
@@ -657,7 +657,6 @@ export function apply(ctx) {
     }finally{if(state.skillScan===pending)state.skillScan=null}
   }
   ctx.skills.register(algorithmSkill)
-  ctx.skills.register(studioAlgorithmSkill)
   registerGraphSkill(ctx,bind,skillScan)
   ctx.tools.register({
     name:'dlstudio_project', host:'independent', description:'只读列出本地 Python 模型入口或 Git 工作树。仅读取用户要求检查的当前会话工作区，不导入项目代码。',

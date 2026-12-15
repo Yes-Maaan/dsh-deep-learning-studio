@@ -305,19 +305,14 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
         }
         const expected=pathKey(bundled.path)
         if(!expected)return 'unknown'
-        function source(name){
-          const rows=result.value.skills.filter(item=>item?.name===name)
-          if(!rows.length)return 'missing'
-          const actual=rows.length===1&&pathKey(rows[0].path)
-          if(!actual)return 'unknown'
-          return actual===expected?'bundled':'conflict'
-        }
-        const regular=source('algorithm-development')
-        if(regular==='bundled')return regular
-        return source('dlstudio-algorithm-development')==='bundled'?'alias':regular
+        const rows=result.value.skills.filter(item=>item?.name==='algorithm-development')
+        if(!rows.length)return 'missing'
+        const actual=rows.length===1&&pathKey(rows[0].path)
+        if(!actual)return 'unknown'
+        return actual===expected?'bundled':'conflict'
       }catch{return 'unknown'}
     },
-    async skillsAvailable(name='algorithm-development'){
+    async skillsAvailable(name){
       signal.throwIfAborted()
       const result=await remote.skills.list({sessionId:session},signal)
       signal.throwIfAborted()

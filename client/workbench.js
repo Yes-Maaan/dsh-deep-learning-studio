@@ -482,10 +482,10 @@ function createWorkbench(React, api) {
       if(!platform?.active||preparing.current||busy||forwardBusy)return
       preparing.current=true;draft({text:'正在检查目标会话的技能…'})
       try {
-        const route=await api.prepareSkill(kind)
-        draft({alias:route==='alias',text:kind==='create'?'已用随包技能准备标准 v1 初始化草稿。请补充目标后手动发送。写入项目分工规则需另行批准。':
-          kind==='audit'?'已用随包技能准备标准 v1 只读检查草稿。请在当前对话手动发送，改造需另行批准。':
-          '已按当前会话的技能准备分工检查草稿，未核验随包版本。请核对后手动发送，写入前另行批准。'})
+        await api.prepareSkill(kind)
+        draft({text:kind==='create'?'已准备 /algorithm-development 初始化草稿。请补充目标后手动发送。写入项目指令需另行批准。':
+          kind==='audit'?'已准备只读检查草稿。请在当前对话核对并发送，改造需另行批准。':
+          '已准备分工检查草稿。请核对后手动发送，写入前另行批准。'})
         api.revealConversation?.()
       }
       catch(e){draft(studioSkillRetry(kind,e.message || '技能草稿尚未就绪。'))}
@@ -538,14 +538,13 @@ function createWorkbench(React, api) {
       div('tools',btn('切换工作区',api.goHome,{disabled:!!busy}),
         btn('全屏', () => execute('全屏', () => document.fullscreenElement === root.current ? document.exitFullscreen() : root.current.requestFullscreen())))),
       (created||skill)&&div('project-created',created&&h('strong',null,created.git?t('项目已创建 · Git 已初始化'):t('项目已创建 · Git 尚未初始化')),' ',(created?.warnings||[]).join(' '),' ',h('span',{role:'status'},t(skill.text)),
-        skill.alias&&h('span',null,t('当前会话的主名称未指向随包版，草稿使用已核验的 /dlstudio-algorithm-development。')),
         skill.retry&&btn(skill.label,()=>prepare(skill.retry),{disabled:preparing.current||!!busy||forwardBusy}),
         btn('关闭提示',()=>{showCreated(null);draft(null)},{disabled:preparing.current})),
       div('project-nav',connected && btn('项目模型',()=>projectMode(true),{'aria-pressed':project}),
         btn('推理诊断',()=>projectMode(false),{'aria-pressed':!project,disabled:forwardBusy}),
         btn('历史', () => history ? list(null) : execute('正在读取历史', async () => list(await api.list())), { disabled: !connected || !!busy || forwardBusy, 'aria-pressed': !!history }),
         connected&&platform&&!created&&btn('检查项目规范',()=>prepare('audit'),{disabled:preparing.current||!!busy||forwardBusy,
-          title:t('按实验项目标准 v1 只读检查整个项目并给出改造建议。仅准备草稿，由你手动发送。')}),
+          title:t('按已有项目及实验版本规则检查缺项。仅准备草稿，也可在普通会话调用 /algorithm-development。')}),
         connected&&platform&&!created&&btn('检查项目分工',()=>prepare('review'),{disabled:preparing.current||!!busy||forwardBusy,
           title:t('仅准备 /algorithm-development 检查草稿。由你发送，写入项目指令需另行批准。')}),
         !project && h('span',{className:'dls-divider'}),

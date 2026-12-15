@@ -65,6 +65,11 @@ test('新建独立 main 仓库，生成非空的源码、诊断配置、冒烟�
   assert.ok(!existsSync(path.join(target, '.git/hooks')))
   assert.ok(!existsSync(path.join(target,'AGENTS.md')))
   assert.match(read('README.md'),/algorithm-development.*另行获得本人批准/)
+  const template='报告/实验/模板/实验总结模板.md'
+  assert.equal(read(template),readFileSync('plugin/skills/algorithm-development/templates/实验总结模板.md','utf8'))
+  assert.ok(read('README.md').includes(template))
+  assert.ok(read('报告/实验/说明.md').includes('模板/实验总结模板.md'))
+  assert.ok(!read(template).includes('algorithm-development'))
   assert.match(read('实验资料/说明.md'),/Git 仅在本地.*冻结/s)
   assert.match(read('实验资料/说明.md'),/轻量结构化.*完整日志.*远端.*另行批准/)
   assert.match(read('基线/登记.md'),/通过评价.*明确获批晋升.*最小加载配置.*SHA-256.*严格加载.*不覆盖.*不纳入 Git/)
@@ -91,7 +96,11 @@ test('新建独立 main 仓库，生成非空的源码、诊断配置、冒烟�
   assert.deepEqual(report.arms,[])
   assert.deepEqual(report.profiles,index.profiles)
   await assert.rejects(createStudioProject({}, { ...binding, root: path.join(target, 'src') }, 'nested'), /仓库/)
+  const customized='自定义 v2，仅做评价，按既有协议用明细表。'
+  writeFileSync(path.join(target,template),customized)
   await assert.rejects(createStudioProject({}, binding, name), /同名/)
+  assert.equal(read(template),customized)
+  assert.match(readFileSync('plugin/skills/algorithm-development/templates/实验总结模板.md','utf8'), /训练损失曲线/)
 })
 
 test('拒绝无效名称、只读与未知权限、过期或取消的会话', async t => {

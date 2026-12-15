@@ -8,7 +8,7 @@
 
 在 **DeepSeek Harness** 里打开 Python 项目，直接从源码看模型结构。选中一路输入，就能沿着高亮连线追踪张量，跳回对应的 `forward` 调用。
 
-本地开发版随包提供 `algorithm-development`，可用 `/dlstudio-algorithm-development` 直接调用。新建项目可从[实验项目标准 v1](plugin/skills/algorithm-development/references/standard.md)起步。已有项目点 **检查项目规范**，手动发送只读检查草稿，先核对训练实际使用的数据、模型、损失和优化器，再决定改造范围。详见[初始化与改造](GUIDE.md#用随包技能整理实验)。
+插件启用后，在普通项目会话输入 `/algorithm-development` 即可初始化或检查已有工程。新项目附带[可编辑的实验总结模板](plugin/skills/algorithm-development/templates/实验总结模板.md)，默认用图展示损失与主要结果。后续会话按项目及实验版本自己的规则工作。详见[初始化与改造](GUIDE.md#用随包技能整理实验)。
 
 [安装](#安装) · [跟着示例看模型](#跟着示例看模型) · [异常回放](#异常回放) · [完整指南](GUIDE.md) · [示例项目](examples/README.md)
 

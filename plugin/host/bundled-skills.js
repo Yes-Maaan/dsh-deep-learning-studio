@@ -15,10 +15,4 @@ function bundledSkill(name) {
 }
 
 export const algorithmSkill = bundledSkill('algorithm-development')
-// Desktop presets can resolve local skills before host registrations. Keep an
-// explicit, verifiable route to the same resource without changing the preset.
-export const studioAlgorithmSkill = {
-  ...algorithmSkill, name: 'dlstudio-algorithm-development',
-  description: '工作台随包的 algorithm-development。按实验项目标准 v1 初始化、只读检查或改造项目时使用，尤其适用于同名个人技能优先的会话。',
-}
 export const graphSkill = bundledSkill('dlstudio-model-graph')
