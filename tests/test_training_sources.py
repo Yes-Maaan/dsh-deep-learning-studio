@@ -1,0 +1,157 @@
+"""Static training-source CLI tests. No framework, model or config imports."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / 'plugin/python/studio_training.py'
+PREFIX = b'DLSTUDIO_TRAINING_V1 '
+
+
+class TrainingSources(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def write(self, file, text):
+        path = self.root / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def scan(self, targets=(), *, root=None, partial=False, error=False):
+        root = root or self.root
+        token = base64.urlsafe_b64encode(json.dumps(targets).encode()).rstrip(b'=').decode()
+        proc = subprocess.run([sys.executable, '-I', '-B', '-S', str(SCRIPT), '--project', str(root), '--targets', token],
+                              cwd=self.root, capture_output=True, timeout=12)
+        self.assertEqual(proc.returncode, int(error), proc.stderr)
+        self.assertEqual(proc.stderr, b'')
+        self.assertLessEqual(len(proc.stdout), 256 << 10)
+        line, = proc.stdout.splitlines()
+        self.assertTrue(line.startswith(PREFIX))
+        self.assertNotIn(b'secret', line.lower())
+        data = json.loads(line[len(PREFIX):])
+        self.assertEqual(data['partial'], partial or error, data)
+        self.assertLessEqual(len(data['sites']), 96)
+        for row in data['sites']:
+            self.assertEqual(set(row), {'kind', 'role', 'name', 'file', 'line', 'sha256', 'details'})
+            self.assertEqual(hashlib.sha256((root / row['file']).read_bytes()).hexdigest(), row['sha256'])
+            self.assertLessEqual(len(row['details']), 12)
+            for detail in row['details']:
+                self.assertTrue(all(type(detail[k]) is str for k in ('label', 'value')))
+        return data['sites']
+
+    def test_aliases_groups_loss_and_step(self):
+        self.write('train.py', '''from torch import nn as n, optim as op
+from torch.nn.functional import cross_entropy as ce
+from torch.optim.lr_scheduler import StepLR as Decay
+class MyLoss(n.Module):
+    def __init__(self): self.primary = n.L1Loss(reduction='sum')
+    def forward(self, x, y): return self.primary(x, y) + ce(x, y, reduction='mean')
+def train():
+    criterion = MyLoss()
+    groups = [{'params': a, 'lr': .01}, dict(params=b, weight_decay=1e-5)]
+    opt = op.AdamW(groups, lr=.002, betas=(.9,.98))
+    schedule = Decay(opt, 3, gamma=.1)
+    for epoch in range(10):
+        for batch in loader:
+            score = criterion(pred, truth)
+            opt.step()
+        schedule.step()
+''')
+        rows = self.scan()
+        results = {(r['name'], r['role']): {p['label']: p['value'] for p in r['details']} for r in rows}
+        self.assertEqual(results['MyLoss', 'call'], {'输出': 'pred', '目标': 'truth'})
+        self.assertEqual(results['torch.nn.L1Loss', 'construct']['reduction'], 'sum')
+        self.assertIn(('torch.nn.L1Loss', 'call'), results)
+        self.assertEqual(results['torch.nn.functional.cross_entropy', 'call']['reduction'], 'mean')
+        self.assertEqual(results['torch.optim.AdamW', 'construct']['组 1 lr'], '0.01')
+        self.assertEqual(results['torch.optim.AdamW', 'construct']['参数组'], '2')
+        self.assertEqual(results['torch.optim.AdamW', 'call']['所在循环'], 'batch')
+        self.assertEqual(results['torch.optim.lr_scheduler.StepLR', 'construct']['step_size'], '3')
+        self.assertEqual(results['torch.optim.lr_scheduler.StepLR', 'call']['所在循环'], 'epoch')
+
+    def test_targets_and_qualified_names(self):
+        self.write('pkg/impl.py', 'class Formula:\n    def measure(x,y): return x-y\n')
+        self.write('other.py', 'class Formula:\n    def measure(x,y): return x+y\n')
+        self.write('pkg/train.py', 'from .impl import Formula as Alias\nAlias.measure(x,y)\n')
+        ref = dict(kind='loss', file='pkg/impl.py', symbol='Formula.measure')
+        self.assertEqual(self.scan(), [])
+        rows = self.scan([ref, ref])
+        self.assertEqual([(s['file'], s['line'], s['name'], s['role']) for s in rows], [
+            ('pkg/impl.py', 2, 'Formula.measure', 'definition'), ('pkg/train.py', 2, 'Formula.measure', 'call')])
+        self.assertEqual(self.scan([dict(ref, file='missing.py')], partial=True), [])
+        self.assertEqual(self.scan([ref, dict(ref, kind='scheduler')], partial=True), [])
+        for invalid in ([dict(ref, file='../impl.py')], [ref] * 33, [dict(ref, symbol='load()')]):
+            self.assertEqual(self.scan(invalid, error=True), [])
+
+    def test_no_import_no_literals_no_private_identifiers(self):
+        self.write('train.py', '''from pathlib import Path
+Path('marker').touch()
+import torch.nn.functional as F
+def custom_loss(x, y): return F.mse_loss(x, y, reduction='SECRET_VALUE', weight=secret_key)
+class SecretLoss: pass
+score = custom_loss(secret_target, '/secret/sample.pt')
+''')
+        self.write('secrets.py', 'class DangerLoss: pass')
+        before = set(self.root.iterdir())
+        rows = self.scan()
+        self.assertEqual(len(rows), 3)
+        self.assertFalse(rows[-1]['details'])
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_branches_and_non_training_methods(self):
+        self.write('train.py', '''from torch.optim import SGD, Adam as A
+from diffusers import DDPMScheduler
+if use_sgd: opt = SGD(params, 0.01)
+else: opt = A(params)
+opt.step()
+scheduler = DDPMScheduler()
+scheduler.step(noise, t, x)
+model.step()
+model.loss(x, y)
+''')
+        self.assertEqual([(s['name'], s['role']) for s in self.scan()],
+                         [('torch.optim.SGD', 'construct'), ('torch.optim.Adam', 'construct')])
+
+    def test_explicit_training_parameters_and_alias_shadowing(self):
+        self.write('train.py', '''import torch.optim as optim
+from torch.nn import MSELoss as Metric
+def train(criterion, optimizer, lr_scheduler):
+    criterion(pred, labels)
+    optimizer.step()
+    lr_scheduler.step()
+def inference(optim, Metric, scheduler):
+    optim.Adam(x)
+    Metric(x)
+    scheduler.step(x, t, model)
+''')
+        self.assertEqual([s['name'] for s in self.scan()], ['criterion', 'optimizer', 'lr_scheduler'])
+
+    def test_ignored_sources_and_budgets(self):
+        text = 'class HiddenLoss: pass\n'
+        for folder in ('data', 'vendor', '.hidden', 'runs', 'node_modules', 'weights'):
+            self.write(folder + '/ignored.py', text)
+        os.link(self.write('linked.py', text), self.root / 'duplicate.py')
+        self.write('big.py', text + '#' * (1 << 20))
+        self.write('broken.py', 'invalid SECRET_VALUE')
+        self.assertEqual(self.scan([dict(kind='loss', file='vendor/ignored.py', symbol='HiddenLoss')], partial=True), [])
+        self.write('many.py', 'import torch\n' + 'torch.optim.SGD(params, lr=0.1)\n' * 120)
+        self.assertEqual(len(self.scan(partial=True)), 96)
+
+    def test_migration_fixture_without_targets(self):
+        rows = self.scan(root=ROOT / 'plugin/skills/algorithm-development/examples/migration')
+        self.assertTrue({('Objective', 'construct'), ('Objective', 'definition'), ('torch.optim.SGD', 'construct')}
+                        <= {(r['name'], r['role']) for r in rows if r['file'] == 'legacy.py'})
+
+
+if __name__ == '__main__':
+    unittest.main()

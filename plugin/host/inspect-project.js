@@ -5,6 +5,7 @@ import { check, digest, Notice } from './storage.js'
 import { localProfiles, mappedCatalog } from './experiment-mapping.js'
 
 const scanner = fileURLToPath(new URL('../python/studio_static.py', import.meta.url))
+const trainingScanner = fileURLToPath(new URL('../python/studio_training.py', import.meta.url))
 const pythonName = /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i
 const noPython = '请选择可信的项目外 Python 解释器绝对路径，避开链接和 WindowsApps。'
 const invalidScan = '静态分析失败，请检查解释器、源码及扫描范围。'
@@ -117,6 +118,22 @@ export async function scanStudioProject(ctx, binding, { python = '', model = '' 
     check(!limited.aborted, '静态分析超时，请缩小项目范围。')
     throw error instanceof Notice ? error : new Notice(invalidScan)
   }
+}
+
+// Uses the interpreter selected for static analysis. The script receives
+// identifiers only, without configuration values or executable expressions.
+export async function scanTrainingSources(ctx, binding, targets, signal) {
+  const python = binding.state.structurePython
+  const exe = await executable(ctx, binding.root, python ? [python] : ['python', 'python3'], pythonName, signal)
+  check(exe && !/\.asar[\\/]/i.test(trainingScanner) && !path.relative(await realpath(trainingScanner), trainingScanner), invalidScan)
+  const token = Buffer.from(JSON.stringify(targets)).toString('base64url')
+  const argv = [exe, '-I', '-B', '-S', trainingScanner, '--project', binding.root, '--targets', token]
+  const { code, text } = await collect(ctx, binding, argv, signal, 256 * 1024 + 64, {})
+  const match = /^DLSTUDIO_TRAINING_V1 ([^\r\n]+)\r?\n?$/.exec(text)
+  check(code === 0 && match, invalidScan)
+  const result = JSON.parse(match[1])
+  check(Array.isArray(result?.sites) && result.sites.length <= 96 && typeof result.partial === 'boolean', invalidScan)
+  return result
 }
 
 function worktrees(text, root) {

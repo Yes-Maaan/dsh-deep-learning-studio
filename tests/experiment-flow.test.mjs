@@ -13,6 +13,9 @@ import {parseExperiment} from '../plugin/host/experiment-parser.js'
 import {checkExperimentForm} from '../plugin/host/experiment-forward.js'
 import {studioExperimentSettings} from '../client/experiment-client.mjs'
 import {resolveStudioDraft,studioInputBytes} from '../plugin/core/input-spec.js'
+import {studioTrainingContext} from '../client/project.mjs'
+import {studioBridge} from '../client/bridge.mjs'
+import {trainingCodeRows} from '../client/training.mjs'
 
 const python=process.env.DLSTUDIO_DEBUG_PYTHON
 const source=`from torch import nn
@@ -84,7 +87,7 @@ test('自带的两种实验配置与真实静态入口和客户端表单一致�
 
 // Only the temporary repository and its toy model are run. The adapter counts
 // real Python --run launches, including any accidental launch during reuse.
-async function fixture(t,{mapped=false,modelSource=source,firstConfig=config(5)}={}){
+async function fixture(t,{mapped=false,modelSource=source,firstConfig=config(5),index}={}){
   const temp=await realpath(tmpdir()),root=await mkdtemp(path.join(temp,'studio-experiment-'))
   let command,dispose,runs=0,beforeRun
   t.after(async()=>{
@@ -110,6 +113,10 @@ async function fixture(t,{mapped=false,modelSource=source,firstConfig=config(5)}
     await writeFile(path.join(root,b),config(7))
   }
   git('init','-q','-b','main')
+  if(index){
+    await writeFile(path.join(root,'实验项目.json'),JSON.stringify(index))
+    git('add','实验项目.json')
+  }
   git('add','sample.py','configs')
   git('commit','-qm','initial')
   const head=git('rev-parse','HEAD')
@@ -212,6 +219,93 @@ async function fixture(t,{mapped=false,modelSource=source,firstConfig=config(5)}
   }
   return {client,head,root,setWidth,setEnvCount,get runs(){return runs},intercept(fn){beforeRun=fn}}
 }
+
+test('训练圆卡核对三类选项并定位模型清单外的项目代码，不执行项目，不允许跨会话或过期读取',{skip:!python,timeout:60000},async t=>{
+  const index={schema_version:1,project_id:'demo',components:[
+    {kind:'model',id:'net',name:'网络',entry:{file:'sample.py',symbol:'build_model'},slots:[{constructor:'Projection.__init__'}]},
+    {kind:'loss',id:'score',name:'主损失',entry:{file:'objective.py',symbol:'score'},terms:[{output:'pred',target:'truth',weight:0.4,reduction:'mean'}]},
+    {kind:'optimizer',id:'adam',name:'AdamW',entry:{external:'torch.optim.AdamW'},params_from:{lr:'lr'}},
+    {kind:'scheduler',id:'decay',name:'StepLR',entry:{external:'torch.optim.lr_scheduler.StepLR'}}
+  ],profiles:[{id:'main',config:a,select:{model:'net',loss:'score',optimizer:'adam',scheduler:'decay'}}],experiments:[]}
+  const firstConfig=JSON.stringify({...JSON.parse(config(5)),lr:0.003})
+  const repo=await fixture(t,{index,firstConfig})
+  const objective='def score(pred, truth):\n    return (pred - truth).abs().mean()\n'
+  const train=`from torch.optim import AdamW as Optim
+from torch.optim.lr_scheduler import StepLR
+from objective import score
+raise AssertionError('must never execute')
+opt = Optim(net.parameters(), lr=lr, weight_decay=0.01)
+schedule = StepLR(opt, 3)
+loss = score(pred, truth)
+schedule.step()
+`
+  await writeFile(path.join(repo.root,'objective.py'),objective)
+  await writeFile(path.join(repo.root,'train.py'),train)
+  const {send,graph}=await repo.client('inspect','read-only')
+  const plan=await send('experimentPlan',{head:repo.head,model:graph.id,file:a,mode:'original'})
+  const target={model:graph.id,revision:graph.revision},query={...target,experiment:plan.experiment}
+  const unbound=studioTrainingContext(graph,{plan},null)
+  assert.equal(unbound.experiment,null)
+  assert.equal(studioTrainingContext(graph,{...plan,runId:'old'},{runId:'new'}).experiment,null)
+  const current=studioTrainingContext(graph,{...plan,runId:'active'},{runId:'active'})
+  const remote={commands:{async execute(id,line){
+    assert.equal(id,'inspect')
+    const {action,root,...body}=JSON.parse(line.slice('/dlstudio '.length))
+    assert.equal(root,repo.root)
+    return {ok:true,value:{result:{kind:'success',text:JSON.stringify(await send(action,body))}}}
+  }},workspaceFiles:{async readBytes(id,file){
+    assert.ok(['objective.py','train.py'].includes(file))
+    const data=await readFile(path.join(repo.root,file))
+    return {ok:true,value:{data,bytes:data.length,eof:true,version:'1'}}
+  }}}
+  const api=studioBridge({get:()=>remote},{sessionId:'inspect',workspace:repo.root},t.signal,s=>s)
+  const declarations=await api.trainingCards(unbound)
+  assert.ok(declarations.items.some(i=>i.source==='index'&&i.kind==='loss'))
+  assert.ok(!declarations.items.some(i=>i.source==='config'))
+  const cards=await api.trainingCards(current)
+  const selected=cards.items.filter(i=>i.source==='config')
+  assert.deepEqual(selected.map(i=>i.kind),['loss','optimizer','scheduler'],JSON.stringify(cards))
+  assert.match(JSON.stringify(selected[0].details),/pred.*truth.*0\.4/)
+  assert.match(JSON.stringify(selected[1].details),/0\.003/)
+  assert.doesNotMatch(JSON.stringify(cards),/private-marker|never execute|net\.parameters\(/)
+  for(const [i,role,line,text] of [[0,'definition',1,'def score'],[1,'construct',5,'Optim('],[2,'call',8,'schedule.step']]){
+    const site=selected[i].sites.find(s=>s.role===role)
+    assert.equal(site?.line,line,JSON.stringify(selected[i]))
+    const doc=await api.trainingSource(current,cards.snapshot,site)
+    const hit=trainingCodeRows(doc,site).find(r=>r.target)
+    assert.ok(hit.parts.map(p=>p.text).join('').includes(text))
+  }
+  const site=selected[0].sites[0].id,location={...target,site,snapshot:cards.snapshot}
+  assert.equal(graph.files['objective.py'],undefined)
+  await send('inspectFile',{model:graph.id,file:'objective.py',sha256:hash(objective)},'error')
+  await send('trainingSource',{...location,snapshot:declarations.snapshot},'error')
+  await send('trainingSource',{...location,site:'../sample.py'},'error')
+  const other=await repo.client('other','read-only')
+  await other.send('trainingSource',{...location,revision:other.graph.revision},'error')
+  await writeFile(path.join(repo.root,'objective.py'),'# moved\n'+objective)
+  await send('trainingSource',location,'error')
+  await writeFile(path.join(repo.root,'objective.py'),objective)
+  await writeFile(path.join(repo.root,'实验项目.json'),'{}')
+  await send('trainingSource',location,'error')
+  const refreshed=await send('trainingCards',query)
+  assert.match(refreshed.warnings.join(' '),/索引/)
+  await repo.setWidth(7)
+  await send('trainingCards',query,'error')
+  assert.equal(repo.runs,0)
+})
+
+test('无索引且未选实验配置也有只读源码候选，刷新后拒绝旧位置',{skip:!python},async t=>{
+  const repo=await fixture(t)
+  await writeFile(path.join(repo.root,'train.py'),'from torch.optim import SGD\nopt = SGD(params, 0.05)\n')
+  const {graph,send}=await repo.client('legacy','read-only')
+  const target={model:graph.id,revision:graph.revision}
+  const result=await send('trainingCards',{...target,experiment:null})
+  assert.deepEqual(result.items.map(i=>[i.kind,i.name,i.source]),[['optimizer','torch.optim.SGD','code']])
+  assert.equal(result.items[0].sites[0].line,2)
+  await send('experimentPlan',{head:repo.head,model:graph.id,file:a,mode:'original'})
+  await send('trainingSource',{...target,snapshot:result.snapshot,site:'0'},'error')
+  assert.equal(repo.runs,0)
+})
 
 test('768×768 四路原尺寸实验只运行一次，261 MiB 输入和转置大输出可核验、绘图及跨会话复用',{skip:!python,timeout:120000},async t=>{
   const modelSource=`from torch import nn, Tensor

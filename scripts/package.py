@@ -19,6 +19,7 @@ names = (
     'host/process.js', 'host/debug-process.js', 'host/debug-session.js', 'host/inspect-project.js', 'host/python-environments.js',
     'host/scaffold.js', 'host/experiments.js', 'host/analysis-measurement.js', 'host/project-index.js', 'host/project-reuse.js',
     'host/experiment-files.js', 'host/experiment-parser.js', 'host/experiment-settings.js', 'host/experiment-forward.js', 'host/experiment-mapping.js',
+    'host/training-cards.js', 'host/training-declarations.js', 'python/studio_training.py',
     'host/graph-skill.js', 'host/bundled-skills.js', 'host/atlas.js', 'host/atlas-sections.js', 'core/atlas-layout.js',
     'host/canvas.js', 'host/legacy.js', 'core/overview.js', 'python/studio_recommend.py',
     'core/shape-flow.js', 'core/input-spec.js', 'python/studio_signature.py', 'python/studio_quick.py',

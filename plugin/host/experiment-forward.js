@@ -55,6 +55,15 @@ function resolveSettings(binding,graph,source,mode,preview){
     ...experimentMeta(doc),...(mapping?{mapped:true,presetFields:mapping.variant.fields}:{})}
 }
 
+// Read training metadata separately. It must never become constructor arguments
+// or extend the source manifest used to authorize a forward.
+export async function trainingExperiment(ctx,binding,graph,ref,signal){
+  const source=await checkExperiment(ctx,binding,ref,signal)
+  const plan=resolveSettings(binding,graph,source,ref.mode)
+  check(plan.model===graph.id,targetChanged)
+  return source.doc??parseExperiment(source.file,source.text)
+}
+
 export async function experimentPlan(ctx,binding,graph,body,signal){
   check(typeof body.mode==='string'&&Object.hasOwn(scales,body.mode),'请选择实验原始尺寸或轻量验证尺寸。')
   check(body.model===graph.id,targetChanged)

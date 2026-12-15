@@ -89,6 +89,15 @@ export function studioReplayOverview(record,ix){
   return {graph:{id:record.runId,revision:record.runId,name:nodes[0].type,nodes,edges:record.edges},flow}
 }
 
+// A form in progress, a previous selection or a historical replay is not
+// evidence of which experiment produced the current view.
+export function studioTrainingContext(graph,round,record){
+  if(!graph?.id||!graph.revision)return null
+  const runId=record?.runId||''
+  const experiment=runId&&runId===round.runId?round.experiment??null:null
+  return {model:graph.id,revision:graph.revision,experiment,runId}
+}
+
 export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) {
   const {createElement:h,useState:state,useEffect:effect,useRef:ref}=React
   const {t}=api
@@ -120,7 +129,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       error&&h('span',{role:'alert'},error))
   }
 
-  function SourceGraph({view,visible,setReference,shapes,topic,onTopic,debug,withMeasurement}) {
+  function SourceGraph({view,visible,setReference,shapes,topic,onTopic,debug,withMeasurement,training}) {
     const {ix,record,graph}=view
     const [active,setActive]=state(graph.nodes[0].id),[source,code]=state(false)
     const [sourceLocation,setSourceLocation]=state(null)
@@ -165,7 +174,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       h('div',{className:'dls-panes',style:{'--dls-left':width+'px'}},
         tree && h(Tree,{ix,current:m,select:pick,scopeId:detail?scopeId:overviewScope}),tree && h(Resize,{side:'left',set:resize}),
         div('center',h('div',{className:'dls-model-stage',hidden:source},
-          detail?h(api.panelBoundary,{key:'detail'},h(Architecture,{record,ix,shapes,topic,debug,topicStep:trail.steps.get(graph.drawing?.topics?.[topic-1]),initialScope:entryScope,selected:active,select,active:visible&&!source,locateToken:locate,
+          detail?h(api.panelBoundary,{key:'detail'},h(Architecture,{record,ix,shapes,topic,debug,training,topicStep:trail.steps.get(graph.drawing?.topics?.[topic-1]),initialScope:entryScope,selected:active,select,active:visible&&!source,locateToken:locate,
             onScope:setScopeId,onSource:()=>showSource()})):
             h(api.panelBoundary,{key:'summary'},h(Overview,{graph,shapes,topic,onTopic,trail,display:graph.drawing,selected:active,
               active:visible&&!source,scopeId:overviewScope,onScope:openGroup,select,onDetail:showDetail,onSource:showSource}))),
@@ -228,6 +237,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
     const plan=round.plan,entry=graph?.nodes[0]?.signature?.entry
     const needsConfig=studioNeedsExperiment(catalog,graph,plan)
     const showingRun=!!(measured&&observed&&!choosing&&!preparing)
+    const training=studioTrainingContext(graph,round,observed)
     const binding=round.runId?round.requestId:null
     const revoke=React.useCallback(id=>{
       const key=token.current
@@ -608,7 +618,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         candidate&&!candidate.legacy&&!needsConfig&&btn(reviewInputs?'收起表单':'核对当前表单',()=>review(!reviewInputs),{disabled,'aria-expanded':reviewInputs}),
         !routes&&btn('重新运行前向',()=>route('forward'),{disabled}),!routes&&sourceAction))
     return h('section',{className:'dls-project-models',hidden:!visible,
-      onKeyDownCapture:e=>{if(visible&&modelPane&&enabled&&!showingRun&&!e.target?.closest?.('.dls-review-dialog'))studioDebugKey(e,debug)}},
+      onKeyDownCapture:e=>{if(visible&&modelPane&&enabled&&!showingRun&&!e.target?.closest?.('.dls-review-dialog,.dls-training'))studioDebugKey(e,debug)}},
       div('project-options',
         h('strong',null,t('源码模型')),view?.graph.nodes[0].framework&&note(view.graph.nodes[0].framework),
         !!catalog?.models?.length && h('select',{'aria-label':t('选择模型入口'),value:choice,disabled:busy,
@@ -683,8 +693,8 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         note(error?'检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。':'请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。'),
         div('tools',btn('切换工作区',api.goHome),btn('打开诊断',diagnose))),
       view&&!choosing&&!preparing&&h('div',{hidden:showingRun,className:'dls-result-view'},h(SourceGraph,{key:`graph-${graph.drawing?.id||graph.revision}`,view,visible:visible&&!showingRun,setReference,shapes,topic,onTopic,debug:enabled?debug:null,
-        withMeasurement:!!binding&&graph.drawing?.requestId===binding&&observed?.runId===round.runId})),
-      showingRun&&h(api.panelBoundary,{key:observed.runId},renderMeasured(observed))))
+        training,withMeasurement:!!binding&&graph.drawing?.requestId===binding&&observed?.runId===round.runId})),
+      showingRun&&h(api.panelBoundary,{key:observed.runId},renderMeasured(observed,training))))
   }
 
   return {ProjectModels,DiagramExport}

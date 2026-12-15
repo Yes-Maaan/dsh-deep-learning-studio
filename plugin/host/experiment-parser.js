@@ -4,9 +4,13 @@ function fail(reason, action = '请改用仅含静态数据的 JSON 配置。') 
   throw new Notice(`${reason}。${action}`)
 }
 
-function keyOf(object, key) {
-  if (!/^[\p{L}_][\p{L}\p{N}_-]{0,127}$/u.test(key) ||
-      /^(?:__proto__|constructor|prototype)$/i.test(key)) {
+function keyOf(object, key, index = false) {
+  // Project v1 uses slots[].constructor and bindings like "args.0". Keep
+  // these as literal keys in the read-only index, never in model options.
+  const ordinary=/^[\p{L}_][\p{L}\p{N}_-]{0,127}$/u.test(key)&&!/^(?:__proto__|constructor|prototype)$/i.test(key)
+  const indexKey=index&&(key==='constructor'||key.length<=128&&key.includes('.')&&key.split('.').every(part=>
+    /^[\p{L}\p{N}_-]+$/u.test(part)&&!/^(?:__proto__|constructor|prototype)$/i.test(part)))
+  if (!ordinary&&!indexKey) {
     fail('配置键含危险名称或不支持的字符', '请使用字母或下划线开头的普通字段名。')
   }
   if (Object.hasOwn(object, key)) fail('配置中存在重复键', '请合并同一层的重复字段。')
@@ -23,7 +27,7 @@ function literal(value) {
 
 // Only parse a single quoted token with JSON.parse so duplicate keys remain visible.
 function inline(text, format, depth, count) {
-  const json = format === 'json', yaml = format === 'yaml'
+  const json = format === 'json' || format === 'index', yaml = format === 'yaml'
   let pos = 0
   function space() {
     while (pos < text.length && /[ \t\r\n]/.test(text[pos])) pos++
@@ -77,7 +81,7 @@ function inline(text, format, depth, count) {
           }
           if (!take(format === 'toml' ? '=' : ':')) fail('配置映射缺少键值分隔符')
           if (yaml && bare && !/[ \t]/.test(text[pos])) fail('YAML 行内键值之间缺少空格', '请在冒号后添加空格。')
-          result[keyOf(result, key)] = value(level + 1)
+          result[keyOf(result, key, format === 'index')] = value(level + 1)
         }
         if (take(end)) return result
         if (!take(',')) fail('配置集合缺少逗号或结束括号')
@@ -203,6 +207,14 @@ function tomlData(lines, count) {
 }
 
 export function parseExperiment(file, text) {
+  return parseDocument(file, text, false)
+}
+
+export function parseProjectIndex(text) {
+  return parseDocument('实验项目.json', text, true)
+}
+
+function parseDocument(file, text, index) {
   const ext = typeof file === 'string' && /\.(json|ya?ml|toml)$/i.exec(file)?.[1].toLowerCase()
   if (!ext) fail('配置文件扩展名不受支持', '请选择 JSON、YAML 或 TOML 文件。')
   if (typeof text !== 'string' || !text) fail('配置文本为空', '请选择包含实验设置的配置。')
@@ -214,7 +226,7 @@ export function parseExperiment(file, text) {
     if (++nodes > 10000) fail('配置节点超过 10000 个', '请精简配置。')
   }
   text = text.replace(/^\uFEFF/, '')
-  const data = ext === 'json' ? inline(text, 'json', 1, count)
+  const data = ext === 'json' ? inline(text, index ? 'index' : 'json', 1, count)
     : ext === 'toml' ? tomlData(linesOf(text, false), count) : yamlData(linesOf(text, true), count)
   if (!data || typeof data !== 'object') fail('配置根节点需要映射或数组')
   return data

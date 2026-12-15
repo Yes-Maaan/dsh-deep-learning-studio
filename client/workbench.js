@@ -315,7 +315,7 @@ function createWorkbench(React, api) {
         d.available?kv(d.axes.map((a,i)=>[`${i+1} ${a.name}`,a.labels?.join(' · ')||a.size])):hint(t('形状不符或没有对应证据，未应用标签。')))))
   }
 
-  function Review({ record: r, trusted, busy, execute, base, pin, shared, setShared, setReference, visible, embedded=false }) {
+  function Review({ record: r, trusted, busy, execute, base, pin, shared, setShared, setReference, visible, embedded=false, training }) {
     const ix = memo(() => indexRecord(r), [r])
     const overview=memo(()=>studioReplayOverview(r,ix),[r,ix])
     const [group,showGroup]=state(null),[entry,drill]=state(null)
@@ -416,7 +416,7 @@ function createWorkbench(React, api) {
             graph:overview.graph,measuredFlow:overview.flow,topic:0,scopeId:group,onScope:showGroup,selected:call?.id,
             select:chooseCall,active:visible,onSource:id=>{chooseCall(id);navigate('源码');setReference(null)},
             onDetail:id=>{chooseCall(id);drill(ix.calls.get(id)?.parent?id:null);navigate('详细数据流')}}))),
-          page==='详细数据流'&&h('div',{className:'dls-model-stage'},h(api.panelBoundary,{key:'detail'},h(Architecture,{record:r,ix,
+          page==='详细数据流'&&h('div',{className:'dls-model-stage'},h(api.panelBoundary,{key:'detail'},h(Architecture,{record:r,ix,training,
             initialScope:entry,selected:call?.id??null,select:chooseCall,onScope:setScopeId,onSource:()=>switchPage('源码'),active:visible}))),
           !['简图','详细数据流'].includes(page)&&h(api.panelBoundary,{key:page},content())), detail && h(Resize, { side: 'right', set: sizeRight }),
         detail && div('inspector', tabs(['属性', '会话引用', '记录','扩展'], inspector, inspect), h('div', { className: 'dls-scroll', key: `${inspector}/${cursor}/${m?.id}/${active?.id}` }, panel()))),
@@ -566,7 +566,7 @@ function createWorkbench(React, api) {
         history.map(x => btn(`${x.createdAt} · ${x.synthetic?t('合成前向')+' · ':''}${label(x.status)} · ${x.runId}`, () => execute('正在读取记录', async () => open(await api.open(x.runId), false,x.synthetic)), { key: x.runId, disabled: !!busy||forwardBusy }))),
       connected && h(api.panelBoundary,null,h(ProjectModels,{visible:project && !!platform?.active,modelPane,setReference:changeReference,onRecord:useRecord,
         forwardBusy,onPending,diagnose:()=>projectMode(false),
-        renderMeasured:record=>h(Review,{key:record.runId,record,trusted:true,embedded:true,busy,execute,base,pin,shared,setShared,
+        renderMeasured:(record,training)=>h(Review,{key:record.runId,record,training,trusted:true,embedded:true,busy,execute,base,pin,shared,setShared,
           setReference:changeReference,visible:project&&!!platform?.active})})),
       !project && setup && div('welcome', div('intro', h('small', null, t('本地推理诊断')), h('h2', null, t('从一次前向推理开始')), hint(t('检查模型层级、追踪张量传递，逐步回放已记录的调用。')),
         !connected && div('warn', connectionError || t('请在上方选择项目会话。未绑定时可导入记录并在本地回放。')),

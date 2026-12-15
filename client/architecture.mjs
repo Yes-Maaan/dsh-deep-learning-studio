@@ -963,6 +963,7 @@ export function architectureAncestors(ix,selected,root) {
 }
 // atlas-layout-end
 
+import { createTrainingCards } from './training.mjs'
 import { traceStudioInput } from './trace.mjs'
 import { studioDisplayFlow, studioTopicFlow, studioArgumentKind } from '../plugin/core/shape-flow.js'
 import { studioNodeKey } from './arrangement.mjs'
@@ -1189,11 +1190,12 @@ export function architecturePausePoint(scene,id,kind,observed,flow){
 
 export function createArchitecture(React, api, Formula) {
   const {createElement:h,useMemo,useState,useRef,useLayoutEffect} = React
+  const TrainingCards=createTrainingCards(React,api)
   const t = text => api.t?.(text) || text
   const at = (x,y) => `translate(${x} ${y})`
   const text = (x,y,value,cls) => h('text',{x,y,className:cls,textAnchor:'middle'},value)
   const btn = (name,label,onClick,disabled) => h('button',{type:'button','aria-label':t(name),title:t(name),onClick,disabled},t(label))
-  return function Architecture({record,ix,selected,select,active,locateToken,onSource,onScope,shapes,initialScope=null,topic=0,topicStep,debug:controller}) {
+  return function Architecture({record,ix,selected,select,active,locateToken,onSource,onScope,shapes,initialScope=null,topic=0,topicStep,debug:controller,training}) {
     const debug=record.static ? controller : null
     const limits=useMemo(()=>{
       const blocked=new Map()
@@ -1397,10 +1399,15 @@ export function createArchitecture(React, api, Formula) {
         move(restore.current);restore.current=null
       } else if(previous.w && previous.h && previousScene.current!==base)position(previous)
       previousScene.current=base
+      const stage=el.closest('.arch-stage')
+      const frameSize=()=>`${stage.clientWidth}/${stage.clientHeight}`
+      let frame=frameSize()
       const resize = new ResizeObserver(() => {
         const {w,h} = box()
         if (!w || !h) return
         const dw = w-previous.w, dh = h-previous.h
+        const sameFrame=frame===frameSize()
+        frame=frameSize()
         if (!previous.w || !previous.h) {
           if(record.static)position({w,h})
           else fit(false)
@@ -1410,7 +1417,9 @@ export function createArchitecture(React, api, Formula) {
           // model in view, without overriding a manually panned or zoomed view.
           const oldWidth=scene.width*v.z,oldHeight=scene.height*v.z
           const left=v.x+(scene.left||0)*v.z,top=v.y+(scene.top||0)*v.z
-          if(left>=0&&top>=0&&left+oldWidth<=w-dw+1&&top+oldHeight<=h-dh+1){
+          // Opening the training panel changes the viewport only. Preserve
+          // zoom and the center so closing it restores the exact position.
+          if(!sameFrame&&left>=0&&top>=0&&left+oldWidth<=w-dw+1&&top+oldHeight<=h-dh+1){
             const z=Math.min(v.z,Math.max(.00001,(w-32)/(scene.width||1)),Math.max(.00001,(h-32)/(scene.height||1)))
             return {x:(w-scene.width*z)/2-(scene.left||0)*z,y:(h-scene.height*z)/2-(scene.top||0)*z,z}
           }
@@ -1740,7 +1749,7 @@ export function createArchitecture(React, api, Formula) {
         record.static && !pause && h('span',{className:'arch-static'},t(debug?'端口默认静态推导':'静态源码 · 未执行')),
         lastGroup && h('code',{className:'arch-location',title:lastGroup.name},lastGroup.name,opened.has(`dot:${lastOpen}`)?'  /  Scaled Dot-Product Attention':'')),
       (!debug||showTools||trace) && tracePanel(),
-      h('div',{className:'arch-area'},
+      h('div',{className:'arch-stage'},h('div',{className:'arch-area'},
         h('svg',{className:'arch-svg',ref:canvas,width:'100%',height:'100%',tabIndex:0,'aria-label':t('模型结构图，方向键平移，加减键缩放'),
           ...editor.props,
           onKeyDown:e=>{
@@ -1760,6 +1769,7 @@ export function createArchitecture(React, api, Formula) {
         !scene.nodes.length && h('div',{className:'arch-none'},t(record.static?'未识别到模块':'未采集到模块调用')),
         current && h('div',{className:'arch-formula',role:'region','aria-label':t('数学定义')},
           h(Formula,{key:`${selected}/${formula.leaf?.id||''}`,module:formula.leaf?.module||current.m,call:current,concept:!!formula.leaf,onClose:()=>show(null)}))),
+        training&&h(api.panelBoundary,null,h(TrainingCards,{context:training,active}))),
       h('div',{className:'arch-key'},h('span',{title:editor.hint},t('拖动排布 · Shift 多选 · Alt 取消吸附')),h('span',{className:'arch-swatch','data-flow':'selected'},t('当前选中')),
         h('span',{className:'arch-swatch','data-flow':'linked'},t('关联节点')),
         scene.nodes.some(n=>n.parameters?.length||n.argument)&&h('span',null,t(record.static?'方点 · 参数连接，悬停或看形状表查参数':'实测参数见悬停提示或形状表')),

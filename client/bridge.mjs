@@ -227,6 +227,13 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
     experimentList:()=>project('experimentList',{}),
     experimentPlan:options=>project('experimentPlan',options),
     experimentMatch:options=>project('experimentMatch',options),
+    trainingCards:({model,revision,experiment})=>project('trainingCards',{model,revision,experiment}),
+    async trainingSource({model,revision},snapshot,site){
+      const location=await project('trainingSource',{model,revision,snapshot,site:site.id})
+      if(location?.path!==site.file||location.line!==site.line||!site.file.endsWith('.py'))throw Error('训练组件的源码位置已变化。')
+      const text=await checkedRead(remote,session,location,signal,1024*1024)
+      return {...sourceLines(text,location.line),sha256:location.sha256}
+    },
     quickRun:(ticket,trustPartial,requestId)=>runSynthetic('quickRun',{ticket,trustPartial:trustPartial===true,requestId}),
     quickArm:(ticket,requestId,trustPartial)=>project('quickArm',{ticket,requestId,trustPartial:trustPartial===true}),
     quickRevoke:ticket=>project('quickRevoke',{ticket}),

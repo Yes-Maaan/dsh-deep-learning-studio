@@ -10,6 +10,7 @@ import { discoverPython } from './python-environments.js'
 import { createStudioProject } from './scaffold.js'
 import { experimentIndex } from './experiments.js'
 import { experimentFiles } from './experiment-files.js'
+import { trainingView } from './training-cards.js'
 import { localProfiles } from './experiment-mapping.js'
 import { checkExperiment, experimentPlan, experimentSpec } from './experiment-forward.js'
 import { validateStudioInputs } from '../core/input-spec.js'
@@ -37,6 +38,7 @@ const fields = {
   readDrawing:['root','model','revision','displayId'],restoreMeasured:['root','model','revision','runId'],
   measurementList:['root','model','revision'],measurementUse:['root','model','revision','runId','requestId','inputs','params','legacy'],
   experimentList:['root'],experimentPlan:['root','model','file','head','mode'],
+  trainingCards:['root','model','revision','experiment'],trainingSource:['root','model','revision','snapshot','site'],
   experimentMatch:['root','model','revision','inputs','params','experiment'],
   exportMeasured:['root','model','revision','runId'],exportWithShapes:['root','model','revision','shapes'],
   canvasHint:['root'], exportCanvas:['root','model','revision','displayId','initialTopic','shapes'],
@@ -130,6 +132,7 @@ export function apply(ctx) {
     if (state) { state.ticket=undefined; state.structure=null; state.skillGraph=null; state.pending = null; state.values = []; state.debug=null }
     clearTimeout(state?.debugClear)
     state?.projectJob?.abort()
+    state?.training?.controller?.abort()
     state?.skillScan?.abort()
     state?.job?.controller.abort()
   }
@@ -389,11 +392,17 @@ export function apply(ctx) {
         return {head:'',files:[],partial:false,notice:error instanceof Notice?error.message:'无法读取已提交的实验配置，请刷新列表。'}
       }
     }
-    if(['measurementList','measurementUse','experimentPlan','experimentMatch'].includes(action)){
+    if(['measurementList','measurementUse','experimentPlan','experimentMatch','trainingCards','trainingSource'].includes(action)){
       const graph=state.structure
       check(graph&&graph.id===body.model&&(action==='experimentPlan'||studioRevision(binding,graph)===body.revision),'模型入口或版本已变化。请刷新项目模型。')
       const current={...binding,guard(){guard();check(state.structure===graph&&!state.projectJob,'入口正在切换。请刷新实测列表。')}}
-      if(action==='experimentPlan')return experimentPlan(ctx,current,graph,body,signal)
+      if(action==='trainingCards'||action==='trainingSource')return trainingView(ctx,current,graph,body,signal)
+      if(action==='experimentPlan'){
+        const plan=await experimentPlan(ctx,current,graph,body,signal)
+        state.training?.controller?.abort()
+        state.training=null
+        return plan
+      }
       if(action==='experimentMatch'){
         if(!reuse)return {row:null,notice:projectIndexUnavailable}
         return reuse.match(current,graph,body,signal)
@@ -504,6 +513,8 @@ export function apply(ctx) {
     state.debug=null;clearTimeout(state.debugClear)
     if(state.ticket?.quick)state.ticket=undefined
     clearMeasurement(state,'重新扫描已结束原临时关联。请在“项目实测”重新核验记录。')
+    state.training?.controller?.abort()
+    state.training=null
     state.structure=null
     state.skillGraph=null
     if(!state.skillScan?.persistent)state.skillScan?.abort()
@@ -529,6 +540,7 @@ export function apply(ctx) {
         }
         guard();combined.throwIfAborted()
         state.structure=report
+        state.structurePython=body.python
         return {...report,projectId,revision:studioRevision(binding,report),drawing,drawingNotice}
       }
       state.catalog=report

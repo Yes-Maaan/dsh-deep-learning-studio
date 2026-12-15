@@ -159,3 +159,14 @@ export async function readExperimentFile(ctx, binding, file, signal) {
     return { file, digest: hash(text), text }
   })
 }
+
+// The component index belongs to the same checkout, but must not become a
+// selectable experiment or be passed to the model factory.
+export async function checkTrainingIndex(ctx, binding, signal, head, data) {
+  const file = '实验项目.json'
+  const git = options => gitConfiguration(ctx, binding, signal, { head, file, ...options })
+  const row = /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64}) +\d+\t实验项目\.json\0$/u.exec(await git({}))
+  check(row && await git({ index: true }) === `${row[1]} ${row[2]} 0\t${file}\0`, changed)
+  await checkedText(data, row[2], git)
+  binding.guard()
+}

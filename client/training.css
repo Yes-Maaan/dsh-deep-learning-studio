@@ -1,0 +1,91 @@
+.dls-arch .dls-training {
+  display:flex; flex-direction:row-reverse; flex:none; height:100%; min-height:0; min-width:0;
+  color:var(--dls-ink); background:var(--dls-surface); font-size:12px;
+  border-block:1px solid var(--dls-line); border-inline-start:1px solid var(--dls-line);
+}
+.dls-training .dls-training-rail {
+  flex:none; width:76px; display:flex; flex-direction:column; align-items:center;
+  justify-content:safe center; gap:12px; padding:7px 3px; overflow:auto;
+  overscroll-behavior:contain; scrollbar-width:thin;
+}
+.dls-arch .dls-training .dls-training-rail button {
+  flex:none; display:grid; justify-items:center; align-content:center; gap:3px;
+  width:54px; height:54px; border-radius:50%; padding:0; font-size:12px; line-height:1.15;
+  font-weight:550; background:var(--dls-bg); border-color:var(--dls-stroke);
+}
+.dls-training-rail svg {
+  fill:none; stroke:var(--dls-brand); stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round;
+}
+.dls-arch .dls-training .dls-training-rail button:is(:hover,[aria-expanded=true]) {
+  border-color:var(--dls-brand); color:var(--dls-brand); background:var(--dls-accent);
+}
+.dls-arch .dls-training .dls-training-rail button[aria-expanded=true] {
+  box-shadow:0 0 0 3px var(--dls-accent),inset 0 0 0 1px var(--dls-brand); font-weight:700;
+}
+.dls-training .dls-training-rail button:focus-visible {outline-offset:2px;}
+.dls-training .dls-training-panel {
+  display:flex; flex-direction:column; min-height:0; min-width:0; width:clamp(260px,32cqw,370px);
+  border-inline-end:1px solid var(--dls-line); overflow:auto; overscroll-behavior:contain;
+}
+.dls-training .dls-training-panel header {
+  display:flex; flex:none; align-items:center; gap:5px; padding:7px 9px;
+  border-bottom:1px solid var(--dls-line); font-size:13px;
+}
+.dls-training-panel header strong {margin-inline-end:auto;}
+.dls-training .dls-training-panel header button {flex:none; min-height:26px; padding:3px 7px; font-size:12px;}
+.dls-training .dls-training-panel header button:last-child {font-size:18px; line-height:1; border:0;}
+.dls-training-panel > p {padding:10px; color:var(--dls-muted);}
+.dls-training .dls-training-details:not([hidden]) {
+  flex:1; min-height:60px; overflow:auto; overscroll-behavior:contain; padding:10px;
+  display:flex; flex-direction:column; gap:9px; overflow-wrap:anywhere; scrollbar-width:thin;
+}
+.dls-training-details > p {color:var(--dls-muted);}
+.dls-training-details [role=alert] {color:var(--dls-error);}
+.dls-training .dls-training-warnings {padding:6px 8px; background:var(--dls-fill); border-radius:6px;}
+.dls-training-warnings p+p {margin-top:4px;}
+.dls-training-details > details {flex:none;}
+.dls-training-details article {
+  flex:none; display:grid; gap:6px; padding:9px; background:var(--dls-bg);
+  border:1px solid var(--dls-line); border-radius:10px;
+}
+.dls-training-details summary {font-size:12px; color:var(--dls-muted);}
+.dls-training-details details > :not(summary) {margin-top:6px;}
+.dls-training-name {display:flex; align-items:baseline; justify-content:space-between; gap:6px;}
+.dls-training-name strong {font-size:13px;}
+.dls-training-name span {
+  flex:none; padding:2px 6px; font-size:11px; border-radius:6px;
+  color:var(--dls-muted); background:var(--dls-fill);
+}
+.dls-training-name span[data-source=config] {color:var(--dls-brand); background:var(--dls-accent);}
+.dls-training-details dt {max-width:48%;}
+.dls-training-details :is(dt,dd) {overflow-wrap:anywhere;}
+.dls-training-details dl > div:last-child {border-bottom:0;}
+.dls-arch .dls-training button.dls-training-link {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:baseline; gap:6px;
+  font-size:12px; padding:5px 7px; width:100%; text-align:start; white-space:normal;
+}
+.dls-training-link strong {color:var(--dls-brand); font:600 12px var(--dls-mono);}
+.dls-training-link span {color:var(--dls-muted);}
+.dls-training-code {
+  display:flex; flex-direction:column; min-height:112px; flex:1; gap:6px; padding:7px;
+}
+.dls-training-code > code {max-height:3.5em; overflow:auto;}
+.dls-training-code .dls-codeview-viewport {min-height:65px; font-size:12px; --dls-code-height:21px;}
+.dls-training-code .dls-codeview-gutter {min-width:4ch;}
+.dls-training-code .dls-codeview-gutter > div {padding:0 7px; text-align:right;}
+.dls-training-code .dls-codeview-gutter [data-target=true] {
+  background:var(--dls-code-target); box-shadow:inset 3px 0 var(--dls-brand); font-weight:700;
+}
+.dls-training-code .dls-codeview-text [data-line] {padding-inline:8px 14px;}
+
+@container archstage (max-width:680px) {
+  .dls-arch .arch-stage > .arch-area:has(+ .dls-training) {flex:0 0 100%; height:calc(100% - 62px);}
+  .dls-arch .arch-stage > .arch-area:has(+ .dls-training[data-open=true]) {height:clamp(24%,100% - 230px,45%);}
+  .dls-arch .dls-training {
+    flex:0 0 100%; height:62px; flex-direction:column-reverse; border:0; border-bottom:1px solid var(--dls-line);
+  }
+  .dls-arch .dls-training[data-open=true] {height:clamp(55%,230px,76%);}
+  .dls-training .dls-training-rail {width:100%; flex-direction:row; gap:16px; padding:6px;}
+  .dls-arch .dls-training .dls-training-rail button {width:49px; height:49px; gap:1px;}
+  .dls-training .dls-training-panel {width:100%; flex:1; border-inline-end:0; border-bottom:1px solid var(--dls-line);}
+}

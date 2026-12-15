@@ -7,11 +7,11 @@ const read = path => readFile(new URL(path,root),'utf8')
 const [manifest,records,extensions,bridge,workbench,entry,baseCss] = await Promise.all([
   'plugin/package.json','plugin/core/records.js','plugin/core/extensions.js','client/bridge.mjs','client/workbench.js','client/entry.js','client/workbench.css'
 ].map(read))
-const components=['formulas','architecture','code','workspaces','project','forward-review','forward','experiments','platform','overview']
+const components=['formulas','architecture','code','training','workspaces','project','forward-review','forward','experiments','platform','overview']
 const shared=await Promise.all(['shape-flow','input-spec','overview'].map(name=>read(`plugin/core/${name}.js`)))
 const modules=await Promise.all(['reference','attention','repetition','source-index','trace','project-tabs','conversation','analysis','debug','manual-routes','arrangement','diagram-editor','symbols','failure','recovery','experiment-client',...components].map(async name=>{
   const source=await read(`client/${name}.mjs`)
-  return source.replace(/^import \{[^\n]+\} from '(?:\.\/(?:analysis|debug|architecture|attention|repetition|trace|source-index|experiments|experiment-client|project-tabs|manual-routes|arrangement|diagram-editor|forward-review|code|symbols|forward|workspaces|failure|recovery)\.mjs|\.\.\/plugin\/core\/(?:input-spec|shape-flow|overview|records)\.js)'\s*$/gm,'')
+  return source.replace(/^import \{[^\n]+\} from '(?:\.\/(?:analysis|debug|architecture|attention|repetition|trace|source-index|experiments|experiment-client|project-tabs|manual-routes|arrangement|diagram-editor|forward-review|code|training|symbols|forward|workspaces|failure|recovery)\.mjs|\.\.\/plugin\/core\/(?:input-spec|shape-flow|overview|records)\.js)'\s*$/gm,'')
 }))
 const css=[baseCss,...await Promise.all(components.map(name=>read(`client/${name}.css`)))].join('\n')
 const source = [records,extensions,...shared,...modules,bridge.replace(/^import \{[^\n]+\} from '(?:\.\.\/plugin\/core\/records\.js|\.\/(?:reference|experiments)\.mjs)'\s*$/gm,''),workbench,entry]
