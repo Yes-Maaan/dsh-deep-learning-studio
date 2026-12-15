@@ -309,8 +309,8 @@ export function createForward(React,api){
     const [params,setParams]=useState(()=>Object.fromEntries((entry.required||[]).map(k=>[k,''])))
     const [bindings,setBindings]=useState(''),[path,setPath]=useState(reused || python || '')
     const [open,expand]=useState(false),[preview,show]=useState(null)
-    const [review,showReview]=useState(false),[switched,markSwitched]=useState(false)
-    const prompted=useRef(false)
+    const [review,showReview]=useState(false)
+    const prompted=useRef(false),needsRescan=useRef(false)
     const [pending,wait]=useState(''),[error,report]=useState(''),[status,say]=useState('')
     const request=useRef(null),resultPanel=useRef(null),live=useRef(null),touched=useRef(false)
     const drawer=useRef(null),controls=useRef(null),autoScope=useRef(null)
@@ -355,7 +355,10 @@ export function createForward(React,api){
       const token=request.current
       if(token?.action==='after')revoke(token.ticket)
       if(token && !token.run)token.ignore=true
-      reset()
+      // Keep only the explanation while the user visits DSH's permission
+      // menu. Neither a signed ticket nor an armed run may survive leaving.
+      release();arm(null);showReview(false);report('');say('')
+      show(previous=>previous?.allowed===false&&!previous.ticket?previous:null)
     }
     useEffect(()=>{
       const hide=()=>{if(document.hidden)leave()}
@@ -434,7 +437,18 @@ export function createForward(React,api){
     },[attempt,preview,error,visible,modelPane,open,debugging,ai,review])
     function reset(keepReview=false){
       release();arm(null);show(null);report('');say('')
-      if(!keepReview){showReview(false);markSwitched(false)}
+      if(!keepReview)showReview(false)
+    }
+    function showPreflight(result,automatic=false){
+      const state=studioForwardStatus({preview:result})
+      needsRescan.current=!!state.manual
+      if(result.allowed && result.ticket && project)trustedPython={project,path:path.trim()}
+      live.current=result.ticket?{ticket:result.ticket}:null
+      show({...result,scope,early})
+      if(state.manual){showReview(false);return}
+      if((!automatic||!prompted.current)&&!document.hidden&&api.modelPaneActive?.()){
+        prompted.current=true;showReview(true)
+      }
     }
     function switchDebug(next){
       if(!canDebug || request.current || live.current?.armed)return
@@ -450,7 +464,8 @@ export function createForward(React,api){
       handledCheck.current=debug.preflightToken
       if(!debug.preflightToken||!visible||!modelPane||!canDebug||request.current||document.hidden)return
       inspect('');setDebugMode(true);expand(true);refocus(n=>n+1);say('');report('')
-      if(preview)showReview(true)
+      if(preview&&studioForwardStatus({preview}).manual)recheck()
+      else if(preview)showReview(true)
       else if(launch.field==='preview')submit('preview')
     },[debug?.preflightToken])
     async function startDebug(event,trust){
@@ -472,6 +487,7 @@ export function createForward(React,api){
     function skip(){reset();adopt(false);expand(false);setDebugMode(false);say('已跳过一次前向')}
     async function submit(action,trust=false,automatic=false){
       if(!visible || !modelPane || document.hidden || request.current || resolved.error || !validPath)return
+      if(action==='preview'&&needsRescan.current)return recheck(automatic)
       const run=action==='run' || action==='after'
       if(action==='after')trust=permit?.trustPartial===true
       if(action!=='preview' && (!studioForwardGate(preview,trust) || preview.scope!==scope || live.current?.ticket!==preview.ticket))return
@@ -492,12 +508,7 @@ export function createForward(React,api){
           if(request.current!==token || token.ignore || token.cancelling || token.stop){
             revoke(result.ticket);if(request.current===token)say('已放弃预检结果，未运行前向');return
           }
-          if(result.allowed && result.ticket && project)trustedPython={project,path:path.trim()}
-          live.current=result.ticket?{ticket:result.ticket}:null
-          show({...result,scope,early})
-          if((!automatic||!prompted.current)&&!document.hidden&&api.modelPaneActive?.()){
-            prompted.current=true;showReview(true)
-          }
+          showPreflight(result,automatic)
           return
         }
         if(action==='arm'){
@@ -543,6 +554,9 @@ export function createForward(React,api){
     async function cancel(){
       const token=request.current
       if(!token || token.cancelling)return
+      if(token.action==='recheck'){
+        token.ignore=true;token.cancelling=true;showReview(false);wait('正在结束重新检查…');return
+      }
       token.cancelling=true;if(ai)token.stop='pending';wait('正在取消…')
       if(token.action==='arm'){reset();say('已撤回预约');return}
       try{
@@ -556,33 +570,28 @@ export function createForward(React,api){
       }}
     }
     function dismissReview(){
-      // Dismissing the modal can stop our checks, not undo a DSH setting that
-      // the user already chose. Never consume a late preflight automatically.
       const token=request.current
       if(token?.action==='recheck')token.ignore=true
       showReview(false)
     }
-    async function recheck(event){
-      if(!review||request.current||!visible||!modelPane||document.hidden||resolved.error||!validPath)return
+    async function recheck(automatic=false){
+      if(request.current||!visible||!modelPane||document.hidden||resolved.error||!validPath)return
       const token=request.current={action:'recheck'}
       const valid=()=>request.current===token&&!token.ignore&&current.current?.visible===true&&
         current.current.scope===scope&&current.current.requestId===analysis?.requestId&&!document.hidden&&api.modelPaneActive?.()===true
-      reset(true);onPending(true);onInvalidate(null);onDirty?.(true)
+      reset(true);expand(true);onPending(true);onInvalidate(null);onDirty?.(true);touched.current=true;adopt(true)
       if(ai)autoScope.current=scope
-      wait(event?'正在切换会话权限…':'正在重新核对入口…')
+      wait('正在重新核对入口和输入…')
       try{
-        const result=await studioReviewPreflight(api,{event,valid,graph,python,preview,inputs:resolved.inputs,params:resolved.params,
-          path:path.trim(),switched:()=>{markSwitched(true);wait('正在重新核对入口和输入…')}})
+        const result=await studioReviewPreflight(api,{valid,graph,python,inputs:resolved.inputs,params:resolved.params,path:path.trim()})
         if(!valid()||!result){
           if(result?.ticket)revoke(result.ticket)
-          if(request.current===token)say(event?'未运行前向，请核对会话权限并重新检查。':'已放弃重新检查，未运行前向。')
+          if(request.current===token)say('已放弃重新检查，未运行前向。')
           return
         }
-        live.current=result.ticket?{ticket:result.ticket}:null
-        if(result.mode)markSwitched(was=>was&&result.mode==='danger-full-access')
-        show({...result,scope,early})
+        showPreflight(result,automatic)
       }catch(e){
-        if(request.current===token)report(showError(e))
+        if(request.current===token&&!token.ignore)report(showError(e))
       }finally{
         if(request.current===token){request.current=null;wait('');onPending(false)}
       }
@@ -641,6 +650,7 @@ export function createForward(React,api){
     const next=()=>{
       if(missing){expand(true);refocus(n=>n+1);return}
       if(permit){reset();say('已撤回预约');return}
+      if(step.manual)return recheck()
       if(preview||error){showReview(true);return}
       submit('preview')
     }
@@ -667,13 +677,14 @@ export function createForward(React,api){
     const decision=h('div',{className:'dls-forward-decision','data-state':step.kind,ref:resultPanel},
       h('div',{className:'dls-forward-feedback',role:attention?'alert':'status'},
         h('strong',null,t(step.title)),step.hint&&h('span',null,t(step.hint)),
+        step.manual&&note(t(preview.partial?'可输入 /permission 查看本会话权限。完全访问会影响后续操作，默认关闭常规审批提示。':'可在当前项目会话输入 /permission 查看可用权限。')),
         status&&!pending&&!permit&&!preview&&!error&&note(t(status))),
       h('div',{className:'dls-forward-actions'},pending?h(React.Fragment,null,h('progress',{'aria-label':t(pending)}),
-        !docked&&pending&&request.current?.action!=='recheck'&&button('取消',cancel)):
+        !docked&&button('取消',cancel)):
         h(React.Fragment,null,
           sourceOnly&&button('仅按源码分析',sourceOnly,{title:t('跳过实测，准备不关联运行记录的绘图草稿')}),
           !early&&!debugging&&!ai&&!permit&&button('跳过',skip),
-          step.kind!=='locked'&&button(step.action,next,{className:permit?'':'dls-primary','aria-haspopup':missing||permit?undefined:'dialog'}))))
+          step.kind!=='locked'&&button(step.action,next,{className:permit?'':'dls-primary','aria-haspopup':missing||permit||step.manual?undefined:'dialog'}))))
     const visibleForm=open||ai
     return h('section',{className:`dls-forward${docked?' dls-docked':''}`},
       docked?h(DebugToolbar,{debug,visible,section,toggle,message,alert,pending,cancel,locked:!canDebug,controls}):!ai&&h('div',{className:'dls-forward-head'},
@@ -712,8 +723,8 @@ export function createForward(React,api){
             small&&h('p',null,t('批次优先取 1，序列参考 8，空间轴参考 32。请核对固定轴、整除要求和掩码。')),
             small&&!ai&&!adopted&&!resolved.error&&button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)}))),
         note(t('CPU 单线程 · 种子 17 · 仅合成输入限 64 MiB，不含模型内存')))),
-      review&&visible&&modelPane&&h(ForwardReview,{state:step,preview,project:workspace,graph,entry,path:path.trim(),summary,estimate,
-        early,ai,debugging,debugHint:executionHint,switched,onDismiss:dismissReview,onRecheck:recheck,onApprove:approve,onSourceOnly:sourceOnly}))
+      review&&!step.manual&&visible&&modelPane&&h(ForwardReview,{state:step,preview,project:workspace,graph,entry,path:path.trim(),summary,estimate,
+        early,ai,debugging,debugHint:executionHint,onDismiss:dismissReview,onRecheck:recheck,onApprove:approve,onSourceOnly:sourceOnly}))
   }
   return function Forward(props){
     const {graph,displayId}=props, signature=graph?.nodes?.[0]?.signature

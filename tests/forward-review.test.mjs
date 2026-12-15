@@ -13,11 +13,18 @@ test('工作区可写但仅部分保护时明确显示权限步骤，缺项和�
   const state=studioForwardStatus({preview})
   assert.equal(state.kind,'permission')
   assert.match(state.hint,/部分保护.*完全访问/)
-  assert.equal(state.action,'查看权限并继续')
+  assert.equal(state.action,'重新检查')
+  assert.equal(state.manual,true)
+  assert.match(state.hint,/当前项目会话.*手动选择.*重新检查/)
   assert.equal(state.confirm,undefined)
   assert.equal(studioForwardStatus({missing:'必填参数'}).action,'定位缺项')
   assert.equal(studioForwardStatus({missing:'入口冲突',field:'summary'}).action,'查看约束')
-  assert.equal(studioForwardStatus({preview:{...preview,mode:'read-only',blockedReason:'read-only'}}).kind,'readonly')
+  for(const partial of [false,true]){
+    const denied=studioForwardStatus({preview:{...preview,mode:'read-only',blockedReason:'read-only',partial}})
+    assert.equal(denied.kind,'readonly');assert.equal(denied.manual,true)
+    assert.match(denied.hint,partial?/完全访问/:/工作区可写/)
+    assert.equal(denied.action,'重新检查')
+  }
   for(const other of [{mode:undefined},{blockedReason:'unknown'},{partial:false},{mode:'danger-full-access'}]){
     assert.equal(studioForwardStatus({preview:{...preview,...other}}).kind,'blocked')
   }
@@ -53,37 +60,37 @@ test('隐藏、过期、输入变化、重复点击、锁定及过时回执均�
 function environment(){
   const calls=[],graph={id:'entry',revision:'rev'},inputs=[{name:'x',kind:'tensor',shape:[2,16]}],params={width:7}
   const f={calls,active:true,api:{
-    async changeForwardPermission(click,source,valid){assert.equal(click,event);assert.equal(source,graph);assert.ok(valid());calls.push('set')},
     async recheckForward(source,python){assert.equal(source,graph);assert.equal(python,'scanner');calls.push('scan')},
-    async quickPreview(args){assert.deepEqual(args,{model:graph.id,revision:graph.revision,python:'runner',inputs,params});calls.push('preview');return fresh},
+    async quickPreview(args){assert.deepEqual(args,{model:graph.id,revision:graph.revision,python:'runner',inputs,params});calls.push('preview');return f.result},
     async quickRevoke(ticket){assert.equal(ticket,'new');calls.push('revoke')},
     async quickRun(ticket,trust,id){assert.equal(ticket,'new');assert.equal(trust,true);assert.equal(id,'round');calls.push('run')}
   }}
-  f.check=(patch={})=>studioReviewPreflight(f.api,{graph,python:'scanner',path:'runner',inputs,params,event,preview,
-    valid:()=>f.active,switched:()=>calls.push('ack'),...patch})
+  f.result=fresh
+  f.check=()=>studioReviewPreflight(f.api,{graph,python:'scanner',path:'runner',inputs,params,valid:()=>f.active})
   return f
 }
 
-test('确认切换只会重新静态分析和预检，沿用同版输入，再次确认后才开始前向',async()=>{
+test('手动切换后只重新分析和预检，沿用同版输入，再次确认后才开始前向',async()=>{
   const f=environment(),result=await f.check()
-  assert.deepEqual(f.calls,['set','ack','scan','preview'])
+  assert.deepEqual(f.calls,['scan','preview'])
   assert.equal(studioForwardApproval({...allowed,preview:result,status:studioForwardStatus({preview})}),null)
   const choice=studioForwardApproval({...allowed,preview:result})
   await studioForwardRun(f.api,{mode:'ai',phase:'forward',requestId:'round'},false,result.ticket,choice.trustPartial)
-  assert.deepEqual(f.calls,['set','ack','scan','preview','run'])
-  const manual=environment()
-  await manual.check({event:undefined})
-  assert.deepEqual(manual.calls,['scan','preview'])
+  assert.deepEqual(f.calls,['scan','preview','run'])
 })
 
-test('拒绝非权限步骤切换，取消或版本变化后无执行，回收迟到预检',async()=>{
-  for(const patch of [{event:{...event,isTrusted:false}},{event:{...event,detail:2}},{preview:fresh},
-    {preview:{...preview,blockedReason:'read-only',mode:'read-only'}}]){
-    const f=environment()
-    await assert.rejects(f.check(patch),/核对本次权限/)
-    assert.deepEqual(f.calls,[])
-  }
-  for(const [method,expected] of [['changeForwardPermission',['set']],['recheckForward',['set','ack','scan']],['quickPreview',['set','ack','scan','preview','revoke']]]){
+test('权限仍不足时继续显示手动提示，不会启动、预约或修改权限',async()=>{
+  const f=environment();f.result=preview
+  const result=await f.check(),status=studioForwardStatus({preview:result})
+  assert.equal(status.manual,true);assert.equal(status.confirm,undefined)
+  assert.equal(studioForwardApproval({...allowed,preview:result,status}),null)
+  assert.deepEqual(f.calls,['scan','preview'])
+})
+
+test('取消或版本变化后无执行，回收迟到预检',async()=>{
+  const cancelled=environment();cancelled.active=false
+  assert.equal(await cancelled.check(),null);assert.deepEqual(cancelled.calls,[])
+  for(const [method,expected] of [['recheckForward',['scan']],['quickPreview',['scan','preview','revoke']]]){
     const f=environment(),original=f.api[method]
     f.api[method]=async(...args)=>{const result=await original(...args);f.active=false;return result}
     assert.equal(await f.check(),null)
@@ -92,5 +99,5 @@ test('拒绝非权限步骤切换，取消或版本变化后无执行，回收�
   const f=environment()
   f.api.recheckForward=async()=>{throw Error('源码版本已变化')}
   await assert.rejects(f.check(),/版本/)
-  assert.deepEqual(f.calls,['set','ack'])
+  assert.deepEqual(f.calls,[])
 })

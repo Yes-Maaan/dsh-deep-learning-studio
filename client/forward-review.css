@@ -77,11 +77,9 @@
 .dls-review-scroll .dls-review-warning {border-radius:9px;border-inline-start:3px solid var(--dls-error);background:color-mix(in srgb,var(--dls-error) 6%,var(--dls-surface));padding:10px 13px;margin:12px 0;}
 .dls-review-warning p:last-child {margin-bottom:0;}
 .dls-review-scroll .dls-review-warning[data-partial=false] {border-color:var(--dls-brand);background:var(--dls-accent);}
-.dls-review-scroll .dls-review-changed {color:var(--dls-brand);font-weight:600;}
 .dls-review-inputs {display:grid;gap:4px;padding:10px 12px;margin:8px 0 12px;background:var(--dls-fill);border-radius:9px;font-size:12px;user-select:text;}
 .dls-review-scroll details {color:var(--dls-muted);font-size:12px;}
 .dls-review-scroll details pre {white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;color:var(--dls-ink);font:12px/1.7 var(--dls-mono);}
 .dls-review-dialog footer {padding-block:13px;justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--dls-line);}
-.dls-root .dls-review-dialog footer .dls-permission-switch {color:var(--dls-error);border-color:currentColor;font-weight:600;}
 @media (max-width:520px){.dls-review-dialog footer {padding:12px;}.dls-review-dialog footer button {flex:1 1 auto;}.dls-review-scroll {padding-inline:14px;}}
 @media (max-height:460px){.dls-review-dialog header,.dls-review-dialog footer {padding-block:7px;}.dls-review-dialog header small {display:none;}}
