@@ -84,8 +84,10 @@ export function observeStudioDrawing(ctx,session,signal,notify){
   return close
 }
 
-export function studioBridge(ctx, binding, signal, translate) {
+const studioPermissionClicks=new WeakSet()
+export function studioBridge(ctx, binding, signal, translate, forwardServices) {
   const session = binding?.sessionId
+  const workspace = binding?.workspace
   let remote, connectionError = ''
   if (session) {
     try {
@@ -99,7 +101,45 @@ export function studioBridge(ctx, binding, signal, translate) {
   const connected = Boolean(remote)
   const verified = new WeakSet()
   const sourceViews = new WeakSet()
+  // 更新图解时会浅拷贝 graph，保留原 nodes。只认可本桥接获得的静态分析结果。
+  const structures = new WeakMap()
   const project = (action,options={})=>command(action,{root:binding?.workspace,...options})
+
+  function forwardOrigin(graph){
+    const original=structures.get(graph?.nodes)
+    if(!original || !original.revision || graph.id!==original.id || graph.projectId!==original.projectId || graph.revision!==original.revision)
+      throw Error('模型入口、项目或源码版本已变化，请重新分析。')
+    const live=original.live, state=live?.session?.getSnapshot()
+    if(signal.aborted || !session || !workspace || binding.sessionId!==session || binding.workspace!==workspace ||
+      live?.sessionId!==session || ctx.sessions.binding(session)!==live || state?.sessionId!==session || state.removed ||
+      state.openState!=='open' || !forwardServices?.current(session,workspace))throw Error('项目会话或工作目录已变化，请重新打开工作台。')
+    return original
+  }
+
+  async function changeForwardPermission(event,graph,valid){
+    const click=event?.nativeEvent ?? event, button=event?.currentTarget
+    if(typeof MouseEvent==='undefined' || !(click instanceof MouseEvent) || click.type!=='click' || click.isTrusted!==true ||
+      !click.currentTarget || button?.tagName!=='BUTTON' || button.disabled || button.dataset?.dlsAction!=='forward-permission' ||
+      !click.composedPath().includes(button) || studioPermissionClicks.has(click))throw Error('请本人点击“切换本会话为完全访问”按钮。')
+    studioPermissionClicks.add(click)
+    function check(){
+      if(typeof valid!=='function'||valid()!==true)throw Error('操作已取消或表单已变化。')
+      forwardOrigin(graph)
+    }
+    check()
+    const service=forwardServices.presets(), preset='danger-full-access'
+    if(typeof service?.catalog!=='function'||typeof service.set!=='function')throw Error('当前 DSH 不支持在此切换权限，请在会话中检查权限设置。')
+    let catalog
+    try { catalog=await service.catalog(signal) } catch { throw Error('无法读取 DSH 权限预设，未发送切换请求。') }
+    check()
+    if(service!==forwardServices.presets() || catalog?.ok!==true || !Array.isArray(catalog.value?.options) ||
+      !catalog.value.options.some(option=>option?.value===preset))throw Error('当前 DSH 未提供可用的完全访问预设，未发送切换请求。')
+    const uncertain='已发出权限切换请求，未确认切换成功。请在原会话核对当前权限。'
+    let result
+    try { result=await service.set({sessionId:session,preset},signal) } catch { throw Error(uncertain) }
+    if(result?.ok!==true || result.value?.currentValue!==preset)throw Error(uncertain)
+    try { check() } catch { throw Error('原会话已切换为完全访问，当前操作已失效，已停止后续预检。') }
+  }
 
   // This bridge lives for one bound session and workspace. Never persist local paths.
   let environments, discovering
@@ -166,6 +206,16 @@ export function studioBridge(ctx, binding, signal, translate) {
     context: () => ({connected, connectionError, sessionId:session, workspace:binding?.workspace || ''}),
     createProject: name=>project('createProject',{name}),
     pythonEnvironments,
+    changeForwardPermission,
+    async recheckForward(graph,python=''){
+      const original=forwardOrigin(graph)
+      if(python!==original.python)throw Error('静态分析解释器已变化，请重新分析。')
+      const next=await this.structure(original.id,original.python)
+      forwardOrigin(graph)
+      if(next.graph.projectId!==original.projectId || next.graph.revision!==original.revision)
+        throw Error('项目或源码版本已变化，请重新分析。')
+      return next
+    },
     quickPreview:options=>project('quickPreview',options),
     quickRun:(ticket,trustPartial,requestId)=>runSynthetic('quickRun',{ticket,trustPartial:trustPartial===true,requestId}),
     quickArm:(ticket,requestId,trustPartial)=>project('quickArm',{ticket,requestId,trustPartial:trustPartial===true}),
@@ -210,11 +260,13 @@ export function studioBridge(ctx, binding, signal, translate) {
     },
     scan: (python='')=>project('inspectProject',{python,model:''}),
     async structure(model,python='') {
+      const live=forwardServices && ctx.sessions.binding(session)
       const graph=await project('inspectProject',{python,model})
       if(graph.id!==model || !graph.projectId || !graph.nodes?.length || !graph.files)throw new Error('未找到可用的模型定义，请重新分析。')
       const {ix,record}=this.getSourceIndex(graph)
       record.projectId=graph.projectId
       sourceViews.add(record)
+      if(live)structures.set(graph.nodes,{live,python,id:model,projectId:graph.projectId,revision:graph.revision})
       return {ix,record,graph}
     },
     async skillsAvailable(name='algorithm-development'){

@@ -1,0 +1,87 @@
+/* The run decision stays outside the scrollable editor and uses the same
+   status language in AI setup, the ordinary drawer and breakpoint debugging. */
+.dls-forward-decision {
+  --dls-signal:var(--dls-brand);
+  display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px;min-width:0;
+  background:color-mix(in srgb,var(--dls-signal) 7%,var(--dls-surface));
+  border-block:1px solid color-mix(in srgb,var(--dls-signal) 20%,var(--dls-line));padding:12px 14px;
+}
+.dls-forward-decision:is([data-state=ready],[data-state=armed]) {--dls-signal:var(--dls-success);}
+.dls-forward-decision:is([data-state=error],[data-state=permission],[data-state=readonly],[data-state=blocked],[data-state=expired]) {--dls-signal:var(--dls-error);}
+.dls-forward-decision .dls-forward-feedback {display:grid;flex:1 1 220px;min-width:0;gap:3px;color:var(--dls-ink);}
+.dls-forward-feedback strong {font-size:14px;color:var(--dls-signal);font-weight:650;display:flex;align-items:center;gap:8px;}
+.dls-forward-feedback strong::before {content:'';display:block;width:8px;height:8px;border-radius:50%;background:currentColor;flex:none;}
+.dls-forward-feedback span {line-height:1.6;overflow-wrap:anywhere;}
+.dls-forward-decision .dls-forward-actions {margin:0;gap:8px;}
+.dls-root .dls-forward-decision button,.dls-root .dls-review-dialog footer button {font-size:13px;min-height:35px;padding:6px 13px;}
+.dls-root :is(.dls-forward-decision,.dls-review-dialog) button.dls-primary {color:var(--dls-brand);border-color:var(--dls-brand);background:var(--dls-accent);font-weight:650;}
+.dls-root :is(.dls-forward-decision,.dls-review-dialog) button.dls-primary:enabled:hover {background:color-mix(in srgb,var(--dls-brand) 19%,var(--dls-surface));}
+.dls-forward .dls-run-group {margin-block:12px;padding:6px 0 3px;min-inline-size:0;}
+.dls-forward .dls-run-group legend {font-weight:650;font-size:14px;line-height:1.6;color:var(--dls-ink);}
+.dls-run-group legend small {font-weight:400;margin-inline-start:8px;}
+.dls-run-group summary {color:var(--dls-muted);padding:4px 0;font-size:12px;}
+.dls-run-group summary:hover {color:var(--dls-brand);}
+.dls-forward .dls-run-fold {padding:6px 0;border-top:1px solid var(--dls-line);}
+.dls-forward .dls-run-fold>summary {font-size:13px;color:var(--dls-ink);font-weight:600;}
+.dls-run-fold small {font-weight:400;overflow-wrap:anywhere;}
+.dls-forward .dls-run-group .dls-forward-port {padding-block:8px 6px;margin-block:0;}
+.dls-forward .dls-port-heading strong {font:600 13px var(--dls-mono);color:var(--dls-ink);overflow-wrap:anywhere;}
+.dls-forward .dls-port-heading code {font-size:12px;color:var(--dls-muted);}
+.dls-forward .dls-port-fields label {font-size:12px;color:var(--dls-muted);}
+.dls-root .dls-forward .dls-port-fields label :is(input,select) {color:var(--dls-ink);min-width:0;max-width:100%;}
+.dls-port-explanation {color:var(--dls-muted);font-size:12px;}
+.dls-port-explanation p {line-height:1.65;}
+.dls-ai-prepare .dls-forward-decision {border:1px solid color-mix(in srgb,var(--dls-signal) 28%,var(--dls-line));border-radius:13px;padding:16px 18px;}
+.dls-ai-prepare .dls-forward .dls-run-group {position:relative;border:1px solid var(--dls-line);padding:48px 18px 12px;background:var(--dls-surface);border-radius:13px;margin-top:16px;}
+.dls-ai-prepare .dls-run-group legend {position:absolute;inset:15px 18px auto;line-height:1.5;display:flex;align-items:baseline;justify-content:space-between;gap:8px;}
+.dls-ai-prepare .dls-run-group .dls-python {gap:8px;}
+.dls-ai-prepare .dls-forward-body>small {display:block;padding-bottom:10px;}
+.dls-debug-drawer .dls-forward-decision {padding:10px 12px;max-height:42%;overflow:auto;flex:none;}
+.dls-debug-drawer .dls-forward-decision .dls-forward-actions {width:100%;justify-content:flex-end;}
+@container studio (min-width:670px){
+  .dls-ai-prepare .dls-run-group .dls-forward-port {display:grid;grid-template-columns:minmax(110px,21%) minmax(0,1fr);column-gap:12px;align-items:start;}
+  .dls-ai-prepare .dls-forward-port>.dls-port-heading {display:grid;gap:3px;margin:7px 0;}
+  .dls-ai-prepare .dls-forward-port>.dls-port-fields {display:flex;align-items:end;column-gap:12px;}
+  .dls-ai-prepare .dls-forward-port>.dls-port-fields label {display:grid;gap:4px;flex:1 1 90px;}
+  .dls-ai-prepare .dls-forward-port>.dls-port-fields label:last-child {flex:1.4 1 130px;}
+  .dls-ai-prepare .dls-forward-port>.dls-port-fields label:has(.dls-forward-shape) {flex:2 1 146px;}
+  .dls-ai-prepare .dls-forward-port>:is(button,small,details) {grid-column:2;justify-self:start;}
+}
+@container studio (max-width:669px){
+  .dls-ai-prepare .dls-forward .dls-run-group {padding:13px 12px 10px;}
+  .dls-ai-prepare .dls-run-group legend {position:static;display:block;padding-top:10px;}
+  .dls-ai-prepare .dls-run-group legend small {display:block;margin:0;}
+  .dls-ai-prepare .dls-forward-decision {padding:13px;}
+  .dls-ai-prepare .dls-forward-actions {flex:1 1 100%;justify-content:flex-end;}
+  .dls-ai-prepare .dls-port-fields label {flex:1 1 130px;}
+  .dls-ai-prepare .dls-port-fields label:has(.dls-forward-shape) {flex-basis:100%;}
+}
+/* Native dialog handles focus containment and Escape even in a narrow dock. */
+.dls-root .dls-review-dialog {
+  color:var(--dls-ink);background:var(--dls-surface);border:1px solid var(--dls-stroke);border-radius:16px;
+  width:min(540px,calc(100vw - 28px));max-width:none;max-height:calc(100dvh - 32px);padding:0;
+  margin:auto;overflow:hidden;font-size:13px;line-height:1.65;box-shadow:0 22px 72px color-mix(in srgb,var(--dls-ink) 14%,transparent);
+}
+.dls-root .dls-review-dialog[open] {display:flex;flex-direction:column;}
+.dls-review-dialog::backdrop {background:color-mix(in srgb,var(--dsw-alias-bg-base,Canvas) 60%,transparent);backdrop-filter:blur(3px);}
+.dls-review-dialog header,.dls-review-dialog footer {display:flex;align-items:center;gap:8px;padding:16px 20px;flex:none;}
+.dls-review-dialog header {justify-content:space-between;align-items:flex-start;border-bottom:1px solid var(--dls-line);}
+.dls-review-dialog header small {color:var(--dls-brand);font-weight:650;}
+.dls-review-dialog h2 {margin:1px 0 0;font-size:19px;line-height:1.45;font-weight:650;}
+.dls-root .dls-review-dialog header button {background:none;border:0;font-size:20px;line-height:1;padding:3px 8px;}
+.dls-review-scroll {overflow:auto;overscroll-behavior:contain;padding:14px 20px;min-height:0;}
+.dls-review-scroll dl {display:grid;gap:6px;margin:10px 0 14px;}
+.dls-review-scroll dl>div {display:grid;grid-template-columns:5em minmax(0,1fr);gap:10px;}
+.dls-review-scroll dt {color:var(--dls-muted);}
+.dls-review-scroll dd {margin:0;overflow-wrap:anywhere;user-select:text;}
+.dls-review-scroll .dls-review-warning {border-radius:9px;border-inline-start:3px solid var(--dls-error);background:color-mix(in srgb,var(--dls-error) 6%,var(--dls-surface));padding:10px 13px;margin:12px 0;}
+.dls-review-warning p:last-child {margin-bottom:0;}
+.dls-review-scroll .dls-review-warning[data-partial=false] {border-color:var(--dls-brand);background:var(--dls-accent);}
+.dls-review-scroll .dls-review-changed {color:var(--dls-brand);font-weight:600;}
+.dls-review-inputs {display:grid;gap:4px;padding:10px 12px;margin:8px 0 12px;background:var(--dls-fill);border-radius:9px;font-size:12px;user-select:text;}
+.dls-review-scroll details {color:var(--dls-muted);font-size:12px;}
+.dls-review-scroll details pre {white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;color:var(--dls-ink);font:12px/1.7 var(--dls-mono);}
+.dls-review-dialog footer {padding-block:13px;justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--dls-line);}
+.dls-root .dls-review-dialog footer .dls-permission-switch {color:var(--dls-error);border-color:currentColor;font-weight:600;}
+@media (max-width:520px){.dls-review-dialog footer {padding:12px;}.dls-review-dialog footer button {flex:1 1 auto;}.dls-review-scroll {padding-inline:14px;}}
+@media (max-height:460px){.dls-review-dialog header,.dls-review-dialog footer {padding-block:7px;}.dls-review-dialog header small {display:none;}}

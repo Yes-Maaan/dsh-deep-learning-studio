@@ -145,6 +145,11 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
   check(value.status==='ready','未通过前向预检。')
   const partial=enforcement==='partial'
   const allowed=mode!=='read-only'&&(!partial||mode==='danger-full-access')
+  const blockedReason=allowed?null:mode==='read-only'?'read-only':'partial-protection'
+  const reason=blockedReason==='read-only'?'当前会话只读，无法保存前向记录。':
+    blockedReason==='partial-protection'?'工作区写入模式要求完整的只读保护，当前宿主只能提供部分保护。':''
+  const next=partial?'仅当你信任此入口时，才可手动切换到完全访问，重新分析并预检，再单独确认本次运行。':
+    '如需运行，请手动切换到工作区写入，重新分析并预检。'
   const detail=spec.inputs.map(x=>x.kind==='tensor'?`${x.name} [${x.shape.join(', ')}] ${x.dtype} · ${x.fill==='small'?'小随机数 0.01～0.1':x.fill}`:`${x.name} = ${x.value??'None'}`)
   const summary=[
     `${spec.entry.file} · ${spec.entry.name}  L${spec.entry.line}${spec.entry.preset?' · '+spec.entry.preset.name:''}`,
@@ -154,8 +159,8 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
     `合成输入 · 随机种子 ${spec.seed} · CPU 单线程 · 120 秒 · 最多 64 MiB 输入`,
     '仅执行一次前向，不主动加载外部权重或业务样本。记录在当前项目 .dlstudio 中，包含张量形状、统计和可确认的尺寸及开关参数，不保存张量原值。',
     partial?'宿主仅提供部分只读保护。执行项目代码可能读写文件或访问网络，请仅对可信入口确认。':'宿主提供只读文件保护，不能保证网络隔离。仅确认可信入口。',
-    !allowed?(mode==='read-only'?'当前会话只读，不能运行。':'当前会话没有完整保护，不能运行。'):'',
-    `本次预检 ${value.launchDigest.slice(0,16)} · 五分钟内有效`
+    blockedReason?reason+next:'',
+    `本次预检 ${value.launchDigest.slice(0,16)}`
   ].filter(Boolean).join('\n')
-  return {summary,version,projectId,launchDigest:value.launchDigest,allowed,partial}
+  return {summary,version,projectId,launchDigest:value.launchDigest,allowed,partial,blockedReason}
 }

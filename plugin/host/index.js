@@ -237,7 +237,8 @@ export function apply(ctx) {
         const ticket=result.allowed?randomBytes(32).toString('hex'):null
         const expires=ticket?Date.now()+300000:null
         if(ticket)state.ticket={...result,ticket,quick:true,revision,graph,spec,python,expires,order:state.paintOrder}
-        return {ticket,expires,summary:result.summary,partial:result.partial,allowed:result.allowed}
+        const summary=result.summary+(ticket?' · 五分钟内有效':' · 未签发确认票')
+        return {ticket,expires,summary,mode,blockedReason:result.blockedReason,partial:result.partial,allowed:result.allowed}
       }
       // A verified run receipt, never a client-supplied event list, is the
       // only source of measured shapes in a static diagram export.

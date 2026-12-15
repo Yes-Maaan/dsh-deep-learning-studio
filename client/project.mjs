@@ -147,14 +147,14 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
   }
 
   function MethodPicker({graph,disabled,program,ai,existing,armed}){
-    const option=(icon,title,copy,action,fn)=>h('button',{type:'button',className:'dls-method',onClick:fn,disabled,'aria-label':title},
+    const option=(icon,title,copy,action,fn)=>h('button',{type:'button',className:'dls-method',onClick:fn,disabled,'aria-label':armed?`${t(title)} · ${t(action)}`:t(title)},
       h('svg',{width:40,height:40,viewBox:'0 0 40 40',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinejoin:'round',strokeLinecap:'round','aria-hidden':true},
         h('path',{d:icon})),h('strong',null,t(title)),h('span',null,t(copy)),h('em',null,t(action),'　→'))
     return div('method-picker',h('small',null,t('模型结构分析')),h('h2',null,t('选择分析方式')),
       h('p',null,t('当前入口'), '　',h('code',null,graph.name)),
       div('method-options',
         option('M5 5h12v9H5zM5 26h12v9H5zM23 15h12v10H23zM11 14v6h12M11 26v-6',
-          '程序直出','本地解析源码与配置，直接查看结构、推荐形状和数据流。无需发送消息。','查看程序分析',program),
+          '程序直出','本地解析源码与配置，直接查看结构、推荐形状和数据流。无需发送消息。',armed?'按预约运行一次':'查看程序分析',program),
         option('M6 7h22v7M6 7v21h5v6l8-6h6M29 13l2.8 7.2L39 23l-7.2 2.8L29 33l-2.8-7.2L19 23l7.2-2.8zM12 14h8M12 20h3',
           'AI + Skill','先用小尺寸输入记录一次前向，再由你编辑并发送绘图草稿。实测仅提供本轮脱敏调用、形状和依赖。',armed?'按预约运行一次':'准备一次前向',ai)),
       div('method-footer',h('span',null,t(armed?'已预约本次前向。选择分析方式后，预检仍有效时运行一次。':'仅在你授权后运行。也可在 AI + Skill 中选择仅按源码分析。')),
@@ -369,7 +369,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       draftError?div('draft-alert',h('span',{role:'alert'},draftError),draft!=='expired'&&btn('重试准备草稿',()=>prepareDraft(),{disabled:busy||!!incoming})):null
     const sourceAction=btn('仅按源码分析',sourceOnly,{disabled:busy||!!incoming,title:t('跳过实测，准备不关联运行记录的新草稿')})
     return h('section',{className:'dls-project-models',hidden:!visible,
-      onKeyDownCapture:e=>{if(visible&&modelPane&&enabled&&!showingRun)studioDebugKey(e,debug)}},
+      onKeyDownCapture:e=>{if(visible&&modelPane&&enabled&&!showingRun&&!e.target?.closest?.('.dls-review-dialog'))studioDebugKey(e,debug)}},
       div('project-options',
         h('strong',null,t('源码模型')),view?.graph.nodes[0].framework&&note(view.graph.nodes[0].framework),
         !!catalog?.models?.length && h('select',{'aria-label':t('选择模型入口'),value:choice,disabled:busy,
@@ -399,9 +399,11 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       view&&(!handover||binding)&&h('div',{className:preparing?'dls-method-home dls-ai-prepare':choosing?'dls-method-home':'dls-analysis-flow'},
         choosing&&h(MethodPicker,{graph,armed,disabled:busy||!!incoming,program:useProgram,ai:useAI,existing:useExisting}),
         preparing&&div('method-picker',h('small',null,t('AI + Skill')),h('h2',null,t('准备一次前向')),
-          div('method-footer',h('span',null,t('输入齐备后自动只读预检。确认运行后生成可编辑草稿，由你发送。实测仅提供本轮脱敏调用、形状和依赖，不含张量值。')),sourceAction)),
+          h('p',null,t('输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。')),
+          !graph.nodes[0]?.signature?.entry&&sourceAction),
         h('div',{className:'dls-prepare-run',hidden:showingRun||handover},h(api.panelBoundary,{key:`inputs-${graph.revision}-${round.editorId||round.requestId}`},
-          h(Forward,{graph,debug:enabled?debug:null,visible:visible&&!showingRun&&!handover,modelPane,python,onShapes:fill,onDirty,analysis:round,onArmed,
+          h(Forward,{graph,debug:enabled?debug:null,visible:visible&&!showingRun&&!handover,modelPane,python:python.trim(),onShapes:fill,onDirty,analysis:round,onArmed,
+            onSourceOnly:preparing&&!busy&&!incoming?sourceOnly:null,
             suppliedShapes:round.mode==='ai'&&!preparing?(binding?round.shapes:graph.drawing?.shapes):undefined,displayId:graph.drawing?.id,
             onInvalidate:clearResult,onPending,onRetry:id=>change(current=>studioRetryForward(current,id)),onRecord:(record,next,message)=>{
               latest(record);onDirty(false);showResult(true)

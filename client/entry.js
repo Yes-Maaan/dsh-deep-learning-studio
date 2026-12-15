@@ -14,6 +14,22 @@ function studioClient(React, css, copies) {
       const t = text => keys.has(text) ? translate(keys.get(text)) : text
       const WorkspaceHome=createWorkspaceHome(React,ctx,t)
       const projectTabs=createProjectTabs(React,ctx,t)
+      // 单独订阅可选命名空间，缺少权限插件时工作台其余功能仍可使用。
+      let permissionPresets
+      ctx.inject(['remote','remote.permissionPresets'],child=>{
+        child.effect(()=>{
+          const service=child.remote.permissionPresets
+          permissionPresets=service
+          return ()=>{if(permissionPresets===service)permissionPresets=undefined}
+        })
+      })
+      const forwardServices={
+        presets:()=>permissionPresets,
+        current(sessionId,workspace){
+          const row=studioWorkspaceSession(ctx.sessions.list.getSnapshot(),null,sessionId)
+          return !!row && projectTabs.mounted()===sessionId && studioWorkspaceKey(row.path)===studioWorkspaceKey(workspace)
+        }
+      }
       async function createProject(sessionId,name,workspace) {
         const signal=AbortSignal.timeout(45000)
         return ctx.sessions.using(sessionId,{source:'dlStudio',signal},async ref=>{
@@ -32,7 +48,7 @@ function studioClient(React, css, copies) {
         const [generation,setGeneration] = React.useState(0)
         const runtime = React.useMemo(() => {
           const controller = new AbortController()
-          const api = studioBridge(ctx,binding,controller.signal,t)
+          const api = studioBridge(ctx,binding,controller.signal,t,forwardServices)
           api.extensions = extensions
           api.formulaFor = formulaFor
           api.panelBoundary = PanelBoundary

@@ -1,6 +1,7 @@
 import { studioDtypes, studioPortKind, studioPortShape, resolveStudioDraft, studioSmallShapes, studioInputBytes } from '../plugin/core/input-spec.js'
 import { studioStepAvailability, studioDebugActions } from './debug.mjs'
 import { studioMeasuredRound } from './analysis.mjs'
+import { createForwardReview, studioForwardApproval, studioForwardStatus, studioReviewPreflight } from './forward-review.mjs'
 import { architectureBreakpoint, architectureBreakpointLimit, architectureObservation } from './architecture.mjs'
 
 const forwardShape = dims => dims ? `[${dims.map(n=>n??'?').join(', ')}]` : ''
@@ -150,6 +151,7 @@ export function studioCancelledForward(round,state,record,error){
 }
 export function createForward(React,api){
   const {createElement:h,useEffect,useMemo,useRef,useState}=React
+  const ForwardReview=createForwardReview(React,api)
   const {t}=api
   const button=(label,onClick,props)=>h('button',{type:'button',onClick,...props},t(label))
   const note=text=>h('small',null,text)
@@ -296,7 +298,7 @@ export function createForward(React,api){
       h('span',{role:debug.error||(!result&&alert)?'alert':'status',title:text,'data-paused':paused},text))
   }
 
-  function Editor({graph,visible,modelPane=true,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes,analysis,onArmed,onRetry,debug}){
+  function Editor({graph,visible,modelPane=true,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes,analysis,onArmed,onRetry,debug,onSourceOnly}){
     const {entry,inputs:ports}=signature
     const early=analysis?.phase==='choice', ready=analysis?.phase==='ready',ai=analysis?.phase==='forward'&&analysis.mode==='ai'
     const {sessionId,workspace}=api.context()
@@ -306,7 +308,9 @@ export function createForward(React,api){
     const [small,setSmall]=useState(!!analysis),[adopted,adopt]=useState(false)
     const [params,setParams]=useState(()=>Object.fromEntries((entry.required||[]).map(k=>[k,''])))
     const [bindings,setBindings]=useState(''),[path,setPath]=useState(reused || python || '')
-    const [open,expand]=useState(false),[preview,show]=useState(null),[trust,accept]=useState(false)
+    const [open,expand]=useState(false),[preview,show]=useState(null)
+    const [review,showReview]=useState(false),[switched,markSwitched]=useState(false)
+    const prompted=useRef(false)
     const [pending,wait]=useState(''),[error,report]=useState(''),[status,say]=useState('')
     const request=useRef(null),resultPanel=useRef(null),live=useRef(null),touched=useRef(false)
     const drawer=useRef(null),controls=useRef(null),autoScope=useRef(null)
@@ -328,6 +332,11 @@ export function createForward(React,api){
     const inputShapes=resolved.inputs?.map(row=>row.shape??null)
     const shapes=JSON.stringify(((adopted || !small) && inputShapes) || suppliedShapes || [])
     const scope=JSON.stringify([project,graph.id,graph.revision,path.trim(),resolved])
+    const current=useRef(null)
+    React.useLayoutEffect(()=>{
+      current.current={scope,visible:visible&&modelPane,requestId:analysis?.requestId}
+      return ()=>{current.current=null}
+    },[scope,visible,modelPane,analysis?.requestId])
     useEffect(()=>{onShapes(previous=>JSON.stringify(previous)===shapes?previous:JSON.parse(shapes))},[shapes,onShapes])
     const supplied=JSON.stringify(suppliedShapes || [])
     useEffect(()=>{
@@ -360,13 +369,13 @@ export function createForward(React,api){
         request.current=null;release();onPending(false)
       }
     },[onPending])
-    useEffect(()=>{if(!visible)leave()},[visible])
+    useEffect(()=>{if(!visible||!modelPane)leave()},[visible,modelPane])
     useEffect(()=>{
       if(!preview?.ticket)return
       const expire=()=>{
         if(live.current?.ticket!==preview.ticket)return
         const prior=live.current.armed
-        reset();report(t(prior?'预约已过期，本次不会自动运行。请重新预检。':'预检已过期，请重新预检。'))
+        reset(true);report(t(prior?'预约已过期，本次不会自动运行。请重新预检。':'预检已过期，请重新预检。'))
       }
       const timer=setTimeout(expire,Math.max(0,preview.expires-Date.now()))
       return ()=>clearTimeout(timer)
@@ -393,7 +402,7 @@ export function createForward(React,api){
     useEffect(()=>{
       if(!studioAutoPreflight(analysis,launch,{visible,modelPane,permit,preview,pending,scope,previous:autoScope.current}))return
       const timer=setTimeout(()=>{
-        if(!document.hidden&&api.modelPaneActive?.()&&!request.current&&!live.current)submit('preview')
+        if(!document.hidden&&api.modelPaneActive?.()&&!request.current&&!live.current)submit('preview',false,true)
       },400)
       return ()=>clearTimeout(timer)
     },[ai,visible,modelPane,permit,preview,pending,launch.field,scope])
@@ -412,20 +421,26 @@ export function createForward(React,api){
       switchDebug(id==='debug')
     }
     React.useLayoutEffect(()=>{
-      if(!visible||!modelPane||!open)return
+      if(!visible||!modelPane||!open||review)return
       if(preview||error){resultPanel.current?.scrollIntoView({block:'nearest'});return}
-      if((!debugging&&!ai)||!attempt||!drawer.current)return
+      if(!attempt||!drawer.current)return
       const issue=drawer.current.querySelector('[data-problem=true]')
+      if(!issue)return
+      const parent=issue.closest('details')
+      if(parent)parent.open=true
       const target=issue?.matches('input,select,button')?issue:issue?.querySelector('[data-confirm],.dls-forward-shape,.dls-forward-path')||
-        issue?.querySelector('input:enabled,select:enabled,button:enabled')||drawer.current.querySelector('[role=alert]')
+        issue?.querySelector('input:enabled,select:enabled,button:enabled,summary')||issue
       target?.focus({preventScroll:true});target?.scrollIntoView({block:'center'})
-    },[attempt,preview,error,visible,modelPane,open,debugging,ai])
-    function reset(){release();arm(null);show(null);accept(false);report('');say('')}
+    },[attempt,preview,error,visible,modelPane,open,debugging,ai,review])
+    function reset(keepReview=false){
+      release();arm(null);show(null);report('');say('')
+      if(!keepReview){showReview(false);markSwitched(false)}
+    }
     function switchDebug(next){
       if(!canDebug || request.current || live.current?.armed)return
       if(debug.status!=='idle')debug.dismiss()
       if(next)debug.enterDetail()
-      inspect('');setDebugMode(next);expand(true);accept(false);say('')
+      inspect('');setDebugMode(next);expand(true);say('')
     }
     // Only an explicit launch request opens the drawer and attempts a read-only preflight.
     // A repeat click must direct the user to the blocker even when the drawer was already open.
@@ -434,14 +449,13 @@ export function createForward(React,api){
       if(debug.preflightToken===handledCheck.current)return
       handledCheck.current=debug.preflightToken
       if(!debug.preflightToken||!visible||!modelPane||!canDebug||request.current||document.hidden)return
-      if(!debugging)accept(false)
       inspect('');setDebugMode(true);expand(true);refocus(n=>n+1);say('');report('')
-      if(launch.field==='preview')submit('preview')
+      if(preview)showReview(true)
+      else if(launch.field==='preview')submit('preview')
     },[debug?.preflightToken])
-    const debugState={debug,analysis,permit,preview,trust,scope}
-    async function startDebug(event){
+    async function startDebug(event,trust){
       if(!debugging || debug.locked || !visible || !modelPane || document.hidden || request.current || resolved.error || !validPath)return
-      const confirmation=studioConsumeDebugTicket(debugState,live,event.isTrusted)
+      const confirmation=studioConsumeDebugTicket({debug,analysis,permit,preview,trust,scope},live,event.isTrusted)
       if(!confirmation)return
       const token=request.current={run:true,action:'debug'}
       reset();closeDrawer();setDebugMode(false)
@@ -456,9 +470,10 @@ export function createForward(React,api){
       change(setRows,studioForwardEdit(ports,draft,i,patch))
     }
     function skip(){reset();adopt(false);expand(false);setDebugMode(false);say('已跳过一次前向')}
-    async function submit(action){
+    async function submit(action,trust=false,automatic=false){
       if(!visible || !modelPane || document.hidden || request.current || resolved.error || !validPath)return
       const run=action==='run' || action==='after'
+      if(action==='after')trust=permit?.trustPartial===true
       if(action!=='preview' && (!studioForwardGate(preview,trust) || preview.scope!==scope || live.current?.ticket!==preview.ticket))return
       if(action==='after' && (!live.current.armed || studioForwardTransition(permit,analysis,visible,scope).action!=='consume'))return
       if(action==='arm' && (!early || !(preview.expires>Date.now()) || !/^[a-f0-9]{32}$/.test(analysis.requestId)))return
@@ -469,6 +484,7 @@ export function createForward(React,api){
       onPending(true);onInvalidate(null);onDirty?.(true);touched.current=true;adopt(true)
       if(run){live.current=null;onArmed?.(false)}
       if(action!=='arm')reset()
+      else showReview(false)
       wait(run?'正在执行一次前向…':action==='arm'?'正在预约…':'正在预检…')
       try{
         if(action==='preview'){
@@ -479,6 +495,9 @@ export function createForward(React,api){
           if(result.allowed && result.ticket && project)trustedPython={project,path:path.trim()}
           live.current=result.ticket?{ticket:result.ticket}:null
           show({...result,scope,early})
+          if((!automatic||!prompted.current)&&!document.hidden&&api.modelPaneActive?.()){
+            prompted.current=true;showReview(true)
+          }
           return
         }
         if(action==='arm'){
@@ -486,7 +505,7 @@ export function createForward(React,api){
           if(request.current!==token || token.ignore || token.cancelling || live.current?.ticket!==preview.ticket){revoke(preview.ticket);return}
           if(result.armed!==true || !(result.expires>Date.now()))throw new Error(t('预约无效，请重新预检。'))
           live.current.armed=true
-          arm({scope,shapes:JSON.stringify(inputShapes),requestId:analysis.requestId,mode:analysis.mode,expires:result.expires})
+          arm({scope,shapes:JSON.stringify(inputShapes),requestId:analysis.requestId,mode:analysis.mode,expires:result.expires,trustPartial:preview.partial&&trust===true})
           show({...preview,expires:result.expires});onArmed?.(true);expand(false);say('已预约，选择分析方式后运行一次')
           return
         }
@@ -536,6 +555,49 @@ export function createForward(React,api){
         token.cancelling=false;report(t('撤销请求失败。')+showError(e));wait('等待任务结束…')
       }}
     }
+    function dismissReview(){
+      // Dismissing the modal can stop our checks, not undo a DSH setting that
+      // the user already chose. Never consume a late preflight automatically.
+      const token=request.current
+      if(token?.action==='recheck')token.ignore=true
+      showReview(false)
+    }
+    async function recheck(event){
+      if(!review||request.current||!visible||!modelPane||document.hidden||resolved.error||!validPath)return
+      const token=request.current={action:'recheck'}
+      const valid=()=>request.current===token&&!token.ignore&&current.current?.visible===true&&
+        current.current.scope===scope&&current.current.requestId===analysis?.requestId&&!document.hidden&&api.modelPaneActive?.()===true
+      reset(true);onPending(true);onInvalidate(null);onDirty?.(true)
+      if(ai)autoScope.current=scope
+      wait(event?'正在切换会话权限…':'正在重新核对入口…')
+      try{
+        const result=await studioReviewPreflight(api,{event,valid,graph,python,preview,inputs:resolved.inputs,params:resolved.params,
+          path:path.trim(),switched:()=>{markSwitched(true);wait('正在重新核对入口和输入…')}})
+        if(!valid()||!result){
+          if(result?.ticket)revoke(result.ticket)
+          if(request.current===token)say(event?'未运行前向，请核对会话权限并重新检查。':'已放弃重新检查，未运行前向。')
+          return
+        }
+        live.current=result.ticket?{ticket:result.ticket}:null
+        if(result.mode)markSwitched(was=>was&&result.mode==='danger-full-access')
+        show({...result,scope,early})
+      }catch(e){
+        if(request.current===token)report(showError(e))
+      }finally{
+        if(request.current===token){request.current=null;wait('');onPending(false)}
+      }
+    }
+    function approve(event){
+      if(!review||request.current||permit||pending||resolved.error||!validPath)return
+      const confirmation=studioForwardApproval({event,preview,scope,live:live.current,status:step,
+        visible:visible&&modelPane&&!document.hidden&&api.modelPaneActive?.()===true})
+      if(!confirmation){
+        if(event.isTrusted&&event.detail<=1){reset(true);report(t('本次预检已失效，请重新检查。'))}
+        return
+      }
+      if(debugging)return startDebug(event,confirmation.trustPartial)
+      return submit(early?'arm':'run',confirmation.trustPartial)
+    }
     function portEditor(port,i){
       const row=rows[i], kinds=forwardKinds(port), dims=studioPortShape(port,rows)
       const constraints=Object.entries(port.divisible || {}).map(([axis,n])=>`第 ${Number(axis)+1} 轴须能被 ${n} 整除`)
@@ -544,95 +606,114 @@ export function createForward(React,api){
       const source=[formatSource(port.source),Array.isArray(port.evidence)?port.evidence.join(' · '):port.evidence,port.recommendation].filter(Boolean).join(' · ')
       const suggestion=tensor && forwardTemplate(port,rows,i).suggestedShape
       const problem=launch.field===`input:${i}`
+      const details=[source,port.keywordOnly&&t('仅限关键字参数'),row.supplied&&t('会话指定形状'),
+        suggestion&&`${t(dims?'建议补全':'建议形状')} ${suggestion}`,port.whenNone&&`${port.whenNone.param}=None 时 ${forwardShape(port.whenNone.shape)}`,
+        ...constraints].filter(Boolean)
       return h('div',{key:port.name,className:'dls-forward-port','data-problem':problem||undefined},
-        h('div',null,h('strong',null,port.name),port.optional && note(t(kinds.includes('none')?'可选 · 默认 None':'可选')),port.keywordOnly && note(t('仅限关键字参数')),
-          note(t(studioPortKind(port)==='unknown'?'建议张量，可更改类型':forwardTypes[studioPortKind(port)])),
-          dims && h('code',null,forwardShape(dims)),suggestion && note(`${t(dims?'建议补全':'建议形状')} ${suggestion}`),
-          tensor && !dims && !port.recommendedShape && !port.example && note(t('秩未知，请按实际轴数修改')),
-          row.supplied && row.kind==='tensor' && note(t('会话指定形状')),
-          port.whenNone && note(`${port.whenNone.param}=None 时 ${forwardShape(port.whenNone.shape)}`),
-          constraints.length>0 && note(constraints.join(' · '))),
-        source && (debug?h('details',null,h('summary',null,t('形状依据')),note(source)):note(source)),
-        h('div',null,kinds.length>1 && select('类型',row.kind,kinds.map(k=>[k,forwardTypes[k]]),kind=>edit(i,{kind,value:''})),
-          row.kind==='none' && tensor && button(`${t('启用张量')} ${row.dtype} ${row.shape}`,()=>edit(i,{kind:'tensor'})),
+        h('div',{className:'dls-port-heading'},h('strong',null,port.name),dims&&h('code',null,forwardShape(dims)),
+          !dims&&row.kind==='tensor'&&note(t('请核对轴数与尺寸')),
+          row.kind==='none'&&note(t('本次省略')),studioPortKind(port)==='unknown'&&note(t('可更改类型'))),
+        h('div',{className:'dls-port-fields'},kinds.length>1 && select('类型',row.kind,kinds.map(k=>[k,forwardTypes[k]]),kind=>edit(i,{kind,value:''})),
+          row.kind==='none' && tensor && note(`${row.dtype} ${row.shape}`),
           row.kind==='tensor' && field('形状',row.shape,shape=>edit(i,{shape}),{className:'dls-forward-shape',placeholder:t('请填写各轴尺寸'),maxLength:512}),
           row.kind==='tensor' && select('数据类型',row.dtype,Object.keys(studioDtypes).map(k=>[k,k]),dtype=>edit(i,{dtype,fill:['randn','small'].includes(row.fill) && !dtype.includes('float')?'zeros':row.fill})),
           row.kind==='tensor' && select('填充',row.fill,[['zeros','全零'],['ones','全一'],...(row.dtype.includes('float')?[['small','小随机数 0.01～0.1'],['randn','标准正态']]:[])],fill=>edit(i,{fill})),
-          row.kind==='tensor' && pendingAdvice && button(row.suggestedShape?(row.suggestedDtype?'确认形状和数据类型建议':'确认形状建议'):'确认数据类型建议',()=>edit(i,{suggestedShape:null,suggestedDtype:null}),{'data-confirm':true}),
           row.kind==='bool' && select('布尔值',String(row.value),[['','请选择'],['true','True'],['false','False']],v=>edit(i,{value:v===''?'':v==='true'})),
-          row.kind==='scalar' && field('数值',row.value,value=>edit(i,{value})),
+          row.kind==='scalar' && field('数值',row.value,value=>edit(i,{value}))),
+        row.kind==='tensor' && pendingAdvice && button(row.suggestedShape?(row.suggestedDtype?'确认形状和数据类型建议':'确认形状建议'):'确认数据类型建议',()=>edit(i,{suggestedShape:null,suggestedDtype:null}),{'data-confirm':true}),
+        problem&&h('small',{className:'dls-field-error'},missing),
+        (details.length>0||Array.isArray(port.example))&&h('details',{className:'dls-port-explanation'},h('summary',null,t('形状依据')),
+          ...details.map((text,index)=>h('p',{key:index},text)),
           row.kind==='tensor' && Array.isArray(port.example) && button(`使用示例 ${forwardShape(port.example)}`,()=>edit(i,{shape:forwardShape(port.example)}))))
     }
-    const summary=rows.map((row,i)=>h('code',{key:row.name,title:[ports[i].recommendation,ports[i].evidence,formatSource(ports[i].source)].filter(Boolean).join(' · ')},
+    const summary=rows.map((row,i)=>h('code',{key:row.name},row.kind==='none'?`${row.name} = None`:
       studioForwardSummary(ports[i],row,resolved.inputs?.[i]?.shape,t),row.kind==='tensor' && ` · ${{small:'0.01～0.1',randn:'标准正态',zeros:'全零',ones:'全一'}[row.fill]}`))
     const estimate=inputShapes?`${studioInputBytes(resolved.inputs).toLocaleString()} ${t('字节')}`:''
     const missing=launch.message&&t(launch.message)
+    const step=studioForwardStatus({preview,missing,field:launch.field,pending,error,permit,debugging,early,locked:debug?.locked})
+    const required=[],options=[]
+    for(const [i,port] of ports.entries())(port.optional?options:required).push(i)
+    const optionalNames=options.map(i=>ports[i].name).join('、')
     const interpreterField=()=>h('div',{'data-problem':launch.field==='python'||undefined},
       h(EnvironmentPicker,{key:project,active:visible&&modelPane,path,onPath:v=>change(setPath,v)}),
       reused && (path===reused?note(t('本会话在此项目中已通过预检')):button('复用上次解释器',()=>change(setPath,reused))))
-    const preflight=()=>button(ai&&missing?'定位缺项':small?'预检小尺寸输入':'预检输入',()=>missing?refocus(n=>n+1):submit('preview'),{disabled:!!missing&&!debugging&&!ai})
     const withdraw=()=>button('撤回预约',()=>{reset();say('已撤回预约')})
+    const next=()=>{
+      if(missing){expand(true);refocus(n=>n+1);return}
+      if(permit){reset();say('已撤回预约');return}
+      if(preview||error){showReview(true);return}
+      submit('preview')
+    }
     const docked=!!debug&&!early&&!permit
     const alert=!!error||!!(debugging&&open&&(missing||preview&&!preview.allowed))
     const message=pending||error||status||(permit?t('已预约，等待分析完成'):debug?.locked?t('请先完成当前操作或处理新图解。'):
-      preview&&!preview.allowed?t('预检未通过，当前权限不允许运行。'):
-      preview? t(preview.partial&&!trust?'预检完成，请核对风险并确认信任。':'预检完成，等待本人确认启动。'):
+      preview?t(step.title):
       debugging&&open?missing||t('已就绪，请预检输入。'):
       debug?.breakpoints.length?`${debug.breakpoints.length} ${t('个断点')} · F5 ${t(debug.stopOnEntry?'从入口单步':'运行到断点')}`:
       `${ports.length} ${t('个输入')} ${estimate} · ${t('在详细图点击「入」或「出」设断点')}`)
     const titles={debug:'调试设置',points:'断点管理',events:'调试详情',forward:'一次前向'}
     const heading=docked&&section&&h('div',{className:'dls-drawer-title'},
       h('strong',null,t(titles[section])),button('关闭',closeDrawer,{'aria-label':t('关闭侧栏'),disabled:!!pending}))
-    const keyDown=e=>{if(e.key==='Escape'&&!pending){e.stopPropagation();closeDrawer()}}
+    const keyDown=e=>{if(e.key==='Escape'&&!pending&&!review){e.stopPropagation();closeDrawer()}}
     const panelProps={className:'dls-debug-drawer',onKeyDown:keyDown,'aria-label':t(titles[section]||'调试设置')}
     const paramFields=Object.keys(params).map(key=>{
       const problem=launch.field===`param:${key}`
       return h('div',{key},field(key,params[key],v=>change(setParams,{...params,[key]:v}),
         {placeholder:t('必填，整数或 true / false'),'data-problem':problem||undefined,'aria-invalid':problem||undefined}))
     })
+    const attention=['error','permission','readonly','blocked','expired','missing','constraint','locked'].includes(step.kind)
+    const executionHint=debugging?t(debug.stopOnEntry?'确认后先停在根模块输入。':'确认后运行到所设断点。')+t(debugLimit):''
+    const sourceOnly=ai&&onSourceOnly?()=>{reset();onSourceOnly()}:null
+    const decision=h('div',{className:'dls-forward-decision','data-state':step.kind,ref:resultPanel},
+      h('div',{className:'dls-forward-feedback',role:attention?'alert':'status'},
+        h('strong',null,t(step.title)),step.hint&&h('span',null,t(step.hint)),
+        status&&!pending&&!permit&&!preview&&!error&&note(t(status))),
+      h('div',{className:'dls-forward-actions'},pending?h(React.Fragment,null,h('progress',{'aria-label':t(pending)}),
+        !docked&&pending&&request.current?.action!=='recheck'&&button('取消',cancel)):
+        h(React.Fragment,null,
+          sourceOnly&&button('仅按源码分析',sourceOnly,{title:t('跳过实测，准备不关联运行记录的绘图草稿')}),
+          !early&&!debugging&&!ai&&!permit&&button('跳过',skip),
+          step.kind!=='locked'&&button(step.action,next,{className:permit?'':'dls-primary','aria-haspopup':missing||permit?undefined:'dialog'}))))
+    const visibleForm=open||ai
     return h('section',{className:`dls-forward${docked?' dls-docked':''}`},
-      docked?h(DebugToolbar,{debug,visible,section,toggle,message,alert,pending,cancel,locked:!canDebug,controls}):h('div',{className:'dls-forward-head'},
+      docked?h(DebugToolbar,{debug,visible,section,toggle,message,alert,pending,cancel,locked:!canDebug,controls}):!ai&&h('div',{className:'dls-forward-head'},
         h('button',{type:'button',className:'dls-forward-line','aria-expanded':open,disabled:!!pending,onClick:()=>expand(!open)},
-          h('strong',null,t(debugging?'前向调试':early?'提前设置一次前向':ai?'核对本次前向输入':ready?'一次前向':'入口输入')),
-          h('span',{className:'dls-forward-summary'},summary.length?summary:t('未解析输入'),estimate && note(estimate)),
+          h('strong',null,t(early?'提前设置一次前向':ready?'一次前向':'入口输入')),
+          h('span',{className:'dls-forward-summary'},`${ports.length} ${t('个输入')}`,estimate && note(estimate)),
           h('span',null,t(pending || (open?'收起':status || (error?'查看错误':preview?'查看预检':'编辑输入'))),open?' ▴':' ▾')),
         !open && permit && withdraw(),
-        pending && button('取消',cancel),
-        !open && ready && !debugging && !pending && !permit && !status && h('div',{className:'dls-forward-actions'},
-          missing || preview?button(missing?'补全输入':'查看预检',()=>expand(true)):preflight(),button('跳过',skip))),
+        pending && !open && button('取消',cancel),
+        !open && ready && !pending && !permit && !status && h('div',{className:'dls-forward-actions'},
+          button(step.action,next),button('跳过',skip))),
       docked&&(section==='points'||section==='events')&&h('aside',panelProps,heading,section==='points'?
         h(Breakpoints,{debug,graph}):h(DebugPanel,{debug,close:closeDrawer})),
-      !docked&&!open && !status && (error || (ready&&missing)) && h('small',{className:'dls-forward-hint',role:'status'},error || missing),
-      open && !result && h('div',docked?{...panelProps,ref:drawer}:{className:'dls-inline-forward',ref:drawer},heading,
+      !docked&&!visibleForm && !status && (error || (ready&&missing)||preview) && h('small',{className:'dls-forward-hint',role:'status'},error || missing || t(step.title)),
+      visibleForm && !result && h('div',docked?{...panelProps,ref:drawer}:{className:'dls-inline-forward',ref:drawer},heading,
+      decision,
       h('div',{className:'dls-forward-body'},
         debugging&&h('div',{className:'dls-forward-setup'},
           h('strong',null,t(debug.stopOnEntry?'从入口单步':'运行到断点')),
-          debug.breakpoints.length>0&&note(`${debug.breakpoints.length} ${t('个断点')}`),
-          missing && h('span',{role:'alert',tabIndex:-1},missing)),
-        h('fieldset',{disabled:!!pending},paramFields.length>0&&h('legend',null,t('解释器与必填构造参数')),
-          interpreterField(),...paramFields),
-        note([entry.name,entry.preset?.name,formatSource(entry),entry.reason].filter(Boolean).join(' · ')),
-        ...(signature.warnings || []).map((text,i)=>h('p',{key:i},text)),
-        h('fieldset',{disabled:!!pending},
-          h('div',null,!small && button('建议小尺寸输入',()=>{adopt(false);change(setSmall,true)}),
-            small && note(t('批次优先取 1，序列参考 8，空间轴参考 32，按示例、共享维和整除要求调整。请核对窗口、步长、最小尺寸和掩码语义。')),
-            small && !adopted && !resolved.error && button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)})),
-          ...ports.map(portEditor),
-          h('div',null,field('维度绑定',bindings,value=>{touched.current=true;change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048,'data-problem':launch.field==='bindings'||undefined}),note(t('可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。')))),
-        estimate && note(`${t('预计合成输入')} ${estimate}`),!debugging&&!ai&&missing && note(missing),
-        preview && h('div',{className:'dls-forward-preview',ref:resultPanel},h('strong',null,t(permit?'已预约 · 选择分析方式后运行一次':'预检结果 · 尚未执行')),h('pre',null,preview.summary),
-          debugging && h('div',null,h('strong',null,t(debug.stopOnEntry?'确认后先停在根模块输入。':'确认后运行到所设断点。')),t(debugLimit)),
-          preview.ticket && note(`${t('有效至')} ${new Date(preview.expires).toLocaleTimeString()}`),
-          preview.partial && h('p',null,t('仅部分保护。项目代码可能访问网络或读写文件。仅完全访问会话可对可信入口逐次确认。')),
-          !preview.allowed && h('p',{role:'alert'},t('当前权限或保护条件不允许运行。')),
-          preview.partial && preview.allowed && h('label',null,h('input',{type:'checkbox',checked:trust,disabled:!!pending,onChange:e=>permit?reset():accept(e.target.checked && e.isTrusted===true)}),t('我信任这个入口，愿意承担本次运行的网络和文件风险'))),
-        error && h('p',{role:'alert',ref:resultPanel},error),
-        h('div',{className:'dls-forward-actions'},pending?h('progress',{'aria-label':t(pending)}):permit?withdraw():preflight(),
-          !pending && !permit && preview && (debugging?button('确认启动一次前向调试',startDebug,{className:'dls-primary',disabled:debug.locked||!studioDebugGate({...debugState,live:live.current})}):
-            button(early?'预约选择后运行一次':'确认运行一次前向',e=>{if(e.isTrusted)submit(early?'arm':'run')},{className:'dls-primary',disabled:!studioForwardGate(preview,trust)})),
-          !pending && !early && !debugging && !ai && button('跳过',skip),
-          ai&&missing&&h('span',{role:'alert',tabIndex:-1},missing),
-          !debugging&&note(t(pending || status || 'CPU 单线程 · 种子 17 · 限时 120 秒 · 64 MiB 仅限制合成输入，不含模型内存'))))))
+          debug.breakpoints.length>0&&note(`${debug.breakpoints.length} ${t('个断点')}`)),
+        h('fieldset',{disabled:!!pending,className:'dls-run-group'},h('legend',null,t('运行环境')),
+          interpreterField(),paramFields.length>0&&h('strong',null,t('必填构造参数')),...paramFields,
+          h('details',null,h('summary',null,t('模型入口')),note([entry.name,entry.preset?.name,formatSource(entry),entry.reason].filter(Boolean).join(' · ')))),
+        launch.field==='summary'?h('details',{className:'dls-run-fold','data-problem':true},h('summary',null,t('入口约束与处理方法')),
+          h('p',null,missing),h('p',null,t('核对入口和共享维度。至少启用一个张量输入。若源码中的维度约束冲突，请核对当前模型配置后重新分析。')),
+          ...(signature.warnings||[]).filter(text=>text!==missing).map((text,i)=>h('p',{key:i},text))):
+          (signature.warnings||[]).map((text,i)=>h('p',{key:i},text)),
+        h('fieldset',{disabled:!!pending,className:'dls-run-group'},
+          h('legend',null,t('合成输入'),note(`  ${required.length} ${t('个必填')} · ${options.length} ${t('个可选')}${estimate?' · '+estimate:''}`)),
+          ...required.map(i=>portEditor(ports[i],i)),
+          options.length>0&&h('details',{className:'dls-run-fold'},h('summary',null,t('可选输入'),'　',note(optionalNames)),
+            ...options.map(i=>portEditor(ports[i],i))),
+          h('details',{className:'dls-run-fold'},h('summary',null,t('维度绑定与输入建议'),bindings&&note(`  ${bindings}`)),
+            field('维度绑定',bindings,value=>{touched.current=true;change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048,'data-problem':launch.field==='bindings'||undefined}),
+            !small && button('建议小尺寸输入',()=>{adopt(false);change(setSmall,true)}),
+            small&&h('p',null,t('批次优先取 1，序列参考 8，空间轴参考 32。请核对固定轴、整除要求和掩码。')),
+            small&&!ai&&!adopted&&!resolved.error&&button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)}))),
+        note(t('CPU 单线程 · 种子 17 · 仅合成输入限 64 MiB，不含模型内存')))),
+      review&&visible&&modelPane&&h(ForwardReview,{state:step,preview,project:workspace,graph,entry,path:path.trim(),summary,estimate,
+        early,ai,debugging,debugHint:executionHint,switched,onDismiss:dismissReview,onRecheck:recheck,onApprove:approve,onSourceOnly:sourceOnly}))
   }
   return function Forward(props){
     const {graph,displayId}=props, signature=graph?.nodes?.[0]?.signature
