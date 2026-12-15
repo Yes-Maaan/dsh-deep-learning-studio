@@ -5,11 +5,38 @@ export function studioExperimentLabel(experiment){
   return [experiment.head.slice(0,10),experiment.file,experiment.mode==='light'?'轻量验证':'实验原始尺寸'].join(' · ')
 }
 
+export function studioExperimentGroups(files){
+  const groups=new Map()
+  for(const row of files){
+    const group=row.experimentId||''
+    if(!groups.has(group))groups.set(group,[])
+    const name=group||row.armId||row.profile||row.mapped?row.file.split('/').pop():row.file
+    const label=[name,row.armId,row.profile,row.reason].filter(Boolean).join(' · ')
+    groups.get(group).push({file:row.file,label})
+  }
+  for(const rows of groups.values()){
+    const seen=new Set(),duplicates=new Set()
+    for(const {label} of rows){if(seen.has(label))duplicates.add(label);seen.add(label)}
+    for(const row of rows)if(duplicates.has(row.label))row.label+=' · '+row.file
+  }
+  return groups
+}
+
+export function studioNeedsExperiment(catalog,graph,plan){
+  return !!graph&&(graph.mapped===true||!!catalog?.models?.some(row=>row.id===graph.id&&row.mapped))&&
+    !(plan?.mapped&&plan.model===graph.id&&plan.experiment)
+}
+
+export function studioExperimentScale(plan,modified){
+  const {head,file,mode}=plan.experiment
+  return {confirm:modified,selection:{head,file,mode:mode==='original'?'light':'original',selected:plan.model}}
+}
+
 // Only the short, validated identifier and scale cross the conversation boundary.
 export function studioExperimentPrompt(experiment){
   const {head,digest,mode}=experiment||{}
-  if(!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)||!/^([a-f0-9]{64})$/.test(digest)||!['light','original'].includes(mode))return ''
-  return `实验配置摘要 ${digest.slice(0,10)}，提交 ${head.slice(0,10)}，${mode==='light'?'轻量验证':'实验原始尺寸'}。优先采用实测证据，未覆盖处标明限制，不得将源码默认结构当作本轮实验配置。`
+  if(typeof head!=='string'||typeof digest!=='string'||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)||!/^([a-f0-9]{64})$/.test(digest)||!['light','original'].includes(mode))return ''
+  return `实验设置摘要 ${digest.slice(0,10)}，提交 ${head.slice(0,10)}，${mode==='light'?'轻量验证，勿将实测尺寸外推为原始尺寸':'实验原始尺寸'}。优先采用本次合成前向的实测形状与调用，标明未覆盖分支，不要用源码默认值替代实验设置。`
 }
 
 export function studioExperimentSettings(signature,plan,path){
@@ -44,6 +71,7 @@ export async function studioLoadExperiment(api,view,catalog,selection,python,val
   const first=await read(view.graph.id)
   if(!valid())return null
   if(first.choices?.length)return {choices:first.choices}
+  if(selection.selected&&first.model!==selection.selected)throw Error('所选入口已变化，请重新选择实验配置。')
   if(first.model!==view.graph.id){
     if(!catalog.models.some(m=>m.id===first.model))throw Error('配置入口未在扫描列表中，请重新扫描。')
     onSwitch?.()
@@ -53,7 +81,7 @@ export async function studioLoadExperiment(api,view,catalog,selection,python,val
   const plan=target===view?first:await read(target.graph.id)
   if(!valid())return null
   const {file,head,mode,digest}=plan.experiment
-  if(plan.choices?.length||(selection.selected&&plan.model!==selection.selected)||target.graph.projectId!==view.graph.projectId||plan.model!==first.model||plan.model!==target.graph.id||
+  if(plan.choices?.length||target.graph.projectId!==view.graph.projectId||plan.model!==first.model||plan.model!==target.graph.id||
     [first.experiment,selection].some(item=>item.file!==file||item.head!==head||item.mode!==mode)||first.experiment.digest!==digest)
     throw Error('项目、配置或模型入口已变化，请重新选择。')
   return {target,plan}
@@ -61,13 +89,15 @@ export async function studioLoadExperiment(api,view,catalog,selection,python,val
 
 // Host inspection changes the active entry before the plan or form is ready.
 // Until publication, an error or tab change must restore the previous revision.
-export async function studioApplyExperiment(api,{view,catalog,selection,python,path,history,valid,owned},publish){
+export async function studioApplyExperiment(api,{view,catalog,selection,python,path,history,valid,owned,expectedDigest},publish){
   let switched=false
   try{
     const loaded=await studioLoadExperiment(api,view,catalog,selection,python,valid,()=>{switched=true})
     if(!loaded||!valid())return
+    if(expectedDigest&&loaded.plan?.experiment.digest!==expectedDigest)throw Error('配置或本机补充已变化，请重新选择实验配置。')
     if(loaded.choices)return loaded.choices
     const {target,plan}=loaded,g=target.graph
+    if(studioNeedsExperiment(catalog,g,plan))throw Error('请从 AI + Skill 选择此入口对应的实验配置。')
     const settings=studioExperimentSettings(g.nodes[0].signature,plan,path)
     const updated=target===view?history:await api.measurementList(g).catch(e=>({rows:[],notice:String(e?.message||e)}))
     if(!valid())return
@@ -94,8 +124,21 @@ export function studioExperimentRequest(graph,resolved,experiment){
   return {model:graph.id,revision:graph.revision,inputs:resolved.inputs,params:resolved.params,experiment}
 }
 
-export function studioExperimentRoute(list,candidate){
-  return list.files.some(item=>!item.reason)?'experiment':candidate?'reuse':'forward'
+export function studioExperimentRoute(list,candidate,{refresh=false,needsConfig=false}={}){
+  return refresh||needsConfig||list.files.some(item=>!item.reason)?'experiment':candidate?'reuse':'forward'
+}
+
+export function studioExperimentNotice(list){
+  if(list.notice)return list.notice
+  if(!list.files.length)return '当前提交没有可用的实验配置。可刷新配置或选择原始模型入口。'
+  return list.files.some(item=>!item.reason)?'':list.files[0].reason
+}
+
+// Keep the editor identity and its plan while browsing. Only the explicit
+// custom-input action detaches the plan. Matching stays scoped to forward.
+export function studioExperimentNavigate(round,destination){
+  const custom=destination==='custom'
+  return {...round,mode:'ai',phase:custom?'forward':destination,plan:custom?undefined:round.plan}
 }
 
 export function studioExperimentHold(match){
@@ -126,6 +169,11 @@ export function useStudioExperimentMatch(React,api,graph,resolved,experiment,act
   return {...result,retry:()=>refresh(n=>n+1),retest:()=>setResult({request,notice:'已选择重新实测，请核对运行环境。'})}
 }
 
+export function studioExperimentSource(h,t,row,file){
+  const meta=[row.experimentId&&`${t('实验')} ${row.experimentId}`,row.armId&&`${t('实验臂')} ${row.armId}`,row.profile&&`${t('预设')} ${row.profile}`,row.mapped&&t('含本机补充')].filter(Boolean)
+  return h('details',null,h('summary',null,meta.join(' · ')||t('配置路径')),h('code',null,file))
+}
+
 export function createExperimentPicker(React,api){
   const {createElement:h,useState}=React,{t}=api
   return function ExperimentPicker({list,disabled,apply,edited,previous,refresh}){
@@ -137,14 +185,19 @@ export function createExperimentPicker(React,api){
       if(next){options(next);choose('')}
     }
     const item=list.files.find(row=>row.file===file)
+    const notice=studioExperimentNotice(list)
     const button=(text,onClick,props)=>h('button',{type:'button',disabled,onClick,...props},t(text))
     return h('section',{className:'dls-project-runs','aria-label':t('实验配置')},
       h('div',{className:'dls-method-footer'},h('strong',null,t('当前提交'), ' · ',list.head?.slice(0,10)),
         h('span',null,t('只读解析，按配置匹配入口。不会运行项目或发送消息。')),button('刷新配置',()=>{clear();refresh()})),
-      list.notice&&h('span',{role:'status'},list.notice),list.partial&&h('small',null,t('只列出部分配置，可缩小扫描范围后重试。')),
+      notice&&h('span',{role:'status'},t(notice)),list.partial&&h('small',null,t('只列出部分配置，可缩小扫描范围后重试。')),
       h('select',{value:item?file:'',disabled,'aria-label':t('选择实验配置'),onChange:e=>{clear();select(e.target.value)}},
         h('option',{value:''},t('请选择项目中的配置文件')),
-        list.files.map(row=>h('option',{key:row.file,value:row.file},row.file+(row.reason?' · '+row.reason:'')))),
+        ...Array.from(studioExperimentGroups(list.files),([group,rows])=>{
+          const items=rows.map(row=>h('option',{key:row.file,value:row.file,title:row.file},row.label))
+          return group?h('optgroup',{key:group,label:`${t('实验')} ${group}`},items):items
+        })),
+      item&&(item.experimentId||item.armId||item.profile||item.mapped)&&h('div',{className:'dls-run-evidence'},studioExperimentSource(h,t,item,file)),
       item?.reason&&h('span',{role:'alert'},item.reason),
       h('div',{className:'dls-method-footer'},...['original','light'].map(value=>button(value==='original'?'实验原始尺寸':'轻量验证',()=>{clear();scale(value)},{key:value,'aria-pressed':mode===value})),
         h('span',null,t('仅压缩允许变化的批量与空间轴。'))),
@@ -152,7 +205,7 @@ export function createExperimentPicker(React,api){
       choices&&h('select',{value:selected,disabled,'aria-label':t('选择本次实验入口'),onChange:e=>choose(e.target.value)},
         h('option',{value:''},t('请选择模型和预设')),
         choices.map(row=>h('option',{key:row.id,value:row.id},`${row.name} · ${row.file} L${row.line}`))),
-      edited&&h('strong',null,t('已有表单输入。应用配置会替换这些值，并可能切换模型。选择自定义输入可保留现有值。')),
+      edited&&h('strong',null,t('已有表单输入。应用配置会替换这些值，并可能切换模型。')),
       button(edited?'替换表单并核对配置':'载入配置并核对入口',load,{className:'dls-primary',disabled:disabled||!item||!!item.reason||!!choices&&!selected}))
   }
 }

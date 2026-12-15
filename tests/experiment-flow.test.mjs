@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {apply} from '../plugin/host/index.js'
+import {hash} from '../plugin/host/storage.js'
 import {env,gitExecutable,memoryStorage} from './project-fixture.mjs'
 import {experimentSettings,experimentTarget} from '../plugin/host/experiment-settings.js'
 import {parseExperiment} from '../plugin/host/experiment-parser.js'
@@ -34,6 +35,28 @@ const x={shape:[1,3],dtype:'float32',fill:'ones'}
 const config=width=>JSON.stringify({model:{file:'sample.py',factory:'build_model'},config:{width},inputs:{x},
   input:{file:'sample.py',factory:'build_input'},training:{log:'private-marker'}})
 const a='configs/a.json',b='configs/b.json'
+const presetSource=`from dataclasses import dataclass
+from torch import nn
+
+@dataclass(frozen=True)
+class Settings:
+    static_channels: int = 1
+
+SMALL = Settings(static_channels=1)
+
+class Net(nn.Module):
+    def __init__(self, cfg, n_env):
+        super().__init__()
+        self.out = nn.Linear(cfg.static_channels, n_env)
+
+    def forward(self, x):
+        return self.out(x)
+`
+const fast='configs/fast.json',identity={experiment_id:'demo',arm_id:'fast',profile:'small'}
+const training=JSON.stringify({...identity,batch_size:1,device:'cpu',seed:42})
+const mappedInput={...x,shape:[1,5]}
+const mapping=n_env=>JSON.stringify({version:1,profiles:[{file:fast,digest:hash(training),...identity,
+  model:{file:'sample.py',class:'Net',preset:'SMALL'},presetFields:{static_channels:5},params:{n_env},inputs:{x:mappedInput}}]})
 
 test('自带的两种实验配置与真实静态入口和客户端表单一致，不执行项目',async()=>{
   const root=fileURLToPath(new URL('../',import.meta.url))
@@ -59,9 +82,9 @@ test('自带的两种实验配置与真实静态入口和客户端表单一致�
   }
 })
 
-// Only the temporary repository and this toy model are run. The adapter counts
+// Only the temporary repository and its toy model are run. The adapter counts
 // real Python --run launches, including any accidental launch during reuse.
-async function fixture(t){
+async function fixture(t,{mapped=false}={}){
   const temp=await realpath(tmpdir()),root=await mkdtemp(path.join(temp,'studio-experiment-'))
   let command,dispose,runs=0,beforeRun
   t.after(async()=>{
@@ -74,12 +97,20 @@ async function fixture(t){
   const exe=await realpath(python),gitExe=await gitExecutable(),gitEnv={...env,GIT_CEILING_DIRECTORIES:temp}
   const git=(...args)=>execFileSync(gitExe,['-C',root,'-c','user.name=Test','-c','user.email=test@example.invalid',...args],{env:gitEnv,encoding:'utf8'}).trim()
   const setWidth=width=>writeFile(path.join(root,a),config(width))
+  const local=path.join(root,'.local','诊断')
+  const setEnvCount=count=>writeFile(path.join(local,'工作台前向.json'),mapping(count))
   await mkdir(path.join(root,'configs'))
-  await writeFile(path.join(root,'sample.py'),source)
-  await setWidth(5)
-  await writeFile(path.join(root,b),config(7))
+  await writeFile(path.join(root,'sample.py'),mapped?presetSource:source)
+  if(mapped){
+    await writeFile(path.join(root,fast),training)
+    await mkdir(local,{recursive:true})
+    await setEnvCount(7)
+  }else{
+    await setWidth(5)
+    await writeFile(path.join(root,b),config(7))
+  }
   git('init','-q','-b','main')
-  git('add','sample.py',a,b)
+  git('add','sample.py','configs')
   git('commit','-qm','initial')
   const head=git('rev-parse','HEAD')
   const sessions=new Map(),tools=new Map(),storage=memoryStorage(),signal=AbortSignal.timeout(110000)
@@ -125,11 +156,24 @@ async function fixture(t){
       assert.equal(result.kind,expected,`${action} ${result.text}`)
       return expected==='success'?JSON.parse(result.text):result.text
     }
-    const {models}=await send('inspectProject',{model:'',python:exe})
-    assert.equal(models.length,1)
-    const model=models[0].id
-    const {revision}=await send('inspectProject',{model,python:exe})
-    const target={model,revision}
+    const inspect=model=>send('inspectProject',{model,python:exe})
+    const {models}=await inspect('')
+    assert.equal(models.length,mapped?2:1)
+    const original=models.find(item=>!item.mapped).id
+    let model=original,graph=await inspect(original)
+    const signature=graph.nodes[0].signature
+    if(mapped){
+      assert.equal(signature.entry.preset.name,'SMALL')
+      assert.equal(signature.inputs[0].shape[1],1)
+      const redirect=await send('experimentPlan',{file:fast,head,model,mode:'original'})
+      model=models.find(item=>item.mapped===true).id
+      assert.notEqual(model,original)
+      assert.equal(redirect.model,model)
+      graph=await inspect(model)
+      assert.equal(graph.nodes[0].signature.inputs[0].shape[1],5)
+    }
+    const {revision}=graph
+    const target={model,revision},expectedInput=mapped?mappedInput:x
     async function plan(file){
       const mode='original'
       const result=await send('experimentPlan',{file,head,model,mode})
@@ -138,8 +182,8 @@ async function fixture(t){
       assert.equal(result.model,model)
       assert.match(experiment.digest,/^[a-f0-9]{64}$/)
       assert.deepEqual(experiment,{file,head,mode,digest:experiment.digest})
-      assert.deepEqual(inputs,[{name:'x',kind:'tensor',...x}])
-      assert.deepEqual(params,{})
+      assert.deepEqual(inputs,[{name:'x',kind:'tensor',...expectedInput}])
+      assert.deepEqual(params,mapped?{n_env:7}:{})
       return {...target,inputs,params,experiment}
     }
     const tool=args=>tools.get('dlstudio_graph').execute({...target,...args},{agent,signal})
@@ -150,7 +194,7 @@ async function fixture(t){
       assert.equal(measurement.experiment.mode,'original')
       assert.equal(measurement.experiment.commit,head.slice(0,12))
       assert.equal(measurement.origin.reused,reused)
-      assert.deepEqual(measurement.shapes,[[1,3]])
+      assert.deepEqual(measurement.shapes,[expectedInput.shape])
       assert.deepEqual(measurement.calls[0].outputs,[[1,width]])
       const receipt=JSON.parse(await tool({action:'display',requestId,measured:true,shapes:measurement.shapes}))
       const {drawing}=await send('readDrawing',{...target,displayId:receipt.id})
@@ -162,10 +206,58 @@ async function fixture(t){
       assert.ok((await send('quickArm',{ticket,requestId,trustPartial:false})).armed)
       return {ticket,requestId,mode:'ai-first',displayId:''}
     }
-    return {send,plan,arm,draw,tool}
+    return {send,plan,arm,draw,tool,async checkOriginal(){
+      assert.deepEqual((await inspect(original)).nodes[0].signature,signature)
+    }}
   }
-  return {client,head,setWidth,get runs(){return runs},intercept(fn){beforeRun=fn}}
+  return {client,head,setWidth,setEnvCount,get runs(){return runs},intercept(fn){beforeRun=fn}}
 }
+
+test('正式配置定位本机派生预设，静态签名、实际前向与复用一致，映射变化使旧依据失效',{skip:!python,timeout:120000},async t=>{
+  const repo=await fixture(t,{mapped:true})
+  const writer=await repo.client('writer','workspace-write')
+  const listing=await writer.send('experimentList')
+  assert.deepEqual(listing.files.filter(item=>!item.reason).map(item=>item.file),[fast])
+  const settings=await writer.plan(fast)
+  const {experiment,...plain}=settings
+  assert.notEqual(experiment.digest,hash(training))
+  await writer.send('quickPreview',{...plain,python:await realpath(python)},'error')
+  await writer.send('experimentMatch',{...settings,params:{n_env:8}},'error')
+  assert.equal((await writer.send('experimentMatch',settings)).row,null)
+  const requestId='1'.repeat(32),armed=await writer.arm(settings,requestId)
+  assert.equal(repo.runs,0)
+  const run=await writer.send('quickRunAfter',armed)
+  assert.equal(run.status,'completed')
+  assert.equal(run.persistent,true,run.measurementNotice)
+  assert.equal(run.measurementId,requestId)
+  await writer.draw(requestId,7,false)
+  await writer.checkOriginal()
+  assert.equal(repo.runs,1)
+
+  const reader=await repo.client('reader','read-only')
+  const current=await reader.plan(fast)
+  assert.deepEqual(current.experiment,experiment)
+  const {row}=await reader.send('experimentMatch',current)
+  assert.equal(row?.runId,run.runId)
+  const use={...current,runId:row.runId,legacy:false,requestId:'2'.repeat(32)}
+  const used=await reader.send('measurementUse',use)
+  assert.equal(used.sha256,run.sha256)
+  await reader.draw(use.requestId,7,true)
+
+  const pending='3'.repeat(32)
+  await reader.send('measurementUse',{...use,requestId:pending})
+  const inspect=()=>reader.tool({action:'inspect',compact:true,measurementId:pending})
+  assert.deepEqual(JSON.parse(await inspect()).measurement.calls[0].outputs,[[1,7]])
+  const next=await repo.client('next','workspace-write')
+  const ticket=await next.arm(await next.plan(fast),'4'.repeat(32))
+  await repo.setEnvCount(8)
+  await next.send('quickRunAfter',ticket,'error')
+  assert.doesNotMatch(await inspect(),/^\{/)
+  assert.doesNotMatch(await reader.tool({action:'display',requestId:pending,measured:true,shapes:[mappedInput.shape]}),/^\{/)
+  await reader.send('experimentMatch',current,'error')
+  await reader.send('measurementUse',{...use,requestId:'5'.repeat(32)},'error')
+  assert.equal(repo.runs,1)
+})
 
 test('实验工厂按配置实测不同宽度，跨会话复用绘图无需再执行，输入和配置漂移失效',{skip:!python,timeout:120000},async t=>{
   const repo=await fixture(t)

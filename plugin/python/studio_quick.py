@@ -2,6 +2,7 @@
 import ast
 import base64
 from collections import namedtuple
+import dataclasses
 import importlib
 import importlib.util
 import inspect
@@ -49,9 +50,103 @@ CONTROL_KEY = re.compile(
     r'^(data|token|key|auth|cmd|code|run|env|config|preset|params|kwargs|seed|python|module)$')
 
 
+PRESET_NAME = re.compile(r'(?:[A-Za-z][A-Za-z0-9_]*_)?channels|width|depth|hidden_dim|embed_dim|num_heads|num_layers|num_classes')
+
+
+def validate_preset_fields(fields, check):
+    check(type(fields) is dict and 1 <= len(fields) <= 8, '预设覆盖须包含 1 至 8 个字段')
+    for name, value in fields.items():
+        prefix = name.removesuffix('_channels').lower().replace('_', '')
+        check(len(name) <= 96 and PRESET_NAME.fullmatch(name)
+              and not CONTROL_KEY.search(prefix), '预设覆盖仅支持安全的模型维度字段')
+        check(type(value) is int and 1 <= value <= 65536, '预设覆盖须为 1 至 65536 的整数')
+
+
+def verify_preset(tree, name, fields, check):
+    """Check direct dataclass presets from syntax alone, before any project import."""
+    imports = {}
+    bindings = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                if isinstance(stmt, ast.Import):
+                    local = alias.asname or alias.name.partition('.')[0]
+                    symbol = '' if alias.name == 'dataclasses' else None
+                else:
+                    local = alias.asname or alias.name
+                    symbol = alias.name if not stmt.level and stmt.module == 'dataclasses' else None
+                imports[local] = symbol if local not in imports else None
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            for target in stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]:
+                if isinstance(target, ast.Name) and stmt.value is not None:
+                    bindings.setdefault(target.id, []).append(stmt.value)
+        elif isinstance(stmt, (ast.ClassDef, ast.FunctionDef)):
+            bindings.setdefault(stmt.name, []).append(stmt)
+
+    def dataclass_symbol(node, symbol):
+        if isinstance(node, ast.Attribute) and node.attr == symbol and isinstance(node.value, ast.Name):
+            return node.value.id not in bindings and imports.get(node.value.id) == ''
+        return isinstance(node, ast.Name) and node.id not in bindings and imports.get(node.id) == symbol
+
+    calls = bindings.get(name, [])
+    check(len(calls) == 1 and isinstance(calls[0], ast.Call) and isinstance(calls[0].func, ast.Name),
+          '无法核验预设构造')
+    call = calls[0]
+    classes = bindings.get(call.func.id, [])
+    check(len(classes) == 1 and isinstance(classes[0], ast.ClassDef) and call.func.id not in imports
+          and name not in imports and 'int' not in imports and 'int' not in bindings, '无法核验预设类型')
+    cls = classes[0]
+    check(len(cls.decorator_list) == 1 and not cls.bases and not cls.keywords, '无法核验预设数据类')
+    decorator = cls.decorator_list[0]
+    if isinstance(decorator, ast.Call):
+        check(not decorator.args and all(k.arg and (k.arg != 'init' or isinstance(k.value, ast.Constant)
+              and k.value.value is True) for k in decorator.keywords), '无法核验数据类构造函数')
+        check(not call.args or not any(k.arg == 'kw_only' for k in decorator.keywords), '无法核验预设位置参数')
+        decorator = decorator.func
+    check(dataclass_symbol(decorator, 'dataclass'), '预设必须是数据类')
+    declared = {}
+    for stmt in cls.body:
+        if isinstance(stmt, ast.FunctionDef):
+            check(stmt.name not in ('__init__', '__post_init__', '__new__') and stmt.name not in fields,
+                  '无法核验自定义数据类构造')
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            check(stmt.target.id not in declared, '预设字段重复')
+            declared[stmt.target.id] = stmt
+        if isinstance(stmt, ast.Assign):
+            check(not any(isinstance(t, ast.Name) and t.id in fields for t in stmt.targets), '预设字段重复')
+    check(fields.keys() <= declared.keys(), '预设覆盖字段未声明')
+    # ClassVar, InitVar, KW_ONLY and field(init=False) can change positional binding.
+    if call.args:
+        check(all(isinstance(s.annotation, ast.Name) and s.annotation.id in ('int', 'float', 'bool', 'str')
+                  and not isinstance(s.value, ast.Call) for s in declared.values()), '无法核验预设位置参数')
+    check(len(call.args) <= len(declared) and not any(isinstance(a, ast.Starred) for a in call.args)
+          and all(k.arg in declared for k in call.keywords), '无法核验预设参数')
+    values = dict(zip(declared, call.args))
+    for kw in call.keywords:
+        check(kw.arg not in values, '预设参数重复')
+        values[kw.arg] = kw.value
+    for key in fields:
+        stmt = declared[key]
+        annotation = stmt.annotation
+        check(isinstance(annotation, ast.Name) and annotation.id == 'int' or
+              isinstance(annotation, ast.Constant) and annotation.value == 'int', '预设字段须声明为 int')
+        default = stmt.value
+        if isinstance(default, ast.Call):
+            check(dataclass_symbol(default.func, 'field') and not default.args
+                  and all(k.arg and k.arg not in ('init', 'default_factory')
+                  for k in default.keywords), '无法核验数据类字段初始化')
+            default = next((k.value for k in default.keywords if k.arg == 'default'), None)
+        value = values.get(key, default)
+        check(isinstance(value, ast.Constant) and type(value.value) is int and value.value > 0,
+              '预设原字段须为可核验的正整数')
+
+
 def validate_experiment(experiment, kind, api):
     check = api.check
-    api.fields(experiment, ('head', 'digest', 'mode', 'config', 'kwargs'))
+    api.fields(experiment, ('head', 'digest', 'mode', 'config', 'kwargs'), ('presetFields',))
+    if 'presetFields' in experiment:
+        check(kind == 'preset', '仅实验预设入口可覆盖预设字段')
+        validate_preset_fields(experiment['presetFields'], check)
     for name, lengths in (('head', (40, 64)), ('digest', (64,))):
         value = experiment[name]
         check(type(value) is str and len(value) in lengths and re.fullmatch('[0-9a-fA-F]+', value),
@@ -188,21 +283,23 @@ def prepare(project, token, api):
             raise api.Invalid('无法解析入口源文件') from None
         node = declaration(tree, ref['name'], category, ref.get('line'))
         check(node, '入口或预设与源文件不匹配')
+        if category == 'variable' and 'presetFields' in experiment:
+            verify_preset(tree, ref['name'], experiment['presetFields'], check)
         for parent in path.relative_to(root).parents:
             init = parent / '__init__.py'
             if parent.parts and (root / init).is_file():
                 source(init.as_posix())
         return node
 
+    experiment = request.get('experiment', {})
+    if 'experiment' in request:
+        validate_experiment(experiment, kind, api)
     node = verify(entry, kind)
     if kind == 'preset':
         preset = entry['preset']
         fields(preset, ('file', 'name', 'param'))
         check(identifier(preset['param']) and preset['param'] not in params, '预设参数非法或重复')
         verify(preset, 'variable')
-    experiment = request.get('experiment', {})
-    if 'experiment' in request:
-        validate_experiment(experiment, kind, api)
     validate_constructor(node, entry, params, check, experiment.get('kwargs', {}))
     files = {name: api.digest(data) for name, data in sorted(sources.items())}
     evidence = dict(files=files, codeDigest=api.digest(api.encode(files)), configDigest=api.digest(raw),
@@ -290,6 +387,18 @@ def arguments(function, values, check, *, explicit_none=()):
     return tuple(args), kwargs
 
 
+def replace_preset(value, changes, check):
+    validate_preset_fields(changes, check)
+    check(dataclasses.is_dataclass(value) and not inspect.isclass(value), '运行时预设不是数据类实例')
+    declared = {f.name for f in dataclasses.fields(value) if f.init and f.type in (int, 'int')}
+    check(changes.keys() <= declared and all(type(getattr(value, k)) is int and getattr(value, k) > 0
+          for k in changes), '运行时预设字段或类型已变化')
+    updated = dataclasses.replace(value, **changes)
+    check(updated is not value and all(type(getattr(updated, k)) is int and getattr(updated, k) == v
+          for k, v in changes.items()), '运行时预设覆盖未生效')
+    return updated
+
+
 def construct(root, sources, entry, params, torch, check):
     experiment = {}
     if isinstance(params, ExperimentArgs):
@@ -310,6 +419,8 @@ def construct(root, sources, entry, params, torch, check):
                 preset = entry['preset']
                 value = loader.resolve(preset)
                 check(value is not None, '未找到声明的预设')
+                if 'presetFields' in experiment:
+                    value = replace_preset(value, experiment['presetFields'], check)
                 values[preset['param']] = value
         else:
             check(inspect.isfunction(target), '未找到声明的工厂函数')

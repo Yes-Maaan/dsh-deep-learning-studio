@@ -1,10 +1,12 @@
 """Bounded, syntax-only project reader. Run with python -I -B -S."""
 import argparse
 import ast
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import warnings
@@ -14,7 +16,8 @@ import warnings
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from studio_construct import Construction, DYNAMIC, LIMIT, Truncated, dotted, assignment, location, EXTERNAL_BLOCKS, EXTERNAL_OPS
 from studio_flow import Forward
-from studio_signature import signature
+from studio_signature import signature, entry_point
+from studio_quick import identifier, validate_preset_fields, verify_preset
 from studio_ports import derive_ports
 from studio_frameworks import LAYER_BASES, CONTAINERS, layer_api
 
@@ -140,8 +143,9 @@ def returned(fn):
 
 
 class Project:
-    def __init__(self, root, only=None):
+    def __init__(self, root, only=None, *, keep_trees=False):
         self.files, self.names, self.defs, self.values = {}, {}, {}, {}
+        self.trees = {}
         self.entries, self.bases, self.methods = {}, {}, {}
         self.warnings = []
         self.scanned = 0
@@ -160,6 +164,8 @@ class Project:
             if budget < 0:
                 self.warn(LIMIT)
                 break
+            if keep_trees:
+                self.trees[file] = tree
             self.files[file] = hashlib.sha256(raw).hexdigest()
             names = self.names[file] = {}
             parts = file.split('/')[:-1]
@@ -705,10 +711,10 @@ class Graph(Construction):
                 sure = {(e['fromPort'],e['to']) for e in edges if e['from']==key and not e['conditional']}
                 route['conditionalInRefs'] = [list(pair) for pair in refs if pair not in sure]
 
-    def build(self, model):
+    def build(self, model, variant=None):
         self.used.add(model['file'])
         try:
-            self.construct(*self.project.entries[model['id']])
+            self.construct(*self.project.entries[model['id']], variant)
         except (Truncated, RecursionError):
             self.project.warn(LIMIT)
         if not self.nodes:
@@ -725,13 +731,57 @@ class Graph(Construction):
                            for (i, j), c in sorted(self.edges.items())], warnings=self.project.warnings)
 
 
+def variant_graph(project, models, ident, token):
+    def check(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    def unique(pairs):
+        obj = dict(pairs)
+        check(len(obj) == len(pairs), '实验映射字段重复')
+        return obj
+
+    check(ident and re.fullmatch('[0-9a-f]{16}', ident) and ident not in project.entries, '派生模型编号非法或重复')
+    check(len(token) <= MIB and re.fullmatch('[A-Za-z0-9_-]+', token), '实验映射编码非法')
+    raw = base64.urlsafe_b64decode(token + '=' * (-len(token) % 4))
+    check(base64.urlsafe_b64encode(raw).rstrip(b'=') == token.encode(), '实验映射编码非法')
+    variant = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+    check(type(variant) is dict and variant.keys() == {'file', 'name', 'preset', 'fields', 'params'}
+          and type(variant['file']) is str and identifier(variant['name']) and identifier(variant['preset']),
+          '实验映射格式非法')
+    validate_preset_fields(variant['fields'], check)
+    key = variant['file'], variant['name']
+    matches = []
+    for model in models:
+        entry, config = project.entries[model['id']]
+        if entry == key and config and config[1][1] == variant['preset']:
+            matches.append((model, config))
+    check(len(matches) == 1, '找不到唯一的实验预设')
+    model, config = matches[0]
+    verify_preset(project.trees[config[1][0]], variant['preset'], variant['fields'], check)
+    params = variant['params']
+    entry = entry_point(project, key, config)
+    check(type(params) is dict and len(params) <= 32 and params.keys() == set(entry.get('required', ()))
+          and all(identifier(k) and (type(v) is bool or type(v) is int and abs(v) < 2**31)
+                  for k, v in params.items()), '实验必需构造参数不匹配')
+    result = Graph(project).build(model, variant)
+    check(result.get('nodes') and 'signature' in result['nodes'][0], '无法核验实验入口签名')
+    return dict(result, id=ident)
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--project', required=True, type=Path)
     parser.add_argument('--model')
+    parser.add_argument('--variant')
     args = parser.parse_args()
-    project = Project(args.project)
+    project = Project(args.project, keep_trees=args.variant is not None)
     models = list(project.candidates())
+    if args.variant is not None:
+        try:
+            return variant_graph(project, models, args.model, args.variant)
+        except (ValueError, RecursionError, Truncated):
+            return {'error': '实验映射或预设字段无法核验，请核对入口、预设与构造参数。'}
     if args.model is None:
         return dict(models=models, warnings=project.warnings, scanned=project.scanned)
     for model in models:

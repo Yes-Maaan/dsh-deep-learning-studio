@@ -89,7 +89,7 @@ export function studioGraphPrompt(graph,requestId,measured=false,statsGap,reused
   const {id,name}=graph||{}
   if(typeof id!=='string'||!/^[a-f0-9]{16}$/.test(id)||
       typeof requestId!=='string'||!/^[a-f0-9]{32}$/.test(requestId))throw new Error('模型入口或本轮编号无效，请重新分析。')
-  const label=typeof name==='string'&&/^(?=.{1,40}$)[\p{L}_][\p{L}\p{N}_]*(?: \[[A-Z][A-Z0-9_]{0,15}\])?$/u.test(name)&&
+  const label=!experiment&&typeof name==='string'&&/^(?=.{1,40}$)[\p{L}_][\p{L}\p{N}_]*(?: \[[A-Z][A-Z0-9_]{0,15}\])?$/u.test(name)&&
     !/(?:password|api_?key|secret|credential|access_?token|bearer|[a-f0-9]{32})/i.test(name)?`「${name}」`:''
   if(measured===true)return [
     `/dlstudio-model-graph 请用 dlstudio_graph inspect 检查${label||'当前入口'}（model=${id}，compact=true，measurementId=${requestId}）。`,

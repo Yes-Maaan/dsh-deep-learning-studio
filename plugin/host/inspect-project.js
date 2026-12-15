@@ -2,6 +2,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { lstat, realpath } from 'node:fs/promises'
 import { check, digest, Notice } from './storage.js'
+import { localProfiles, mappedCatalog } from './experiment-mapping.js'
 
 const scanner = fileURLToPath(new URL('../python/studio_static.py', import.meta.url))
 const pythonName = /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i
@@ -92,11 +93,25 @@ export async function scanStudioProject(ctx, binding, { python = '', model = '' 
     check(exe, noPython)
     check(!/\.asar[\\/]/i.test(scanner) && !path.relative(await realpath(scanner), scanner), '请检查随包分析程序。')
     const argv = [exe, '-I', '-B', '-S', scanner, '--project', binding.root]
+    let profiles=[],mappingNotice=''
+    try{profiles=await localProfiles(binding)}catch(error){
+      limited.throwIfAborted();binding.guard()
+      mappingNotice=error instanceof Notice?error.message:'无法读取本机前向映射。'
+    }
+    const mapped=model&&profiles.find(p=>p.id===model)
     if (model) argv.push('--model', model)
+    if(mapped)argv.push('--variant',Buffer.from(JSON.stringify(mapped.variant)).toString('base64url'))
     const { code, text } = await collect(ctx, binding, argv, limited, 2 * 1024 * 1024, {})
     const match = /^DLSTUDIO_STATIC_V1 ([^\r\n]+)\r?\n?$/.exec(text)
-    check(code === 0 && match, model ? '无法分析所选模型，请重新扫描。' : invalidScan)
-    return validateScan(JSON.parse(match[1]), model)
+    check(code === 0 && match, mapped?'无法核实实验入口的预设字段或构造参数。请检查本机映射。':model ? '无法分析所选模型，请重新扫描。' : invalidScan)
+    const result=validateScan(JSON.parse(match[1]), model)
+    if(mappingNotice)result.warnings.push(mappingNotice)
+    if(!model)return profiles.length?mappedCatalog(result,profiles):result
+    if(mapped){
+      check(result.file===mapped.variant.file&&result.name===mapped.baseName,'实验入口与映射不匹配，请重新扫描。')
+      return {...result,mapped:true,name:`${result.name} · 实验 ${model.slice(0,5)}`}
+    }
+    return result
   } catch (error) {
     signal.throwIfAborted()
     check(!limited.aborted, '静态分析超时，请缩小项目范围。')

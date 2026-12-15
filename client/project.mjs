@@ -4,7 +4,7 @@ import { useStudioDebug, studioDebugKey } from './debug.mjs'
 import { studioAnalysisPreferences, studioAnalysisRound, studioAnalysisMatch, studioAnalysisView, studioAnalysisResume, studioRunSummary, studioDraftOptions, studioRetryForward, studioMeasuredRound, studioReuseRequest, studioResumeMeasurement } from './analysis.mjs'
 import { createStudioFailureCard, studioFailureReport, studioFailurePoint } from './failure.mjs'
 import { studioRecoverFields } from './recovery.mjs'
-import { createExperimentPicker, studioApplyExperiment, studioExperimentLabel, studioExperimentRoute } from './experiment-client.mjs'
+import { createExperimentPicker, studioApplyExperiment, studioExperimentLabel, studioExperimentNavigate, studioExperimentNotice, studioExperimentRoute, studioExperimentScale, studioExperimentSource, studioNeedsExperiment } from './experiment-client.mjs'
 
 // Source views have no event stream. Never feed a static node into the inference
 // receipt, selection or raw-data grant operations.
@@ -217,6 +217,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
     const [checking,setChecking]=state(''),operation=ref(null),presence=ref(0)
     const [reuseError,failReuse]=state('')
     const [configs,setConfigs]=state(null)
+    const [scaleReview,confirmScale]=state(null)
     const candidate=studioMeasurementSelection(history.rows,selection)
     const [incident,problem]=state(null),[helpBusy,setHelpBusy]=state(false),[restoring,restoreBusy]=state(false)
     const fields=ref(null),recovery=ref(null),handledDebug=ref(null),recovering=ref(null)
@@ -225,6 +226,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
     const choosing=round.phase==='choice',waiting=round.phase==='waiting',graph=view?.graph
     const picking=round.phase==='experiment',reusing=round.phase==='reuse',preparing=round.phase==='forward'||reusing||picking,drafting=round.phase==='draft',handover=drafting||waiting
     const plan=round.plan,entry=graph?.nodes[0]?.signature?.entry
+    const needsConfig=studioNeedsExperiment(catalog,graph,plan)
     const showingRun=!!(measured&&observed&&!choosing&&!preparing)
     const binding=round.runId?round.requestId:null
     const revoke=React.useCallback(id=>{
@@ -236,7 +238,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       // Keep the editor key stable so the change that releases the binding is preserved.
       change(current=>current.runId||current.stopped?{...studioAnalysisRound(current.phase,current.mode),editorId:current.editorId||current.requestId}:current)
     },[])
-    const enabled=!!graph&&!choosing&&!preparing&&!handover&&!!graph.nodes[0]?.signature?.entry
+    const enabled=!!graph&&!needsConfig&&!choosing&&!preparing&&!handover&&!!graph.nodes[0]?.signature?.entry
     const debug=useStudioDebug(React,api,graph,enabled,visible&&modelPane,!!loading||forwardBusy||armed||!!incoming||helpBusy||restoring||!!checking,onPending,
       ()=>{revoke(binding);invalidate();setReference(null);onDirty(true);problem(null)},record=>{latest(record);onDirty(false);showMeasured(false)})
     const busy=!!loading||forwardBusy||debug.active||draft==='writing'||helpBusy||restoring||!!checking
@@ -398,13 +400,14 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       onTopic(0);announce('');setDraft('');failDraft('');showMeasured(false)
       change({...round,mode:'program',phase:'ready'})
     }
-    function route(phase){
+    function route(destination){
       if(busy||incoming||armed)return
+      confirmScale(null)
       fields.current?.discardPreview();review(!!fields.current?.snapshot().edited)
       announce('');failReuse('');problem(null)
-      change({...round,mode:'ai',phase,plan:phase==='experiment'?round.plan:undefined})
+      change(studioExperimentNavigate(round,destination))
     }
-    async function useAI(){
+    async function useAI(refreshConfigs=false){
       if(busy||incoming||operation.current)return
       onTopic(0);announce('');invalidate()
       if(armed){change({...round,mode:'ai',phase:'forward'});return}
@@ -414,24 +417,31 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         const list=await api.experimentList().catch(e=>({files:[],notice:textOf(e)}))
         if(key!==token.current||here!==presence.current)return
         setConfigs(list)
-        const phase=studioExperimentRoute(list,candidate)
+        const phase=studioExperimentRoute(list,candidate,{needsConfig,refresh:refreshConfigs===true})
         if(choosing&&phase==='forward')change({...round,mode:'ai',phase})
         else route(phase)
-        if(phase!=='experiment')announce(list.notice||list.files[0]?.reason||'')
       }finally{if(operation.current===key){operation.current=null;setChecking('')}}
     }
-    async function applyExperiment(selection){
-      if(busy||incoming||operation.current||armed||!picking)return
+    function switchScale(confirmed=false){
+      if(busy||incoming||operation.current||armed)return
+      const {confirm,selection}=studioExperimentScale(plan,fields.current?.snapshot().modified??true)
+      if(confirm&&!confirmed){confirmScale(round.requestId);return}
+      fields.current?.discardPreview()
+      confirmScale(null)
+      return applyExperiment(selection,plan.experiment.digest)
+    }
+    async function applyExperiment(selection,expectedDigest){
+      if(busy||incoming||operation.current||armed||!(picking||expectedDigest&&round.phase==='forward'))return
       const key=++token.current,here=presence.current
       const valid=()=>key===token.current&&here===presence.current&&api.modelPaneActive?.()&&!document.hidden
       operation.current=key;setChecking('正在核对配置、入口和输入…');announce('')
       const owned=()=>operation.current===key
       try{
-        return await studioApplyExperiment(api,{view,catalog,selection,python:python.trim(),path:fields.current?.snapshot().form.path,history,valid,owned},(target,plan,updated)=>{
+        return await studioApplyExperiment(api,{view,catalog,selection,expectedDigest,python:python.trim(),path:fields.current?.snapshot()?.form?.path,history,valid,owned},(target,plan,updated)=>{
           const g=target.graph
           fields.current?.discardPreview();reset({...studioAnalysisRound('forward','ai'),plan})
           setHistory(updated);selectRun('');publish(target);choose(g.id);fill([]);onTopic(0);onDirty(true)
-          if(target!==view){handled.current=g.drawing?.id||catalog.drawing?.id||'';announce(`已按配置切换到 ${g.name}。请核对入口与输入。`)}
+          if(target!==view)handled.current=g.drawing?.id||catalog.drawing?.id||''
         })
       }catch(e){if(owned())announce(textOf(e))}
       finally{if(owned()){operation.current=null;setChecking('')}}
@@ -576,9 +586,11 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
     const sourceAction=btn('仅按源码分析',sourceOnly,{disabled:busy||!!incoming,title:t('跳过配置和实测，准备不关联运行记录的新草稿')})
     const disabled=busy||!!incoming||armed
     const routes=preparing&&configs&&div('method-footer',
-      configs.files.length>0&&btn(plan&&!picking?'更换配置或规模':'实验配置',()=>route('experiment'),{disabled:disabled||picking,'aria-pressed':picking||!!plan}),
+      btn(plan&&!picking?'更换配置':'实验配置',()=>route('experiment'),{disabled:disabled||picking,'aria-pressed':picking||!!plan&&!reusing}),
+      (picking||reusing)&&plan&&btn('返回实验表单',()=>route('forward'),{disabled}),
       btn('项目实测',()=>route('reuse'),{disabled:disabled||reusing,'aria-pressed':reusing}),
-      btn('自定义输入',()=>route('forward'),{disabled:disabled||!plan&&!reusing&&!picking,'aria-pressed':!plan&&!reusing&&!picking}),sourceAction)
+      !needsConfig&&!plan?.mapped&&btn('自定义输入',()=>route('custom'),{disabled:disabled||!plan&&!reusing&&!picking,'aria-pressed':!plan&&!reusing&&!picking}),sourceAction)
+    const configNotice=preparing&&!picking&&configs&&studioExperimentNotice(configs)
     const refresh=btn('刷新列表',()=>checkMeasurement(false),{disabled})
     const projectRuns=(choosing||reusing)&&h('section',{className:'dls-project-runs','aria-label':t('项目实测')},
       div('method-footer',h('strong',null,t('项目实测')),checking&&h('progress',{'aria-label':t(checking)}),h('span',{role:'status'},checking||history.notice||
@@ -593,7 +605,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         candidate.reason&&h('span',{role:'alert'},candidate.reason)),
       reuseError&&h('div',{role:'alert',className:'dls-field-error'},reuseError),
       reusing&&div('method-footer',candidate&&!candidate.reason&&btn(candidate.legacy?'确认关联并准备草稿':'复用并准备草稿',()=>checkMeasurement(true),{disabled,className:'dls-primary'}),
-        candidate&&!candidate.legacy&&btn(reviewInputs?'收起表单':'核对当前表单',()=>review(!reviewInputs),{disabled,'aria-expanded':reviewInputs}),
+        candidate&&!candidate.legacy&&!needsConfig&&btn(reviewInputs?'收起表单':'核对当前表单',()=>review(!reviewInputs),{disabled,'aria-expanded':reviewInputs}),
         !routes&&btn('重新运行前向',()=>route('forward'),{disabled}),!routes&&sourceAction))
     return h('section',{className:'dls-project-models',hidden:!visible,
       onKeyDownCapture:e=>{if(visible&&modelPane&&enabled&&!showingRun&&!e.target?.closest?.('.dls-review-dialog'))studioDebugKey(e,debug)}},
@@ -611,6 +623,8 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       incoming&&!matched && div('drawing-notice',t('收到另一份图解。载入会放弃当前编辑和本次预约。'),
         btn('载入新图解',()=>start(incoming.model,true,'incoming'),{disabled:busy}),btn('保留当前',()=>{handled.current=incoming.id;queue(null)},{disabled:busy})),
       notice && h('div',{className:'dls-drawing-notice',role:'status'},notice,round.stopped&&sourceAction),
+      needsConfig&&!handover&&!binding&&!picking&&div('drawing-notice',t('这是实验入口。请从 AI + Skill 选择对应配置后再运行，或切换到原始模型入口。'),
+        !choosing&&btn('AI + Skill · 选择配置',useAI,{disabled})),
       incident&&incident.graph===graph&&h(FailureCard,{key:incident.id,incident,graph,python:python.trim(),
         active:visible&&modelPane&&!incoming,locked:busy||!!incoming,onSending:setHelpBusy,
         onEdit:editFailure,onRecover:recover}),
@@ -627,29 +641,33 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         btn(waiting?'取消等待':'返回选择',switchMode,{disabled:busy})),
       handover&&handoff,
       binding&&round.measurementNotice&&div('drawing-notice',round.measurementNotice),
-      binding&&round.experiment&&div('drawing-notice',t('实验配置'),' · ',studioExperimentLabel(round.experiment)),
+      binding&&round.experiment&&div('drawing-notice',h('details',null,h('summary',null,round.experiment.file.split('/').pop(),' · ',t(round.experiment.mode==='light'?'轻量验证':'实验原始尺寸')),
+        round.experiment.file,' · ',t('设置摘要'),' ',round.experiment.digest.slice(0,10))),
       binding&&round.head&&div('drawing-notice',[round.reused?'复用实测':'本次实测',round.adopted?'运行时提交未知 · 首次核验提交':'提交',round.head.slice(0,10),history.rows.find(row=>row.runId===round.runId)?.environment].filter(Boolean).join(' · ')),
       view&&!choosing&&!preparing&&observed&&h(RunStatus,{record:observed,measured:showingRun,switchTo:showResult}),
       h('div',{className:enabled&&!showingRun&&!armed?'dls-debug-workspace':'dls-model-content'},
       view&&(!handover||binding)&&h('div',{className:preparing?'dls-method-home dls-ai-prepare':choosing?'dls-method-home':'dls-analysis-flow'},
         choosing&&h(MethodPicker,{graph,armed,candidate,disabled:busy||!!incoming,program:useProgram,ai:useAI,existing:useExisting}),
         routes,
+        configNotice&&div('method-footer',h('span',{role:'status'},t(configNotice)),btn('刷新配置',()=>useAI(true),{disabled})),
         checking&&preparing&&!reusing&&div('method-footer',h('progress',{'aria-label':t(checking)}),h('span',{role:'status'},t(checking))),
-        picking&&h(ExperimentPicker,{list:configs,disabled,apply:applyExperiment,edited:dirty||!!fields.current?.snapshot().edited,previous:plan?.experiment,refresh:useAI}),
-        preparing&&!picking&&plan&&h('section',{className:'dls-project-runs','aria-label':t('已载入的实验配置')},
-          h('strong',null,studioExperimentLabel(plan.experiment)),
-          div('run-evidence',h('span',null,[graph.name,entry?.preset?.name,entry?.file].filter(Boolean).join(' · ')),
+        picking&&h(ExperimentPicker,{list:configs,disabled,apply:applyExperiment,edited:dirty||!!fields.current?.snapshot().edited,previous:plan?.experiment,refresh:()=>useAI(true)}),
+        round.phase==='forward'&&plan&&h('section',{className:'dls-project-runs','aria-label':t('已载入的实验配置')},
+          div('method-footer',h('strong',null,plan.experiment.file.split('/').pop()),h('span',{role:'status'},graph.name,' · ',t(plan.experiment.mode==='light'?'轻量验证':'实验原始尺寸')),
+            btn(plan.experiment.mode==='light'?'恢复原始尺寸':'切换到轻量验证',()=>switchScale(),{disabled:disabled||scaleReview===round.requestId})),
+          scaleReview===round.requestId&&div('method-footer',h('span',{role:'alert'},t('切换规模会替换手填的输入和参数。')),
+            btn('保留当前设置',()=>confirmScale(null),{disabled}),btn('替换并切换规模',()=>switchScale(true),{disabled})),
+          div('run-evidence',studioExperimentSource(h,t,plan,`${plan.experiment.file} · ${plan.experiment.head.slice(0,10)}`),
             plan.summary&&h('span',null,plan.summary),
-            plan.effective&&h('details',null,h('summary',null,t('查看配置指定的模型参数')),h('code',null,plan.effective)),
-            ...[...plan.changes,...plan.notices].map((text,i)=>h('span',{key:i},text)),
-            note('请补全缺项并核对合成输入。要改动配置指定值，请转到自定义输入，模型设置将不再按配置传入。'))),
+            plan.effective&&h('details',null,h('summary',null,t(plan.mapped?'查看含本机补充的模型参数':'查看配置指定的模型参数')),h('code',null,plan.effective)),
+            ...[...(plan.changes||[]),...(plan.notices||[])].map((text,i)=>h('span',{key:i},text)))),
         reusing&&div('method-picker',h('small',null,t('AI + Skill')),h('h2',null,t('选择项目实测')),
-          h('p',null,t(candidate?.legacy?'请在当前表单填写原输入和构造参数，确认后再关联。无需选择运行环境。':'当前表单不会载入历史设置。未修改时按所选记录核验，修改后按完整表单核验。核验通过后再准备草稿。'))),
+          h('p',null,t(plan?'当前表单已保留。这里只核验所选记录与表单输入、构造参数。要按配置摘要匹配，请返回实验表单。':candidate?.legacy?'请在当前表单填写原输入和构造参数，确认后再关联。无需选择运行环境。':'当前表单不会载入历史设置。未修改时按所选记录核验，修改后按完整表单核验。核验通过后再准备草稿。'))),
         projectRuns,
         preparing&&!reusing&&!picking&&div('method-picker',h('small',null,t('AI + Skill')),h('h2',null,t(plan?'核对实验输入':'准备一次前向')),
-          h('p',null,t(incident||round.recovered?'请核对保留的设置。修改后点“预检输入”，确认运行后再按实测准备绘图草稿。':plan?'先按本次设置匹配实测。未命中时预检，确认后运行一次。':'输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。')),
+          h('p',null,t(incident||round.recovered?'请核对保留的设置。修改后点“预检输入”，确认运行后再按实测准备绘图草稿。':plan?'补全缺项后匹配实测。未命中时需你确认才会运行一次。':'输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。')),
           !entry&&!routes&&sourceAction),
-        h('div',{className:'dls-prepare-run',hidden:picking||showingRun||handover||reusing&&!candidate?.legacy&&!reviewInputs},h(api.panelBoundary,{key:`inputs-${graph.revision}-${round.editorId||round.requestId}`},
+        !needsConfig&&h('div',{className:'dls-prepare-run',hidden:picking||showingRun||handover||reusing&&!candidate?.legacy&&!reviewInputs},h(api.panelBoundary,{key:`inputs-${graph.revision}-${round.editorId||round.requestId}`},
           h(Forward,{graph,debug:enabled?debug:null,visible:visible&&!showingRun&&!handover,modelPane,python:python.trim(),onShapes:fill,onDirty,analysis:round,onArmed,
             fields,restored:recovery.current?.key===round.requestId?recovery.current:null,
             onFailure:failure,onBegin:()=>problem(null),hasFailure:!!incident,repairBusy:helpBusy||restoring||!!checking,

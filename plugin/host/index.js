@@ -10,6 +10,7 @@ import { discoverPython } from './python-environments.js'
 import { createStudioProject } from './scaffold.js'
 import { experimentIndex } from './experiments.js'
 import { experimentFiles } from './experiment-files.js'
+import { localProfiles } from './experiment-mapping.js'
 import { checkExperiment, experimentPlan, experimentSpec } from './experiment-forward.js'
 import { validateStudioInputs } from '../core/input-spec.js'
 import { registerGraphSkill, studioRevision, exportGraph, measuredCalls } from './graph-skill.js'
@@ -207,6 +208,7 @@ export function apply(ctx) {
       const revision=studioRevision(binding,graph)
       if(preflight){
         check(body.model===graph.id && revision===body.revision,'模型已变化，请重新分析。')
+        check(!graph.mapped||body.experiment,'该入口用于实验配置。请在 AI + Skill 选择对应实验，或改选普通模型入口。')
         if(reuse)await reuse.revoke(binding,null,'replaced').catch(()=>binding.guard())
         clearMeasurement(state)
       }else{
@@ -375,7 +377,12 @@ export function apply(ctx) {
     }
     if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog),measurementIssue:state.measurementIssue}
     if(action==='experimentList'){
-      try{return await experimentFiles(ctx,binding,signal)}
+      try{
+        const result=await experimentFiles(ctx,binding,signal)
+        const profiles=await localProfiles(binding)
+        for(const item of result.files)if(profiles.some(p=>p.row.file===item.file))item.mapped=true
+        return result
+      }
       catch(error){
         guard()
         return {head:'',files:[],partial:false,notice:error instanceof Notice?error.message:'无法读取已提交的实验配置，请刷新列表。'}
@@ -628,7 +635,7 @@ export function apply(ctx) {
     const previous=state.skillGraph
     state.skillGraph=null
     try{
-      if(!display && revision && previous?.graph.id===model && previous.revision===revision){
+      if(!display && revision && previous?.graph.id===model && !previous.graph.mapped && previous.revision===revision){
         const dirs=await sourceDirectories(binding,previous.graph,combined,true).catch(()=>null)
         combined.throwIfAborted()
         binding.guard()

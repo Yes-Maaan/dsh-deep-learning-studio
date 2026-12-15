@@ -289,14 +289,20 @@ class Construction:
         self.window_helpers = {}
         self.active = set()
 
-    def construct(self, key, config):
+    def construct(self, key, config, variant=None):
         if key not in self.project.defs and key in self.project.values:
             self.expand(None, '', self.constant(key), ())
             return
-        kwargs = {}
+        kwargs = dict(variant['params']) if variant else {}
         if config:
             param, preset = config
-            kwargs[param] = self.constant(preset)
+            record = self.constant(preset)
+            if variant:
+                fields = variant['fields']
+                if not isinstance(record, dict) or not fields.keys() <= record.keys():
+                    raise ValueError('无法静态核验预设字段')
+                record = {**record, **fields}
+            kwargs[param] = record
         declaration = self.project.defs[key]
         args = [{}] if config_factory(declaration) else []
         root = self.invoke(CallableRef(key), args, kwargs, key[0], declaration)

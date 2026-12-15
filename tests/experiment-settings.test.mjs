@@ -29,6 +29,39 @@ test('入口匹配使用文件、预设及本人选择的交集，拒绝歧义�
   assert.throws(()=>experimentTarget({model:'Net',preset:'LARGE'},models,'a',true),Notice)
 })
 
+test('profile 在匹配入口中优先精确预设，再忽略大小写，歧义须选择',()=>{
+  const models=['SMALL','Small','REGIONAL','small'].map((name,i)=>({...model,id:`p${i}`,name:`Net [${name}]`}))
+  const doc={profile:'small'}
+  assert.equal(experimentTarget(doc,models).model,'p3')
+  assert.equal(experimentTarget(doc,models.slice(0,1)).model,'p0')
+  assert.equal(experimentTarget({profile:'regional'},models).model,'p2')
+  assert.equal(experimentTarget({...doc,preset:'SMALL'},models.slice(0,3)).model,'p0')
+  assert.throws(()=>experimentTarget({...doc,preset:'SMALL'},models),Notice)
+  assert.throws(()=>experimentTarget(doc,models.slice(0,3)),Notice)
+  assert.deepEqual(experimentTarget(doc,models.slice(0,3),undefined,true).choices,models.slice(0,2))
+  assert.equal(experimentTarget(doc,models.slice(0,3),'p1',true).model,'p1')
+  for(const bad of [{profile:42},{profile:' '},{profile:'small',preset:'REGIONAL'},{profile:'regional',model:{preset:'SMALL'}}]){
+    assert.throws(()=>experimentTarget(bad,models),Notice)
+  }
+})
+
+test('实验臂标识、训练字段与裁片不作为构造参数或空间尺寸',()=>{
+  const doc={experiment_id:'demo',arm_id:'fast',profile:'small',device:'cpu',crop:[3,4,64],seed:42,batch_size:1,accum:1,steps:3,workers:0,bf16:true,formal:true,diagnose_every:5,save_every:10}
+  const view=graph({...classifier,kind:'preset',preset:{name:'SMALL',param:'cfg'},required:['steps']})
+  const result=plan(doc,view)
+  assert.deepEqual(result.axes,[[1,3,null,null]])
+  for(const key of ['params','kwargs','config'])assert.deepEqual(result[key],{})
+  assert.match(result.notices.join(' '),/训练/)
+  assert.match(result.notices.join(' '),/裁片含义/)
+  assert.doesNotMatch(result.notices.join(' '),/未识别/)
+  const {crop,...mapped}=doc
+  assert.doesNotMatch(plan(mapped,view).notices.join(' '),/未识别|裁片/)
+  assert.doesNotMatch(JSON.stringify(result),/demo|fast|cpu|42/)
+  assert.throws(()=>plan({...doc,profile:'regional'},view),Notice)
+  assert.throws(()=>plan({...doc,preset:'REGIONAL'},view),Notice)
+  assert.throws(()=>plan(doc),Notice)
+})
+
 test('单一工厂按实际名称与文件定位，构造时独立核对入口签名',()=>{
   const doc={model:{file:'entry.py',factory:'build_model'}}
   const item={...model,factory:{file:factory.file,name:factory.name}}

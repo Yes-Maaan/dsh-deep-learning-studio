@@ -16,14 +16,18 @@ function modelInfo(doc){
   if(Object.hasOwn(doc,'preset'))check(typeof doc.preset==='string' && doc.preset.trim() && (!model.preset || model.preset===doc.preset),'请核对预设名称，避免冲突。')
   const file=model.file && relative(model.file.replace(/^\.\//,''),'.py')
   const preset=model.preset ?? doc.preset
-  return {model,file,preset}
+  const profile=doc.profile
+  if(Object.hasOwn(doc,'profile')){
+    check(typeof profile==='string' && profile.trim(),'profile 须为非空预设名称。')
+    check(!preset || preset.toLowerCase()===profile.toLowerCase(),'profile 与 preset 冲突，请核对预设。')
+  }
+  return {model,file,preset,profile}
 }
 
 // 扫描器可能以被构造的类展示单一工厂。文件与名称必须来自同一条证据。
-function matches({model,file,preset},item){
+function matches({model,file},item){
   const [base,variant]=item.name.split(/ \[|\]/u)
   const factory=item.factory
-  if(preset && variant!==preset)return false
   if(model.class && model.class!==base && model.class!==item.name)return false
   if(model.factory && (factory?.name ?? item.name)!==model.factory)return false
   const display=!model.name || [item.name,base].includes(model.name) || (variant && model.name===`${base} [${variant}]`)
@@ -36,8 +40,15 @@ function matches({model,file,preset},item){
 
 export function experimentTarget(doc,models,selectedId,offerChoices=false){
   const info=modelInfo(doc)
-  const named=info.preset || identity.some(k=>info.model[k])
-  const candidates=models.filter(item=>matches(info,item))
+  const named=info.profile || info.preset || identity.some(k=>info.model[k])
+  let candidates=models.filter(item=>matches(info,item))
+  const variant=item=>item.name.split(/ \[|\]/u)[1]
+  if(info.profile){
+    const exact=candidates.filter(item=>variant(item)===info.profile)
+    candidates=exact.length?exact:candidates.filter(item=>variant(item)?.toLowerCase()===info.profile.toLowerCase())
+    check(!exact.length || !info.preset || info.profile===info.preset,'profile 与 preset 指向不同预设，请核对。')
+  }
+  if(info.preset)candidates=candidates.filter(item=>variant(item)===info.preset)
   check(candidates.length,'未找到配置对应的模型，请核对文件、入口和预设。')
   if(named && candidates.length===1){
     check(!offerChoices||!selectedId||candidates[0].id===selectedId,'匹配入口已变化。请刷新配置重新选择。')
@@ -50,11 +61,12 @@ export function experimentTarget(doc,models,selectedId,offerChoices=false){
 }
 
 const identifier=/^[A-Za-z][A-Za-z0-9_]{0,63}$/u
+const training=new Set('device seed bf16 fp16 amp formal workers num_workers steps max_steps epochs num_epochs accum diagnose_every save_every gradient_accumulation_steps learning_rate lr optimizer scheduler'.split(' '))
 // 与 Python validate_experiment 同步。先去掉下划线再检查，避免拼写变体。
 const blocked=/path|file|directory|folder|root|url|uri|password|passwd|secret|credential|apikey|accesstoken|authtoken|privatekey|accesskey|authkey|cookie|dataset|loader|load|save|download|weight|checkpoint|ckpt|pretrain|resume|factory|callback|script|command|exec|eval|shell|import|plugin|target|device|cuda|prototype|constructor|train|optimizer|scheduler|logging|database|datamodule|datapipeline|dataprefix|cache|dispatch|instantiate|dir$|token$|^(data|token|key|auth|cmd|code|run|env|config|preset|params|kwargs|seed|python|module)$/u
-function safeKey(key){
+export function safeKey(key){
   const normalized=key.toLowerCase().replaceAll('_','')
-  check(identifier.test(key) && (!blocked.test(normalized) || ['droppath','droppathrate'].includes(normalized)),'模型设置含不支持或敏感的字段，请仅保留模型结构参数。')
+  check(identifier.test(key) && !training.has(key.toLowerCase()) && (!blocked.test(normalized) || ['droppath','droppathrate'].includes(normalized)),'模型设置含不支持或敏感的字段，请仅保留模型结构参数。')
 }
 function validateConfig(config){
   let count=0
@@ -99,12 +111,16 @@ function settings(doc,model,entry,notices){
   }
   for(const [key,value] of Object.entries(model))if(!identity.includes(key) && !containers.includes(key))add(key,value,false)
   const metadata=['model','preset','input','inputs','input_shape','batch_size','image_size','img_size','height','seq_len','length','time_steps','B','H','W','C','S','T','L','F','version',...containers]
-  let other=false
+  let other=false, skippedTraining=false
   for(const [key,value] of Object.entries(doc)){
+    if(['experiment_id','arm_id','profile','preset'].includes(key))continue
+    if(key==='crop'){notices.push('crop 未声明裁片含义，请核对并补填输入尺寸。');continue}
+    if(training.has(key.toLowerCase())){skippedTraining=true;continue}
     if(required.includes(key) || (topParameters.has(key) && !(key==='width' && doc.height!=null)))add(key,value,false)
     else if(!metadata.includes(key) && !(key==='width' && doc.height!=null))other=true
   }
-  if(other)notices.push('未识别的顶层字段不传给模型。构造参数请放入 model.params。')
+  if(skippedTraining)notices.push('设备和训练设置不传给模型。')
+  if(other)notices.push('未识别的顶层字段已略过。构造参数请放入 model.params。')
   validateConfig(config)
   check(Object.keys(kwargs).length<=128,'可选参数最多 128 项。')
   for(const name of required)if(!Object.hasOwn(params,name))notices.push(`请补填构造参数 ${name}。`)
@@ -287,7 +303,8 @@ export function experimentSettings(doc,graph,mode){
   const actual={name:factory && graph.name || name,file:factory && graph.file || entry.file,factory}
   check((!model.class || ['class','preset'].includes(entry.kind) || (factory && actual.name!==factory.name)) &&
     (!graph.factory || (graph.factory.name===factory?.name && graph.factory.file===factory.file)) && matches(info,actual) &&
-    (!model.factory || factory) && (!preset || entry.preset?.name===preset),'实验配置与实际模型入口不符，请核对工厂或预设。')
+    (!model.factory || factory) && (!preset || entry.preset?.name===preset) &&
+    (!info.profile || entry.preset?.name?.toLowerCase()===info.profile.toLowerCase()),'实验配置与实际模型入口不符，请核对工厂或预设。')
   const notices=[], changes=[]
   const args=settings(doc,model,entry,notices)
   const values=inputMap(doc,ports,notices)

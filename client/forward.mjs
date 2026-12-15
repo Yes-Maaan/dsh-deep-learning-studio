@@ -342,11 +342,11 @@ export function createForward(React,api){
     const hold=studioExperimentHold(match)
     const hideEnvironment=checking||hold||!!(matchSource&&resolved.error)
     const manualRecovery=useRef(!!restored)
-    const edited=useRef(!!initial)
+    const edited=useRef(!!initial),modified=useRef(!!restored)
     React.useLayoutEffect(()=>{
       if(!fields)return
       fields.current={
-        snapshot:()=>({form:{rows,params,bindings,path,small},inputs:resolved.inputs,params:resolved.params,error:resolved.error,edited:edited.current}),
+        snapshot:()=>({form:{rows,params,bindings,path,small},inputs:resolved.inputs,params:resolved.params,error:resolved.error,edited:edited.current,modified:modified.current}),
         discardPreview:()=>reset(),
         release:()=>{reset();manualRecovery.current=true},
         edit(){
@@ -518,7 +518,7 @@ export function createForward(React,api){
       finally{if(request.current===token)request.current=null}
     }
     function change(set,value){
-      if(set!==setPath){edited.current=true;touched.current=true}
+      if(set!==setPath){edited.current=true;modified.current=true;touched.current=true}
       autoScope.current=null;reset();onInvalidate(null);onDirty?.(true);set(value)
     }
     function edit(i,patch){
@@ -769,8 +769,8 @@ export function createForward(React,api){
           match.error&&button('重新匹配',match.retry,{disabled:repairBusy}),
           match.row&&button('主动重测',match.retest,{disabled:repairBusy}),
           match.row&&button('复用并准备草稿',()=>onExperimentUse(match.row),{disabled:repairBusy,className:'dls-primary'}))),
-      !checking&&!hold&&decision,
-      cost>64*1024*1024&&h('p',{role:'alert',className:'dls-field-error'},t('合成输入超过 64 MiB，无法运行。请切换到轻量验证或自定义更小的输入。')),
+       !checking&&!hold&&!(ai&&experiment&&cost>64*1024*1024)&&decision,
+       cost>64*1024*1024&&h('p',{role:'alert',className:'dls-field-error'},t(ai&&experiment?.mode==='original'?'合成输入超过 64 MiB，无法运行。请在上方切换到轻量验证，保留当前入口与预设。':'合成输入超过 64 MiB，无法运行。请核对配置或减小输入尺寸。')),
       h('div',{className:'dls-forward-body'},
         debugging&&h('div',{className:'dls-forward-setup'},
           h('strong',null,t(debug.stopOnEntry?'从入口单步':'运行到断点')),

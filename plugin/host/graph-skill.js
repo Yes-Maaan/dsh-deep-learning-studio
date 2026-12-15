@@ -499,7 +499,8 @@ export function registerGraphSkill(ctx,bind,scan){
             result.measurement.origin={reused:request.reused,commit:head.slice(0,12),adopted,createdAt}
           }
           const experiment=evidence.link.row?.experiment??evidence.link.experiment
-          if(experiment)result.measurement.experiment={commit:experiment.head.slice(0,12),digest:experiment.digest.slice(0,12),mode:experiment.mode}
+          if(experiment)result.measurement.experiment={commit:experiment.head.slice(0,12),digest:experiment.digest.slice(0,12),mode:experiment.mode,
+            ...(graph.mapped?{mapped:true}:{})}
         }
         binding.guard()
         if(binding.state.measurementIssue?.requestId===measurementRequest)binding.state.measurementIssue=undefined

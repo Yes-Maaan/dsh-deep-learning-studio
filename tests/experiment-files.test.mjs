@@ -4,7 +4,7 @@ import { spawnSync, execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { link, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
-import { experimentFiles, readExperimentFile } from '../plugin/host/experiment-files.js'
+import { experimentFiles, experimentMeta, readExperimentFile } from '../plugin/host/experiment-files.js'
 import { hash, Notice } from '../plugin/host/storage.js'
 
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
@@ -137,6 +137,62 @@ test('refuses binary, invalid UTF-8, tracked symlinks and oversized blobs, bound
   const result = await list()
   assert.equal(result.files.length, 128)
   assert.equal(result.partial, true)
+})
+
+test('正式配置优先，历史证据不占候选名额且不能直接读取', async t => {
+  const { init, put, commit, list, read, calls } = await fixture(t)
+  init()
+  const formal = ['configs/a.json', 'configs/local.json', 'configs/sub/b.yaml', 'configs/服务器资源测速.json', 'configs/本地快速验证.json', 'configs/首版实盘基线.json']
+  const compatible = ['examples/a/studio.json', 'configs/examples/studio.json', 'repo/configs/foo.toml', 'studio.json', '实验资料/主题/计划.json', '实验资料/主题/configs/x.yml']
+  const excluded = ['实验资料/主题/说明.json', '实验资料/主题/运行记录/1/checks.json', '实验资料/主题/运行记录/1/run.json',
+    '实验资料/主题/验证/configs/x.yml', 'configs/验证记录/配置.json', 'configs/验证.json', 'configs/本地验证记录.json',
+    '实验资料/主题/硬件回执/studio.json', '历史/项目/configs/a.json', '归档/configs/x.yaml',
+    '运行与评价/主题/studio.json', 'deployments/configs/one.json', 'configs/checks.json', 'configs/run.json', 'configs/.local.json',
+    'configs/private/local.json', 'configs/local.secret.json', 'configs/.local/x.json', 'configs/credentials.yaml',
+    ...Array.from({length: 140}, (_, i) => `实验资料/主题/冻结清单/${String(i).padStart(40, '0')}.json`)]
+  for (const file of [...formal, ...compatible, ...excluded]) await put(file)
+  const meta = { experimentId: 'demo', armId: 'fast', profile: 'small' }
+  await put(formal[1], JSON.stringify({ experiment_id: 'demo', arm_id: 'fast', profile: 'small', secret: 'SENSITIVE' }))
+  await put(formal[2], 'experiment_id: demo\narm_id: fast\nprofile: small\n')
+  commit()
+  const { files, partial } = await list()
+  assert.equal(partial, false)
+  assert.deepEqual(files.slice(0, 3), [{ file: formal[0] }, { file: formal[1], ...meta }, { file: formal[2], ...meta }])
+  assert.deepEqual(files.slice(3, formal.length), formal.slice(3).map(file => ({ file })))
+  assert.deepEqual(files.slice(formal.length).map(row => row.file).sort(), compatible.sort())
+  const before = calls.length
+  for (const file of excluded) await assert.rejects(read(file), Notice)
+  assert.equal(calls.length, before)
+  assert.equal((await read(formal[1])).file, formal[1])
+  for (const file of formal.slice(3)) assert.equal((await read(file)).file, file)
+})
+
+test('仅在预算内预览已核验的标识，拒绝泄露改动、无效字段或解析错误的原文', async t => {
+  const { init, put, commit, list, calls } = await fixture(t)
+  init()
+  const text = '{"arm_id":"fast"}\n'
+  for (let i = 0; i < 26; i++) await put(`configs/a${i}.json`, text)
+  commit()
+  await put('configs/a0.json', '{"arm_id":"SENSITIVE"}')
+  await put('configs/a1.json', text.replace('\n', '\r\n'))
+  const { files } = await list()
+  assert.equal(files.filter(row => row.armId === 'fast').length, 23)
+  assert.match(files[0].reason, /未提交/)
+  assert.deepEqual(files.at(-1), { file: files.at(-1).file })
+  assert.equal(calls.filter(args => args.includes('ls-tree')).length, 1)
+  assert.ok(!calls.some(args => args.includes('cat-file') || args.includes('ls-files')))
+  await put('configs/a0.json', '{"profile":"../SENSITIVE"}')
+  await put('configs/a1.json', '{"SENSITIVE":')
+  for (let i = 2; i < 8; i++) await put(`configs/a1${i}.json`, text.padEnd(256 * 1024))
+  commit()
+  const rows = (await list()).files
+  assert.ok(rows[0].reason && rows[1].reason)
+  assert.doesNotMatch(JSON.stringify([files, rows]), /SENSITIVE/)
+  assert.equal(rows.at(-1).armId, undefined)
+  assert.ok(rows.filter(row => row.armId).length <= 6)
+  assert.deepEqual(experimentMeta({ experiment_id: '实验-03', arm_id: 'v1.2', profile: 'REGIONAL', device: 'cpu' }),
+    { experimentId: '实验-03', armId: 'v1.2', profile: 'REGIONAL' })
+  for (const arm_id of ['a/b', 'x\ny', 'x'.repeat(97), {}, true]) assert.throws(() => experimentMeta({ arm_id }), Notice)
 })
 
 test('SHA-256 repository rejects a HEAD change during verification', async t => {

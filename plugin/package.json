@@ -1,6 +1,6 @@
 {
   "name": "@local/deep-learning-studio",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "private": true,
   "description": "在详细数据流给模块输入、输出设断点，步入或步进一次本地 PyTorch 前向，实时查看形状。支持源码分析、会话绘图与实测回放。",
   "type": "module",

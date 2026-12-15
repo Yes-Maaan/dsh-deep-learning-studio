@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {studioApplyExperiment,studioExperimentContext,studioExperimentCost,studioExperimentHold,studioExperimentLabel,studioExperimentPrompt,studioExperimentRequest,studioExperimentRoute,studioExperimentSettings,studioLoadExperiment} from '../client/experiment-client.mjs'
+import {studioApplyExperiment,studioExperimentContext,studioExperimentCost,studioExperimentGroups,studioExperimentHold,studioExperimentLabel,studioExperimentNavigate,studioExperimentNotice,studioExperimentPrompt,studioExperimentRequest,studioExperimentRoute,studioExperimentScale,studioExperimentSettings,studioLoadExperiment,studioNeedsExperiment} from '../client/experiment-client.mjs'
 import {studioForwardEdit,studioAutoPreflight,studioForwardTransition} from '../client/forward.mjs'
 import {studioReviewPreflight} from '../client/forward-review.mjs'
 import {studioDraftOptions,studioAnalysisRound,studioMeasuredRound,studioResumeMeasurement,studioRetryForward,studioReuseRequest} from '../client/analysis.mjs'
@@ -22,6 +22,96 @@ const plan={model:graph.id,experiment,params:{steps:0,enabled:false},summary:'in
   {name:'rate',kind:'scalar',value:0},{name:'flag',kind:'bool',value:false},{name:'extra',kind:'none',value:null}
 ]}
 const resolve=form=>resolveStudioDraft(signature,form.rows,form.bindings,form.params)
+
+const metadata={experimentId:'test-series',armId:'trial-beta',profile:'TINY',mapped:true}
+
+test('按实验归组，短名称优先，冲突显示来源，普通配置保留路径和拒绝原因',()=>{
+  const files=[{...metadata,file:'configs/a/model.json'},{file:'other/old.yaml',reason:'待提交'},
+    {...metadata,file:'configs/b/model.json',armId:'trial-alpha'},
+    {...metadata,file:'configs/x/same.json'},{...metadata,file:'configs/y/same.json'}]
+  const groups=studioExperimentGroups(files),rows=groups.get(metadata.experimentId)
+  assert.deepEqual([...groups.keys()],[metadata.experimentId,''])
+  assert.deepEqual(rows[0],{file:files[0].file,label:'model.json · trial-beta · TINY'})
+  assert.equal(rows[1].label,'model.json · trial-alpha · TINY')
+  assert.notEqual(rows[2].label,rows[3].label)
+  assert.equal(groups.get('')[0].label,'other/old.yaml · 待提交')
+})
+
+test('派生入口只接受对应项目补充，原入口与手动选择的其他模型不受影响',async()=>{
+  const original={id:'original'},catalog={models:[original,{id:graph.id,mapped:true}]}
+  assert.equal(studioNeedsExperiment(catalog,original),false)
+  assert.equal(studioNeedsExperiment(null,{...graph,mapped:true}),true)
+  for(const wrong of [undefined,plan,{...plan,...metadata,model:original.id},{...plan,...metadata,experiment:null}])
+    assert.equal(studioNeedsExperiment(catalog,graph,wrong),true)
+  const mapped={...plan,...metadata}
+  assert.equal(studioNeedsExperiment(catalog,graph,mapped),false)
+  const state={catalog,view:{graph},selection,valid:()=>true,owned:()=>true}
+  await assert.rejects(studioApplyExperiment({experimentPlan:async()=>plan},state,()=>assert.fail()),/AI \+ Skill/)
+  let direct
+  await studioApplyExperiment({experimentPlan:async()=>mapped},state,(_,p)=>{direct=p})
+  assert.equal(direct.settings.path,undefined)
+  assert.deepEqual(resolve(direct.settings).inputs,plan.inputs)
+  const calls=[]
+  const api={async experimentPlan(body){calls.push(body);return body.model===graph.id?mapped:{model:graph.id,experiment}},
+    async structure(id){assert.equal(id,graph.id);return {graph}},async measurementList(){return {rows:[]}}}
+  let applied
+  await studioApplyExperiment(api,{...state,view:{graph:{...original,projectId:'p'}}},(_,next)=>{applied=next})
+  assert.deepEqual(calls,[{...selection,model:original.id},{...selection,model:graph.id}])
+  assert.equal(applied.profile,'TINY')
+  assert.deepEqual(studioExperimentRequest(graph,resolve(applied.settings),applied.experiment).experiment,experiment)
+})
+
+test('切到项目实测保留派生入口和编辑器，历史核验不套用当前配置，返回后恢复精确匹配',()=>{
+  const catalog={models:[{id:graph.id,mapped:true}]},mapped={...plan,...metadata}
+  const current={...studioAnalysisRound('forward','ai'),editorId:'manual',plan:mapped}
+  const reuse=studioExperimentNavigate(current,'reuse')
+  assert.equal(studioNeedsExperiment(catalog,graph,reuse.plan),false)
+  assert.equal(reuse.editorId,current.editorId)
+  assert.equal(reuse.requestId,current.requestId)
+  assert.equal(reuse.plan,mapped)
+  assert.deepEqual(studioExperimentContext(reuse),{plan:null,experiment:undefined,match:null})
+  const snapshot={edited:true,inputs:plan.inputs,params:{steps:123,enabled:true}}
+  const request=studioReuseRequest({runId:'historic'},snapshot,'new',studioExperimentContext(reuse).match)
+  assert.equal(request.experiment,undefined)
+  assert.equal(request.params.steps,123)
+  const picker=studioExperimentNavigate(reuse,'experiment')
+  assert.equal(picker.plan,mapped)
+  assert.equal(studioExperimentContext(picker).match,null)
+  assert.deepEqual(studioExperimentNavigate(picker,'forward'),current)
+  assert.equal(studioExperimentContext(studioExperimentNavigate(reuse,'forward')).match,experiment)
+  assert.equal(studioExperimentNavigate({...current,plan},'custom').plan,undefined)
+})
+
+test('空目录、读取失败及配置不可用均说明原因，刷新或派生入口始终保留选择器',()=>{
+  for(const list of [{files:[]},{files:[],notice:'读取失败'},{files:[{file:'old.json',reason:'未提交'}]}]){
+    assert.equal(studioExperimentNotice(list),list.notice||list.files[0]?.reason||'当前提交没有可用的实验配置。可刷新配置或选择原始模型入口。')
+    for(const candidate of [null,{runId:'previous'}]){
+      assert.equal(studioExperimentRoute(list,candidate,{refresh:true}),'experiment')
+      assert.equal(studioExperimentRoute(list,candidate,{needsConfig:true}),'experiment')
+    }
+  }
+  assert.equal(studioExperimentNotice({files:[{file:'a',reason:'未提交'},{file:'b'}]}),'')
+})
+
+test('切换规模重新读取相同入口与摘要，手填时须确认，不继承变更前的预设或入口',async()=>{
+  const mapped={...plan,...metadata},light={...mapped,experiment:{...experiment,mode:'light'}}
+  const next=studioExperimentScale(mapped,false)
+  assert.deepEqual(next,{confirm:false,selection:{...selection,mode:'light',selected:graph.id}})
+  assert.deepEqual(studioExperimentScale(light,true),{confirm:true,selection:{...selection,selected:graph.id}})
+  const state={catalog:{models:[{id:graph.id,mapped:true}]},view:{graph},selection:next.selection,expectedDigest:experiment.digest,valid:()=>true,owned:()=>true}
+  const api=result=>({async experimentPlan(body){assert.deepEqual(body,{...next.selection,model:graph.id});return result}})
+  let applied
+  await studioApplyExperiment(api(light),state,(_,p)=>{applied=p})
+  assert.deepEqual(applied.experiment,light.experiment)
+  for(const changed of [{experiment:{...light.experiment,digest:'9'.repeat(64)}},{model:'different'},{choices:[graph]}])
+    await assert.rejects(studioApplyExperiment(api({...light,...changed}),state,()=>assert.fail()),/变化|扫描/)
+  const prompt=studioExperimentPrompt({...light.experiment,...metadata,summary:'sensitive'})
+  assert.match(prompt,/轻量验证.*原始尺寸/)
+  assert.doesNotMatch(prompt,/private|yaml|test-series|trial-beta|TINY|sensitive/)
+  const draft=studioGraphPrompt({...graph,name:'Example [TINY]'},'a'.repeat(32),true,null,false,light.experiment)
+  assert.doesNotMatch(draft,/TINY|Example|private|yaml/)
+  assert.equal(studioExperimentPrompt({...experiment,digest:[experiment.digest]}),'')
+})
 
 test('可用配置优先，缺少 Git 或全部不可用时保留已有入口与预约',()=>{
   const blocked={file:'bad',reason:'已修改'}
