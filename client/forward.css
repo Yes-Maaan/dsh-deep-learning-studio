@@ -21,6 +21,11 @@
 .dls-forward label {margin:0;gap:6px;min-width:0;}
 .dls-forward label:has(input:not([type=checkbox])) {flex:1 1 210px;}
 .dls-root .dls-forward label :is(input:not([type=checkbox]),select) {flex:1;min-width:7em;width:auto;padding:3px 6px;}
+.dls-python {display:flex;flex:1 1 100%;min-width:0;align-items:center;flex-wrap:wrap;gap:6px;}
+.dls-python label {flex:1 1 330px;max-width:100%;}
+.dls-root .dls-python label select {min-width:10em;max-width:100%;text-overflow:ellipsis;}
+.dls-root .dls-python .dls-forward-path {flex:2 1 270px;width:0;min-width:0;padding:3px 6px;}
+.dls-python small {max-width:100%;}
 .dls-root .dls-forward input[type=checkbox] {width:16px;min-height:16px;margin:0;}
 .dls-forward-preview {border-radius:7px;padding:8px 12px;background:var(--dls-fill);margin-block:8px;}
 .dls-forward-preview pre {white-space:pre-wrap;user-select:text;word-break:break-word;font-size:12px;margin:5px 0;}

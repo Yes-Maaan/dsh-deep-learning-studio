@@ -101,6 +101,23 @@ export function studioBridge(ctx, binding, signal, translate) {
   const sourceViews = new WeakSet()
   const project = (action,options={})=>command(action,{root:binding?.workspace,...options})
 
+  // This bridge lives for one bound session and workspace. Never persist local paths.
+  let environments, discovering
+  async function pythonEnvironments(refresh=false){
+    signal.throwIfAborted()
+    if(discovering)return discovering
+    if(!refresh && environments?.until>Date.now())return environments.result
+    environments=null
+    discovering=project('pythonEnvironments').then(result=>{
+      if(!Array.isArray(result?.items) || result.items.length>64 || typeof result.partial!=='boolean' ||
+        !result.items.every(item=>typeof item?.path==='string' && typeof item.name==='string' &&
+          typeof item.source==='string' && typeof item.torch==='boolean'))throw Error('无法读取本地环境列表。')
+      if(!result.partial)environments={result,until:Date.now()+30000}
+      return result
+    }).finally(()=>{discovering=null})
+    return discovering
+  }
+
   async function command(action, payload={}) {
     if (!connected) throw new Error('请先在 DSH 中打开项目会话，或从本地文件导入。')
     signal.throwIfAborted()
@@ -143,6 +160,7 @@ export function studioBridge(ctx, binding, signal, translate) {
     t: translate, summary, compare,
     context: () => ({connected, connectionError, sessionId:session, workspace:binding?.workspace || ''}),
     createProject: name=>project('createProject',{name}),
+    pythonEnvironments,
     quickPreview:options=>project('quickPreview',options),
     quickRun:(ticket,trustPartial)=>runSynthetic('quickRun',{ticket,trustPartial:trustPartial===true}),
     quickArm:(ticket,requestId,trustPartial)=>project('quickArm',{ticket,requestId,trustPartial:trustPartial===true}),

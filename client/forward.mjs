@@ -122,6 +122,42 @@ export function createForward(React,api){
   const showError=e=>String(e?.message || e)
   let trustedPython=null
 
+  function EnvironmentPicker({active,path,onPath,inputRef}){
+    const [result,setResult]=useState(null),[loading,setLoading]=useState(false)
+    const [refresh,requestRefresh]=useState(0),lastRefresh=useRef(0)
+    useEffect(()=>{
+      if(!active)return
+      let current=true
+      setLoading(true)
+      const force=refresh!==lastRefresh.current
+      lastRefresh.current=refresh
+      api.pythonEnvironments(force).then(data=>{
+        if(current)setResult(data)
+      },()=>{
+        if(current)setResult({items:[],failed:true})
+      }).finally(()=>{if(current)setLoading(false)})
+      return ()=>{current=false}
+    },[active,refresh])
+    const items=result?.items || []
+    const selected=items.find(item=>item.path===path.trim())
+    const placeholder=items.length?`${t('选择环境')} (${items.length})`:t('选择环境')
+    const status=loading||!result?t('正在检测环境…'):result.failed?t('检测失败，可刷新或手填路径。'):
+      result.partial?t('检测未完成，可刷新或手填路径。'):!items.length?t('未找到环境，可手填路径。'):
+      items.some(item=>item.torch)?t('仅检查包文件，未验证能否导入 PyTorch。'):t('未发现 PyTorch 包文件，请核对所选环境。')
+    return h('div',{className:'dls-python'},
+      h('label',null,t('项目外 PyTorch 解释器'),
+        h('select',{'aria-label':t('选择已有 Python 环境'),value:selected?.path || '',disabled:!items.length,
+          title:selected?.path || placeholder,onChange:e=>{if(e.target.value)onPath(e.target.value)}},
+          h('option',{value:'',disabled:true},placeholder),
+          ...items.map(item=>h('option',{key:item.path,value:item.path,title:item.path},
+            `${item.name} · ${item.source}${item.torch?t(' · 检出 PyTorch 文件'):''} · ${item.path}`)))),
+      button('刷新',()=>requestRefresh(n=>n+1),
+        {disabled:loading,title:t('重新检测本机 Python 环境'),'aria-label':t('刷新 Python 环境')}),
+      h('input',{ref:inputRef,value:path,onChange:e=>onPath(e.target.value),autoComplete:'off',className:'dls-forward-path',
+        'aria-label':t('Python 可执行文件的绝对路径'),placeholder:t('也可手填 Python 可执行文件的绝对路径'),title:path}),
+      h('small',{role:'status'},status))
+  }
+
   const boundary=point=>`${point.path || t('根模块')} · ${t(point.kind==='enter'?'输入前':'输出后')} · ${point.occurrence?`${t('第')} ${point.occurrence} ${t('次')}`:t('每次')}`
   const reasons={entry:'根输入',breakpoint:'断点命中',step:'单步'}
   const eventTitle=event=>`#${event.seq}  ${boundary(event)} · ${t('深度')} ${event.depth}${event.reason?` · ${t(reasons[event.reason])}`:''}`
@@ -378,8 +414,9 @@ export function createForward(React,api){
     const summary=rows.map((row,i)=>h('code',{key:row.name,title:[ports[i].recommendation,ports[i].evidence,formatSource(ports[i].source)].filter(Boolean).join(' · ')},
       studioForwardSummary(ports[i],row,resolved.inputs?.[i]?.shape,t),row.kind==='tensor' && ` · ${{small:'0.01～0.1',randn:'标准正态',zeros:'全零',ones:'全一'}[row.fill]}`))
     const estimate=inputShapes?`${studioInputBytes(resolved.inputs).toLocaleString()} ${t('字节')}`:''
-    const missing=resolved.error || (!validPath && t('请填写项目外 Python 解释器的绝对路径。'))
-    const interpreterField=()=>h('div',null,field('项目外 PyTorch 解释器',path,v=>change(setPath,v),{ref:interpreterBox,placeholder:t('Python 可执行文件的绝对路径'),className:'dls-forward-path'}),
+    const missing=resolved.error || (!validPath && t('请选择项目外 Python 环境或手填解释器绝对路径。'))
+    const interpreterField=()=>h('div',null,
+      h(EnvironmentPicker,{key:project,active:visible&&modelPane,path,onPath:v=>change(setPath,v),inputRef:interpreterBox}),
       reused && (path===reused?note(t('本会话在此项目中已通过预检')):button('复用上次解释器',()=>change(setPath,reused))))
     const preflight=()=>button(small?'预检小尺寸输入':'预检输入',()=>submit('preview'),{disabled:!!missing})
     const withdraw=()=>button('撤回预约',()=>{reset();say('已撤回预约')})

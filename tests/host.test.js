@@ -80,6 +80,22 @@ async function fixture(t) {
   return { host, root, python, record, send, alice, bob, context, reload: () => apply(ctx), pre: { action: 'preflight', python, config: 'settings.json' } }
 }
 
+test('环境列表只限当前本地工作区，不能指定探测目录，不启动进程或消耗预检票', async t => {
+  const { host, root, send, pre, record } = await fixture(t)
+  const request = { action: 'pythonEnvironments', root }
+  assert.ok((await send({ ...request, root: path.dirname(root) })).error)
+  assert.ok((await send({ ...request, home: path.dirname(root) })).error)
+  host.remote = 'remote'
+  assert.ok((await send(request)).error)
+  host.remote = undefined
+  assert.equal(host.launched.length, 0)
+  const { ticket } = await send(pre)
+  const result = await send(request)
+  assert.ok(Array.isArray(result.items))
+  assert.equal(host.launched.length, 1)
+  assert.equal((await send({ action: 'run', ticket })).runId, record.runId)
+})
+
 test('只读预检、一票一次、隔离与确认退出', async t => {
   const { host, send, pre, record, bob, root } = await fixture(t)
   assert.equal(host.command.recordInput, false)

@@ -6,6 +6,7 @@ import { summary, validateRecord, shareCandidates } from '../core/records.js'
 import { launch, launchSynthetic } from './process.js'
 import { debugPoints, debugSession } from './debug-session.js'
 import { scanStudioProject, studioRepository } from './inspect-project.js'
+import { discoverPython } from './python-environments.js'
 import { createStudioProject } from './scaffold.js'
 import { experimentIndex } from './experiments.js'
 import { validateStudioInputs } from '../core/input-spec.js'
@@ -21,7 +22,7 @@ const fields = {
   select: ['runId', 'callId'], adopt: ['path'], cancel: [], revoke: [], selection: [],
   grant: ['runId','callId','kind','index','checksum'],
   inspectProject: ['root','python','model'], inspectFile:['root','model','file','sha256'],
-  createProject: ['root','name'], repository:['root'], experiments:['root'], exportGraph:['root','model','revision'],
+  createProject: ['root','name'], repository:['root'], experiments:['root'], pythonEnvironments:['root'], exportGraph:['root','model','revision'],
   quickPreview:['root','model','revision','python','inputs','params'],quickRun:['root','ticket','trustPartial'],
   quickArm:['root','ticket','requestId','trustPartial'],quickRevoke:['root','ticket'],
   quickRunAfter:['root','ticket','requestId','mode','displayId'],
@@ -266,6 +267,11 @@ export function apply(ctx) {
       '该会话的实际目录已改变，请在工作区列表重新选择。')
     const {action}=body
     guard()
+    if(action==='pythonEnvironments'){
+      const result=await discoverPython(root,signal)
+      guard()
+      return result
+    }
     if(action==='debugStart'){
       const prior=state.ticket,graph=state.structure
       check(!state.job&&!state.writing,'请先完成或停止本会话的其他运行。')
