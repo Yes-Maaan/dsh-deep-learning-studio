@@ -72,7 +72,8 @@ export function observeStudioDrawing(ctx,session,signal,notify){
     const {change}=snapshot
     if(!change||!['append','replace'].includes(change.kind))return
     const receipt=change.entries.slice(-128).reverse().find(({event,type})=>type==='event'&&event?.type==='tool/result'&&
-        event.data?.message?.content?.some?.(item=>item?.type==='text'&&typeof item.text==='string'&&item.text.startsWith('{"canvas":"dlstudio/v1"')))
+        event.data?.message?.content?.some?.(item=>item?.type==='text'&&typeof item.text==='string'&&
+          (item.text.startsWith('{"canvas":"dlstudio/v1"')||item.text.startsWith('实测绘图未通过。'))))
     if(!receipt || (receipt.event.seq??0)<=seenReceipt)return
     seenReceipt=receipt.event.seq??0
     clearTimeout(timer)
@@ -177,8 +178,8 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
     if(receipt?.synthetic!==true)throw new Error('未收到本次合成前向回执。')
     const record=await open(receipt.runId)
     if(action==='quickRun'?options.requestId!==undefined:options.mode==='ai-first'){
-      const {measurementId,measurementExpires}=receipt
-      return {record,measurementId,measurementExpires}
+      const {measurementId,measurementExpires,persistent,head,measurementNotice}=receipt
+      return {record,measurementId,measurementExpires,persistent,head,measurementNotice}
     }
     return record
   }
@@ -227,6 +228,13 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
     quickArm:(ticket,requestId,trustPartial)=>project('quickArm',{ticket,requestId,trustPartial:trustPartial===true}),
     quickRevoke:ticket=>project('quickRevoke',{ticket}),
     revokeMeasurement:requestId=>project('quickRevoke',{requestId}),
+    measurementList:(graph,offset)=>project('measurementList',{model:graph.id,revision:graph.revision,...(offset===undefined?{}:{offset})}),
+    async measurementUse(graph,{runId,requestId,inputs,params,legacy}){
+      const receipt=await project('measurementUse',{model:graph.id,revision:graph.revision,runId,requestId,inputs,params,legacy})
+      if(receipt?.runId!==runId||receipt.measurementId!==requestId||receipt.persistent!==true||receipt.reused!==true)
+        throw Error('复用回执与本次请求不符，请重新核验。')
+      return {...receipt,record:await readRecord(runId,receipt)}
+    },
     quickRunAfter:(ticket,requestId,mode,displayId)=>runSynthetic('quickRunAfter',{ticket,requestId,mode,displayId}),
     async debugStart(graph,debugId,ticket,trustPartial,points,stopOnEntry=false){
       const ids=new Map(graph.nodes.map(n=>[n.path,n.id]))
@@ -246,7 +254,11 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
     },
     experiments: async()=>dlsExperimentExcerpts(await project('experiments'),row=>checkedRead(remote,session,row,signal,256*1024),signal),
     watchDrawing:fn=>observeStudioDrawing(ctx,session,signal,fn),
-    canvasHint:async()=>(await project('canvasHint')).drawing,
+    async canvasHint(requestId){
+      const {drawing,measurementIssue}=await project('canvasHint')
+      if(requestId&&measurementIssue?.requestId===requestId)return {issue:measurementIssue.message}
+      return drawing
+    },
     async readDrawing(graph,displayId){
       const {id:model,revision}=graph
       const drawing=(await project('readDrawing',{model,revision,displayId}))?.drawing

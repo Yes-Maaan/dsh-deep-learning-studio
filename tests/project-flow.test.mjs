@@ -15,6 +15,9 @@ test('当前会话回执通知刷新，普通命令不会触发递归重载，�
     subscriber()
   }
   await new Promise(resolve=>setTimeout(resolve,80));assert.equal(count,1)
+  snapshot={revision:4,change:{kind:'append',entries:[{type:'event',event:{seq:4,type:'tool/result',data:{message:{content:[{type:'text',text:'实测绘图未通过。已取消。'}]}}}}]}}
+  subscriber()
+  await new Promise(resolve=>setTimeout(resolve,80));assert.equal(count,2)
   current={};subscriber();ctrl.abort();assert.equal(subscriber,null)
   const list={models:[{id:'program'},{id:'target'}],drawing:{model:'target'}}
   assert.equal(studioDrawingTarget(list,'program',true),'target')

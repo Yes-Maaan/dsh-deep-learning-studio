@@ -13,6 +13,7 @@ import { validateStudioInputs } from '../core/input-spec.js'
 import { registerGraphSkill, studioRevision, exportGraph, measuredCalls } from './graph-skill.js'
 import { drawingHint, drawingFor } from './canvas.js'
 import { clearMeasurement, linkMeasurement } from './analysis-measurement.js'
+import { createProjectReuse, projectIndexUnavailable } from './project-reuse.js'
 import { check, hash, LIMIT, load, locateSource, Notice, publish, readLocal, receipts, relative, runId } from './storage.js'
 
 export const name = 'deep-learning-studio'
@@ -30,6 +31,7 @@ const fields = {
   debugStart:['root','ticket','trustPartial','model','revision','debugId','breakpoints'],
   debugRead:['root','debugId','after'],debugControl:['root','debugId','step','seq'],
   readDrawing:['root','model','revision','displayId'],restoreMeasured:['root','model','revision','runId'],
+  measurementList:['root','model','revision'],measurementUse:['root','model','revision','runId','requestId','inputs','params','legacy'],
   exportMeasured:['root','model','revision','runId'],exportWithShapes:['root','model','revision','shapes'],
   canvasHint:['root'], exportCanvas:['root','model','revision','displayId','initialTopic','shapes'],
 }
@@ -46,6 +48,10 @@ function parse(text) {
   if(['quickRun','quickRevoke'].includes(body.action)&&Object.hasOwn(body,'requestId')){
     check(runId(body.requestId),invalid)
     keys=body.action==='quickRun'?[...keys,'requestId']:['root','requestId']
+  }
+  if(body.action==='measurementList'&&Object.hasOwn(body,'offset')){
+    check(Number.isSafeInteger(body.offset)&&body.offset>=0,invalid)
+    keys=[...keys,'offset']
   }
   if(body.action==='debugStart'&&Object.hasOwn(body,'stopOnEntry')){
     check(typeof body.stopOnEntry==='boolean',invalid)
@@ -99,6 +105,7 @@ async function sourceDirectories(binding,graph,signal,verify){
 
 export function apply(ctx) {
   const states = new Map()
+  const reuse = createProjectReuse(ctx)
   const measuredRequests=new WeakMap()
   let disposed = false
   function invalidate(session) {
@@ -120,7 +127,7 @@ export function apply(ctx) {
     disposed = true
     const jobs = [...states.values()].map(state => state.job?.promise)
     for (const session of states.keys()) invalidate(session)
-    return Promise.allSettled(jobs)
+    return Promise.allSettled(jobs).then(()=>reuse?.close())
   })
 
   function bind(agent, signal) {
@@ -138,7 +145,7 @@ export function apply(ctx) {
       check(!disposed && state === states.get(session) && identity(ctx, agent).key === key, expired)
     }
     function guard() { signal.throwIfAborted(); guardCurrent() }
-    return { ...base, state, guard, guardCurrent }
+    return { ...base, state, guard, guardCurrent, reuse }
   }
 
   async function evidence(binding, id, signal) {
@@ -187,6 +194,7 @@ export function apply(ctx) {
       const revision=studioRevision(binding,graph)
       if(preflight){
         check(body.model===graph.id && revision===body.revision,'模型已变化，请重新分析。')
+        if(reuse)await reuse.revoke(binding,null,'replaced').catch(()=>binding.guard())
         clearMeasurement(state)
       }else{
         verifyQuick(binding,body,prior,trustPartial)
@@ -196,6 +204,8 @@ export function apply(ctx) {
         if(measured){
           check(!state.completedRequests.has(body.requestId)&&!state.measuredRequests.has(body.requestId)&&
             state.recovery?.args?.requestId!==body.requestId&&state.drawing?.payload.requestId!==body.requestId,'本轮关联编号已使用，请重新确认。')
+          const reserved=await reuse?.reserved(binding,body.requestId).catch(()=>{binding.guard();return false})
+          check(!reserved,'此实测请求号已使用。请重新准备本轮分析。')
           state.measuredRequests.add(body.requestId)
           state.job.measurementId=body.requestId
         }
@@ -219,6 +229,7 @@ export function apply(ctx) {
       const locked={...binding,guard:stillCurrent}
       for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
       if(after && body.mode==='ai')await drawingFor(locked,graph)
+      const stamp=reuse&&!preflight&&!debug?await reuse.snapshot(locked,signal):null
       stillCurrent()
       // The sandbox may await confinement. Close the revocation window only
       // at spawn, so a running job can finish after its ticket expires.
@@ -244,8 +255,10 @@ export function apply(ctx) {
       // only source of measured shapes in a static diagram export.
       if(debug)for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
       const receipt=await publishSelection(locked,result,{synthetic:true})
-      const link=measured?await linkMeasurement(locked,prior,receipt,body.requestId):{}
-      return {...receipt,entryId:graph.id,revision,synthetic:true,...link}
+      const saved=stamp&&result.status!=='failed'?
+        await reuse.register(locked,stamp,prior,receipt,measured?body.requestId:null,signal):{}
+      const link=measured&&!saved.persistent?await linkMeasurement(locked,prior,receipt,body.requestId):{}
+      return {...receipt,entryId:graph.id,revision,synthetic:true,...link,...saved}
     }
     if (body.action === 'adopt') {
       check(mode !== 'read-only', '当前会话只读，无法保存离线记录。')
@@ -340,7 +353,31 @@ export function apply(ctx) {
       check(known && Object.hasOwn(known,body.file) && known[body.file]===body.sha256,'源码已变化，请重新分析当前项目。')
       return locateSource(binding,{source:{files:known}},body.file)
     }
-    if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog)}
+    if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog),measurementIssue:state.measurementIssue}
+    if(action==='measurementList'||action==='measurementUse'){
+      const graph=state.structure
+      check(graph&&graph.id===body.model&&studioRevision(binding,graph)===body.revision,'模型入口或版本已变化。请刷新项目模型。')
+      const current={...binding,guard(){guard();check(state.structure===graph&&!state.projectJob,'入口正在切换。请刷新实测列表。')}}
+      if(action==='measurementList'){
+        try{
+          check(reuse,projectIndexUnavailable)
+          return await reuse.list(current,graph,signal,body.offset)
+        }catch(error){
+          current.guard()
+          return {rows:[],active:null,head:'',notice:error instanceof Notice?error.message:projectIndexUnavailable}
+        }
+      }
+      check(reuse,projectIndexUnavailable)
+      check(!state.job&&!state.writing&&!state.ticket?.arm,'当前正在运行或已预约，请先完成或取消后再复用。')
+      state.writing=true
+      try{
+        const result=await reuse.use(current,graph,body,signal)
+        current.guard()
+        state.ticket=undefined
+        clearMeasurement(state)
+        return result
+      }finally{state.writing=false}
+    }
     if(action==='quickRevoke'){
       if(body.requestId){
         if(state.ticket?.arm?.requestId===body.requestId){
@@ -348,12 +385,13 @@ export function apply(ctx) {
           return {revoked:true}
         }
         const revoked=state.measurement?.id===body.requestId
-        if(revoked)clearMeasurement(state)
+        if(revoked)clearMeasurement(state,'已取消这次实测关联。请在“项目实测”选择记录。')
         if(state.job?.measurementId===body.requestId){
           state.job.controller.abort()
           return {revoked:true}
         }
-        return {revoked}
+        const persisted=await reuse?.revoke(binding,body.requestId)
+        return {revoked:revoked||!!persisted}
       }
       if(state.job?.pendingTicket && state.job.pendingTicket===body.ticket){
         state.job.controller.abort()
@@ -399,8 +437,9 @@ export function apply(ctx) {
       if(action==='exportMeasured'||action==='restoreMeasured'){
         const index=await receipts(binding.session,state,signal)
         const row=index.get(`${binding.scope}/${body.runId}`)
-        check(row?.synthetic===true && row.entryId===graph.id && row.revision===body.revision,'记录和当前模型版本不匹配。')
-        const {record,path:recordPath,sha256}=await load(binding,row)
+        check(body.revision===studioRevision(binding,graph),'模型版本已变化，请重新分析。')
+        if(row||!reuse)check(row?.synthetic===true && row.entryId===graph.id && row.revision===body.revision,'记录和当前模型版本不匹配。')
+        const {record,path:recordPath,sha256}=row?await load(binding,row):await reuse.restore(binding,graph,body.runId,signal)
         if(action==='restoreMeasured'){
           check(state.structure===graph && record.projectId===projectId,'模型已切换，请重新查看。')
           return {path:recordPath,sha256}
@@ -423,10 +462,10 @@ export function apply(ctx) {
     check(!state.job,'有诊断正在处理，请先完成或取消。')
     state.debug=null;clearTimeout(state.debugClear)
     if(state.ticket?.quick)state.ticket=undefined
-    clearMeasurement(state)
+    clearMeasurement(state,'重新扫描已结束原临时关联。请在“项目实测”重新核验记录。')
     state.structure=null
     state.skillGraph=null
-    state.skillScan?.abort()
+    if(!state.skillScan?.persistent)state.skillScan?.abort()
     state.projectJob?.abort()
     const controller=new AbortController()
     state.projectJob=controller
@@ -454,8 +493,9 @@ export function apply(ctx) {
       state.catalog=report
       let drawing=null,drawingNotice=''
       try{drawing=await drawingHint(binding,report)}catch{drawingNotice='会话图解暂时无法恢复，先显示本地简图。'}
+      const pendingMeasurementModel=await reuse?.activeModel(binding).catch(()=>undefined)
       guard();combined.throwIfAborted()
-      return {...report,projectId,drawing,drawingNotice}
+      return {...report,projectId,drawing,drawingNotice,pendingMeasurementModel}
     } catch (err) {
       if(combined.aborted)throw new Notice(deadline.aborted?'项目分析超时，请打开更小的模型目录。':'已取消本次源码分析。')
       throw err
@@ -484,6 +524,7 @@ export function apply(ctx) {
       state.ticket = undefined
       const job = state.job
       job?.controller.abort()
+      if(job?.measurementId)await reuse?.revoke(binding,job.measurementId)
       return { cancellationRequested: !!job }
     }
     if (synthetic || action === 'preflight' || action === 'run' || action === 'adopt') {
@@ -545,10 +586,11 @@ export function apply(ctx) {
   })
   // Reading or displaying a graph does not replace the graph that owns the
   // user's input form. The visible client adopts a new revision explicitly.
-  const skillScan=async (binding,model,signal,{revision,display}={})=>{
+  const skillScan=async (binding,model,signal,{revision,display,persistent}={})=>{
     const state=binding.state
     check(!state.skillScan,'当前会话正在检查模型，完成后再试。')
     const pending=state.skillScan=new AbortController()
+    pending.persistent=persistent
     const combined=AbortSignal.any([signal,pending.signal])
     const previous=state.skillGraph
     state.skillGraph=null

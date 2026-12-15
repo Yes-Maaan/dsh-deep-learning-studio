@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {spawn} from 'node:child_process'
+import {execFileSync,spawn} from 'node:child_process'
 import {mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
@@ -9,6 +9,7 @@ import {completeMeasurement,measurementPage} from '../plugin/host/analysis-measu
 import {redactRecord,validateRecord} from '../plugin/core/records.js'
 import {studioMeasuredRound,studioDraftOptions,studioRunSummary} from '../client/analysis.mjs'
 import {studioGraphPrompt} from '../client/conversation.mjs'
+import {env,gitExecutable,memoryStorage} from './project-fixture.mjs'
 
 test('只返回已确认依赖、受限模块路径与有界张量形状，缺项和截断可见',()=>{
   const modules=[{id:1,path:''},{id:2,path:'C:\\private\\data'},...Array.from({length:25},(_,i)=>({id:i+3,path:`layer.${i}`}))]
@@ -66,8 +67,7 @@ class Toy(nn.Module):
 
 for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普通'}前向与工具分页、输入原序、复用、依赖断点和返图一致`, {skip:!python,timeout:90000},async t=>{
   const temp=await realpath(tmpdir()),root=await mkdtemp(path.join(temp,'studio-measure-'))
-  const events=[],session={id:'test',inheritedEventCount:0,readEvents:async(a,b)=>events.slice(a,b),get seq(){return events.length}}
-  const agent={session,id:session.id},signal=AbortSignal.timeout(75000),tools=new Map()
+  const sessions=new Map(),signal=AbortSignal.timeout(75000),tools=new Map(),storage=memoryStorage()
   let command,dispose,runs=0
   t.after(async()=>{
     await dispose?.()
@@ -78,15 +78,27 @@ for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普�
   const source=complex?'import torch\n'+sample.replace('self.shared =','self.frequency = nn.Identity()\n        self.shared =')
     .replace('merged = first + y','merged = self.frequency(torch.complex(first + y, y)).real'):sample
   await writeFile(path.join(root,'sample.py'),source)
-  const exe=await realpath(python)
-  apply({sessions:new Map([[agent.id,session]]),commands:{register:c=>command=c},tools:{register:c=>tools.set(c.name,c)},skills:{register(){}},
+  const exe=await realpath(python),gitExe=await gitExecutable(),gitEnv={...env,GIT_CEILING_DIRECTORIES:temp}
+  const git=(...args)=>execFileSync(gitExe,['-C',root,'-c','user.name=Test','-c','user.email=test@example.invalid',...args],{env:gitEnv,encoding:'utf8'}).trim()
+  git('init','-q','-b','main')
+  git('add','sample.py')
+  git('commit','-qm','initial')
+  const head=git('rev-parse','HEAD')
+  const ctx={sessions,get:key=>key==='storageDomain'?storage:undefined,commands:{register:c=>command=c},tools:{register:c=>tools.set(c.name,c)},skills:{register(){}},
     on(){},effect:f=>dispose=f(),workingDirectory:{get:()=>root,host:()=>undefined},
-    sandboxPolicy:{resolve:()=>({workspaceRoot:root,mode:'workspace-write',sessionId:session.id})},
+    sandboxPolicy:{resolve:({session})=>({workspaceRoot:root,mode:session.mode,sessionId:session.id})},
     sandbox:{async confine(argv){return {argv:['fixture',...argv],enforcement:'full'}}},
-    subprocess:{resolveExecutable:async()=>exe,spawn(spec){
-      assert.deepEqual(spec.argv.slice(0,2),['fixture',exe]);assert.ok(spec.argv.includes(root))
-      if(spec.argv.includes('--run'))runs++
-      const child=spawn(exe,spec.argv.slice(2),{cwd:spec.cwd,env:{...process.env,...spec.env},signal:spec.signal,windowsHide:true,stdio:['ignore','pipe','ignore']})
+    subprocess:{resolveExecutable:async name=>name==='git'?gitExe:exe,spawn(spec){
+      const [wrapper,program,...args]=spec.argv
+      assert.equal(wrapper,'fixture');assert.ok(args.includes(root))
+      if(program===gitExe){
+        assert.equal(args[args.indexOf('-C')+1],root)
+        assert.deepEqual(args.slice(-4),['worktree','list','--porcelain','-z'])
+      }else{
+        assert.equal(program,exe)
+        if(args.includes('--run'))runs++
+      }
+      const child=spawn(program,args,{cwd:spec.cwd,env:{...gitEnv,...spec.env},signal:spec.signal,windowsHide:true,stdio:['ignore','pipe','ignore']})
       const chunks=[]
       child.stdout.on('data',data=>chunks.push(data))
       const done=new Promise((resolve,reject)=>{
@@ -95,8 +107,15 @@ for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普�
       })
       return {done,terminate:()=>child.kill(),waitForExit:async()=>{await done;return true},
         collected:{stdout:{readFrom:()=>({text:Buffer.concat(chunks).toString('utf8'),lossy:false})}}}
-    }}})
-  async function send(action,fields){
+    }}}
+  apply(ctx)
+  function client(id,mode){
+    const events=[],session={id,mode,inheritedEventCount:0,readEvents:async(a,b)=>events.slice(a,b),get seq(){return events.length}}
+    sessions.set(id,session)
+    const agent={id,session}
+    return {agent,send:(action,fields)=>sendCommand(agent,events,action,fields)}
+  }
+  async function sendCommand(agent,events,action,fields){
     const commandId=String(events.length)
     events.push({type:'command/run',data:{commandId,name:'dlstudio',source:{kind:'user'}}})
     const result=await command.handler({agent,signal,rawInput:JSON.stringify({action,root,...fields})})
@@ -104,6 +123,7 @@ for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普�
     assert.equal(result.kind,'success',result.text)
     return JSON.parse(result.text)
   }
+  const {agent,send}=client('test','workspace-write')
   const {models}=await send('inspectProject',{model:'',python:exe})
   const model=models.find(m=>m.name==='Toy').id
   const {revision}=await send('inspectProject',{model,python:exe})
@@ -115,6 +135,8 @@ for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普�
   assert.equal(runs,0)
   const ok=await send('quickRunAfter',{ticket,requestId,mode:'ai-first',displayId:''})
   assert.equal(ok.status,complex?'partial':'completed');assert.equal(ok.measurementId,requestId)
+  assert.equal(ok.persistent,true,ok.measurementNotice)
+  assert.equal(ok.head,head)
   const record=JSON.parse(await readFile(path.join(root,'.dlstudio',ok.scope,ok.runId,'record.json'),'utf8'))
   const shapes=[[2,3],null,[2,3]]
   const draft=studioMeasuredRound({mode:'ai',phase:'forward',requestId},{...ok,record},shapes)
@@ -142,13 +164,31 @@ for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普�
     assert.equal(redactRecord(stale,{synthetic:true}).statsGap,undefined)
     assert.equal(completeMeasurement(record,[[99,3],null,[2,3]]),false)
   }
-  const tool=async args=>{
-    const text=await tools.get('dlstudio_graph').execute({model,revision,...args},{agent,signal})
+  const tool=async (args,caller=agent)=>{
+    const text=await tools.get('dlstudio_graph').execute({model,revision,...args},{agent:caller,signal})
     assert.match(text,/^\{/)
     return JSON.parse(text)
   }
   const inspect=async measurementOffset=>(await tool({action:'inspect',compact:true,measurementId:requestId,measurementOffset})).measurement
-  const first=await inspect(0),second=await inspect(first.nextOffset)
+  const first=await inspect(0)
+  assert.equal(first.nextOffset,32)
+  assert.equal(first.origin.reused,false)
+  const reader=client('reader','read-only'),otherId='e'.repeat(32)
+  const target={model,revision:(await reader.send('inspectProject',{model,python:exe})).revision}
+  const {rows,active}=await reader.send('measurementList',target)
+  assert.equal(active,null)
+  assert.deepEqual(rows.map(row=>row.runId),[ok.runId])
+  const used=await reader.send('measurementUse',{...target,runId:ok.runId,requestId:otherId,inputs:null,params:null,legacy:false})
+  assert.equal(used.measurementId,otherId)
+  assert.equal(used.persistent,true)
+  assert.equal(used.sha256,ok.sha256)
+  const {measurement}=await tool({...target,action:'inspect',compact:true,measurementId:otherId},reader.agent)
+  assert.deepEqual(measurement,{...first,origin:{...first.origin,reused:true}})
+  await dispose()
+  tools.clear()
+  apply(ctx)
+  const second=await inspect(first.nextOffset)
+  assert.deepEqual(second.origin,first.origin)
   for(const page of [first,second]){
     assert.equal(page.gaps.statsGap,complex?'complex':undefined)
     assert.doesNotMatch(JSON.stringify(page),/"stats"|"mean"|"slice"|"values"/)
@@ -175,6 +215,7 @@ for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普�
     assert.deepEqual(call.upstream,record.edges.filter(e=>e.to===call.callId).map(e=>e.from))
   }
   const receipt=await tool({action:'display',requestId,shapes:first.shapes})
+  assert.equal((await send('inspectProject',{model,python:exe})).revision,revision)
   const {drawing}=await send('readDrawing',{model,revision,displayId:receipt.id})
   assert.equal(drawing.requestId,requestId);assert.deepEqual(drawing.shapes,first.shapes)
   assert.equal((await send('restoreMeasured',{model,revision,runId:ok.runId})).sha256,ok.sha256)

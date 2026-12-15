@@ -303,6 +303,7 @@ export function createForward(React,api){
                    fields,restored,onFailure,onBegin,hasFailure,repairBusy}){
     const {entry,inputs:ports}=signature
     const early=analysis?.phase==='choice', ready=analysis?.phase==='ready',ai=analysis?.phase==='forward'&&analysis.mode==='ai'
+    const checking=analysis?.phase==='reuse'
     const {sessionId,workspace}=api.context()
     const project=sessionId && workspace && JSON.stringify([sessionId,workspace])
     const reused=project && trustedPython?.project===project?trustedPython.path:''
@@ -336,10 +337,12 @@ export function createForward(React,api){
     const shapes=JSON.stringify(((adopted || !small) && inputShapes) || suppliedShapes || [])
     const scope=JSON.stringify([project,graph.id,graph.revision,path.trim(),resolved])
     const manualRecovery=useRef(!!initial)
+    const edited=useRef(!!initial)
     React.useLayoutEffect(()=>{
       if(!fields)return
       fields.current={
-        snapshot:()=>({form:{rows,params,bindings,path,small},inputs:resolved.inputs}),
+        snapshot:()=>({form:{rows,params,bindings,path,small},inputs:resolved.inputs,params:resolved.params,error:resolved.error,edited:edited.current}),
+        discardPreview:()=>reset(),
         release:()=>{reset();manualRecovery.current=true},
         edit(){
           reset();inspect('');expand(true);setDebugMode(false);manualRecovery.current=true
@@ -379,6 +382,7 @@ export function createForward(React,api){
     }
     function leave(){
       const token=request.current
+      if(token?.run)token.away=true
       if(token?.action==='after')revoke(token.ticket)
       if(token && !token.run)token.ignore=true
       // Keep only the explanation while the user visits DSH's permission
@@ -393,8 +397,7 @@ export function createForward(React,api){
       return ()=>{
         window.removeEventListener('pagehide',leave)
         document.removeEventListener('visibilitychange',hide)
-        if(request.current?.measurementId)api.revokeMeasurement(request.current.measurementId).catch(()=>{})
-        else if(request.current?.action==='after')revoke(request.current.ticket)
+        if(request.current?.action==='after')revoke(request.current.ticket)
         request.current=null;release();onPending(false)
       }
     },[onPending])
@@ -509,7 +512,10 @@ export function createForward(React,api){
       catch(e){if(request.current===token){report(showError(e));setDebugMode(true);expand(true)}}
       finally{if(request.current===token)request.current=null}
     }
-    function change(set,value){autoScope.current=null;reset();onInvalidate(null);onDirty?.(true);set(value)}
+    function change(set,value){
+      if(set!==setPath){edited.current=true;touched.current=true}
+      autoScope.current=null;reset();onInvalidate(null);onDirty?.(true);set(value)
+    }
     function edit(i,patch){
       touched.current=true
       if('suggestedShape' in patch)Object.assign(patch,{shape:rows[i].shape,edited:true})
@@ -554,7 +560,7 @@ export function createForward(React,api){
         }
         const result=await studioForwardRun(api,analysis,action==='after',preview.ticket,preview.partial && trust)
         if(request.current!==token || token.cancelling || token.stop){
-          if(ai)api.revokeMeasurement(analysis.requestId).catch(()=>{})
+          if(ai&&(token.cancelling||token.stop))api.revokeMeasurement(analysis.requestId).catch(()=>{})
           if(request.current===token&&ai){
             const {next,message}=studioCancelledForward(analysis,token.stop,result.record)
             if(next){expand(false);onRecord(result.record,next,message)}
@@ -565,8 +571,9 @@ export function createForward(React,api){
         token.record=ai?result.record:result
         if(ai){
           const next=studioMeasuredRound(analysis,result,inputShapes)
+          if(token.away||document.hidden||!api.modelPaneActive?.())next.phase='waiting'
           expand(false)
-          onRecord(result.record,next)
+          onRecord(result.record,next,result.measurementNotice)
           return
         }
         const record=result
@@ -578,7 +585,7 @@ export function createForward(React,api){
         }
         if(record.status==='completed' || record.events?.length)onRecord(record)
       }catch(e){
-        if(ai&&run)api.revokeMeasurement(analysis.requestId).catch(()=>{})
+        if(ai&&run&&(request.current===token&&!token.away||token.stop))api.revokeMeasurement(analysis.requestId).catch(()=>{})
         if(request.current===token){
           if(ai&&run)onRetry(analysis.requestId)
           reset()
@@ -599,6 +606,7 @@ export function createForward(React,api){
         token.ignore=true;token.cancelling=true;showReview(false);wait('正在结束重新检查…');return
       }
       token.cancelling=true;if(ai)token.stop='pending';wait('正在取消…')
+      if(token.measurementId)api.revokeMeasurement(token.measurementId).catch(()=>{})
       if(token.action==='arm'){reset();say('已撤回预约');return}
       try{
         const result=await api.cancel()
@@ -730,9 +738,9 @@ export function createForward(React,api){
           sourceOnly&&button('仅按源码分析',sourceOnly,{title:t('跳过实测，准备不关联运行记录的绘图草稿')}),
           !early&&!debugging&&!ai&&!permit&&button('跳过',skip),
           step.kind!=='locked'&&button(error&&hasFailure&&!missing?'重新预检':step.action,next,{disabled:repairBusy,className:permit?'':'dls-primary','aria-haspopup':missing||permit||step.manual?undefined:'dialog'}))))
-    const visibleForm=open||ai
+    const visibleForm=open||ai||checking
     return h('section',{className:`dls-forward${docked?' dls-docked':''}`},
-      docked?h(DebugToolbar,{debug,visible,section,toggle,message,alert,pending,cancel,locked:!canDebug,controls}):!ai&&h('div',{className:'dls-forward-head'},
+      docked?h(DebugToolbar,{debug,visible,section,toggle,message,alert,pending,cancel,locked:!canDebug,controls}):!ai&&!checking&&h('div',{className:'dls-forward-head'},
         h('button',{type:'button',className:'dls-forward-line','aria-expanded':open,disabled:!!pending,onClick:()=>expand(!open)},
           h('strong',null,t(early?'提前设置一次前向':ready?'一次前向':'入口输入')),
           h('span',{className:'dls-forward-summary'},`${ports.length} ${t('个输入')}`,estimate && note(estimate)),
@@ -745,13 +753,13 @@ export function createForward(React,api){
         h(Breakpoints,{debug,graph}):h(DebugPanel,{debug,close:closeDrawer})),
       !docked&&!visibleForm && !status && (error || (ready&&missing)||preview) && h('small',{className:'dls-forward-hint',role:'status'},error || missing || t(step.title)),
       visibleForm && !result && h('div',docked?{...panelProps,ref:drawer}:{className:'dls-inline-forward',ref:drawer},heading,
-      decision,
+      !checking&&decision,
       h('div',{className:'dls-forward-body'},
         debugging&&h('div',{className:'dls-forward-setup'},
           h('strong',null,t(debug.stopOnEntry?'从入口单步':'运行到断点')),
           debug.breakpoints.length>0&&note(`${debug.breakpoints.length} ${t('个断点')}`)),
-        h('fieldset',{disabled:!!pending||repairBusy,className:'dls-run-group'},h('legend',null,t('运行环境')),
-          interpreterField(),paramFields.length>0&&h('strong',null,t('必填构造参数')),...paramFields,
+        (!checking||paramFields.length>0)&&h('fieldset',{disabled:!!pending||repairBusy,className:'dls-run-group'},h('legend',null,t(checking?'必填构造参数':'运行环境')),
+          !checking&&interpreterField(),!checking&&paramFields.length>0&&h('strong',null,t('必填构造参数')),...paramFields,
           h('details',null,h('summary',null,t('模型入口')),note([entry.name,entry.preset?.name,formatSource(entry),entry.reason].filter(Boolean).join(' · ')))),
         launch.field==='summary'?h('details',{className:'dls-run-fold','data-problem':true},h('summary',null,t('入口约束与处理方法')),
           h('p',null,missing),h('p',null,t('核对入口和共享维度。至少启用一个张量输入。若源码中的维度约束冲突，请核对当前模型配置后重新分析。')),
@@ -766,7 +774,7 @@ export function createForward(React,api){
             field('维度绑定',bindings,value=>{touched.current=true;change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048,'data-problem':launch.field==='bindings'||undefined}),
             !small && button('建议小尺寸输入',()=>{adopt(false);change(setSmall,true)}),
             small&&h('p',null,t('批次优先取 1，序列参考 8，空间轴参考 32。请核对固定轴、整除要求和掩码。')),
-            small&&!ai&&!adopted&&!resolved.error&&button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)}))),
+            small&&!ai&&!checking&&!adopted&&!resolved.error&&button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)}))),
         note(t('CPU 单线程 · 种子 17 · 仅合成输入限 64 MiB，不含模型内存')))),
       review&&!step.manual&&visible&&modelPane&&h(ForwardReview,{state:step,preview,project:workspace,graph,entry,path:path.trim(),summary,estimate,
         early,ai,debugging,debugHint:executionHint,onDismiss:dismissReview,onRecheck:recheck,onApprove:approve,onSourceOnly:sourceOnly}))

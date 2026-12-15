@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {randomBytes} from 'node:crypto'
-import {check,hash,digest,locateSource,Notice,publishDiagram,readLocal,relative,runId} from './storage.js'
+import {check,hash,digest,locateSource,Notice,publishDiagram,readLocal,receipts,relative,runId} from './storage.js'
 import {studioDisplayFlow,studioShapeFlow,studioRoutedNode,studioArgumentKind} from '../core/shape-flow.js'
 import {studioParameterRows} from '../core/records.js'
 import {checkMeasurement,clearMeasurement,measurementPage,readMeasurement} from './analysis-measurement.js'
@@ -288,14 +288,20 @@ export async function prepareDrawing(binding,graph,args,legacy=false,recover=fal
   return {payload,sources,checksum:hash(raw)}
 }
 
-async function displayDrawing(binding,graph,args,order,link){
+async function displayDrawing(binding,graph,args,order,link,signal){
   const drawing=await prepareDrawing(binding,graph,args)
   const {state,guard}=binding
   for(const name of Object.keys(graph.files))await locateSource(binding,{source:{files:graph.files}},name)
   guard()
   check(state.paintOrder===order,'已有更新的重绘请求，请查看当前模型。')
-  if(link)checkMeasurement(binding,link)
-  else if(state.measurement)clearMeasurement(state)
+  if(link?.persistent)await binding.reuse.finish(binding,link,graph,signal)
+  else if(link)checkMeasurement(binding,link)
+  else{
+    if(state.measurement)clearMeasurement(state)
+    await binding.reuse?.revoke(binding,null,'replaced')
+  }
+  guard()
+  check(state.paintOrder===order,'已有更新的重绘请求，请查看当前模型。')
   const {model,revision,notes,topics,requestId}=drawing.payload
   const id=randomBytes(16).toString('hex')
   state.drawing={...drawing,id,order,previousId:state.drawing?.id??state.recovery?.id??''}
@@ -424,6 +430,7 @@ export function registerGraphSkill(ctx,bind,scan){
       measurementOffset:{type:'integer',minimum:0,description:'仅与 measurementId 合用，传 measurement.nextOffset 继续读取调用。'},
       revision:{type:'string',description:'inspect 返回的版本。display 和继续检查时使用。'},
       requestId:{type:'string',pattern:'^[a-f0-9]{32}$',description:'仅 display，原样传回本轮提示中的关联编号。'},
+      measured:{type:'boolean',description:'仅 display，按新实测或复用实测绘图时传 true，并携带当前会话的 requestId。若无法核验，不会转为静态图。'},
       shapes:{type:'array',description:'按入口顺序的具体形状，非张量为 null。用于静态推导，实测绘图时须与 measurement.shapes 一致。',items:{anyOf:[{type:'array',items:{type:'integer',minimum:1}},{type:'null'}]}},
       portShapes:{type:'array',maxItems:portLimit,description:'仅 display。按 inspect 的 shapeFlow 补充详细图缺失的张量形状，索引从 0 开始，名称须一致。',items:{type:'object',properties:{
         moduleId:{type:'integer',minimum:1},field:{type:'string',enum:['inputs','outputs']},index:{type:'integer',minimum:0},name:{type:'string',minLength:1,maxLength:256},
@@ -439,36 +446,65 @@ export function registerGraphSkill(ctx,bind,scan){
     },required:['action','model'],additionalProperties:false},
     output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
     async execute(args,exec){
+      let binding,measurementRequest
       try{
         check(['inspect','display'].includes(args?.action)&&typeof args.model==='string'&&/^[a-f0-9]{16}$/.test(args.model),'请使用当前会话列出的模型编号和 inspect 或 display。')
         const display=args.action==='display'
-        const allowed=display?['action','model','revision','shapes','notes','topics','requestId','portShapes']:['action','model','revision','moduleId','offset','shapes','compact','measurementId','measurementOffset']
+        const allowed=display?['action','model','revision','shapes','notes','topics','requestId','portShapes','measured']:['action','model','revision','moduleId','offset','shapes','compact','measurementId','measurementOffset']
         check(Object.keys(args).every(k=>allowed.includes(k))&&(!display||digest(args.revision))&&
           (!('compact' in args)||typeof args.compact==='boolean')&&
           (!('requestId' in args)||runId(args.requestId))&&
+          (!('measured' in args)||(args.measured===true&&runId(args.requestId)))&&
           (!('measurementId' in args)||runId(args.measurementId))&&
           (!('measurementOffset' in args)||(args.measurementId&&Number.isSafeInteger(args.measurementOffset)&&args.measurementOffset>=0))&&
           (!('moduleId' in args)||(Number.isSafeInteger(args.moduleId)&&args.moduleId>0))&&
           (!('offset' in args)||(Number.isSafeInteger(args.offset)&&args.offset>=0)),'请先检查结构，再将同一版本展示在画布。')
-        const binding=bind(exec.agent,exec.signal)
-        const measured=args.measurementId||(display&&binding.state.measuredRequests?.has(args.requestId))
-        const evidence=measured?await readMeasurement(binding,args,exec.signal):null
+        binding=bind(exec.agent,exec.signal)
+        const id=args.measurementId??args.requestId
+        const measured=args.measurementId||args.measured||binding.state.measuredRequests?.has(id)
+        if(measured)measurementRequest=id
+        const request=id&&await binding.reuse?.request(binding,id)
+        if(request)measurementRequest=id
+        // Older drafts predate the explicit flag. A reload must not turn a
+        // known measured request into an unrelated static drawing.
+        if(display&&id&&!measurementRequest&&binding.session?.readEvents){
+          const history=await receipts(binding.session,binding.state,exec.signal)
+          for(const row of history.values())if(row.scope===binding.scope&&row.synthetic===true&&row.measurementId===id){
+            measurementRequest=id
+            throw new Notice('原会话的实测请求未恢复。请在“项目实测”核验原记录并准备新草稿。')
+          }
+        }
+        let evidence=measured&&!request?await readMeasurement(binding,args,exec.signal):null
         const order=display?Symbol():null
         if(display)binding.state.paintOrder=order
-        const graph=await scan(binding,args.model,exec.signal,{revision:args.revision,display})
+        const graph=await scan(binding,args.model,exec.signal,{revision:args.revision,display,persistent:!!request})
         binding.guard()
         const revision=studioRevision(binding,graph)
-        if(evidence){
+        if(request)evidence=await binding.reuse.read(binding,request,graph,args,exec.signal)
+        else if(evidence){
           checkMeasurement(binding,evidence.link)
           if(evidence.link.revision!==revision)clearMeasurement(binding.state)
           check(evidence.link.revision===revision,'实测与当前模型版本不符，请核对源码。')
         }
         if(args.revision!==undefined)check(args.revision===revision,'模型版本已变化，请重新检查。')
-        const result=display?await displayDrawing(binding,graph,args,order,evidence?.link):graphSection(graph,revision,args.moduleId,args.offset,graphShapes(graph,args.shapes??evidence?.link.shapes),args.compact)
-        if(!display&&evidence)result.measurement=measurementPage(evidence.record,evidence.link.shapes,args.measurementOffset)
+        if(request&&display)check(args.shapes!==undefined,'实测绘图缺少入口形状。请原样传入 measurement.shapes。')
+        const result=display?await displayDrawing(binding,graph,args,order,evidence?.link,exec.signal):graphSection(graph,revision,args.moduleId,args.offset,graphShapes(graph,args.shapes??evidence?.link.shapes),args.compact)
+        if(!display&&evidence){
+          result.measurement=measurementPage(evidence.record,evidence.link.shapes,args.measurementOffset)
+          if(request){
+            const {head,adopted,createdAt}=evidence.link.row
+            result.measurement.origin={reused:request.reused,commit:head.slice(0,12),adopted,createdAt}
+          }
+        }
         binding.guard()
+        if(binding.state.measurementIssue?.requestId===measurementRequest)binding.state.measurementIssue=undefined
         return JSON.stringify(result)
-      }catch(err){return err instanceof Notice?err.message:'结构分析未完成，请检查入口、文件版本及当前会话权限。'}
+      }catch(err){
+        const message=err instanceof Notice?err.message:'结构分析未完成，请检查入口、文件版本及当前会话权限。'
+        if(!binding||!measurementRequest||exec.signal.aborted)return message
+        binding.state.measurementIssue={requestId:measurementRequest,message}
+        return `实测绘图未通过。${message}`
+      }
     },
   })
 }

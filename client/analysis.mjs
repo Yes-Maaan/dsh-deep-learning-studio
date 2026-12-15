@@ -55,7 +55,7 @@ export function studioAnalysisResume(saved,graph,intent){
 
 export function studioAnalysisMatch(round,graph,hint){
   return !!(graph && hint && round?.mode==='ai' && round.phase==='waiting' &&
-    (!round.runId||round.measurementExpires>Date.now()) &&
+    (!round.runId||round.persistent===true||round.measurementExpires>Date.now()) &&
     /^[a-f0-9]{32}$/.test(hint.id) && /^[a-f0-9]{32}$/.test(round.requestId) && hint.requestId===round.requestId && !hint.legacy &&
     hint.id!==graph.drawing?.id && hint.model===graph.id && hint.revision===graph.revision)
 }
@@ -69,21 +69,43 @@ export function studioAnalysisView(view,round,drawing){
     round:{...round,phase:'ready',displayId:drawing.id,shapes:round.runId?round.shapes:drawing.shapes||[]}}
 }
 
-export function studioMeasuredRound(round,{record,measurementId,measurementExpires},shapes,now=Date.now()){
+export function studioMeasuredRound(round,{record,measurementId,measurementExpires,persistent,reused,head,adopted,measurementNotice},shapes,now=Date.now()){
   if(round.mode!=='ai'||round.phase!=='forward'||!Array.isArray(shapes))throw Error('本轮前向分析已变化，请重新预检。')
   const issue=studioMeasurementIssue(record,shapes)
   if(issue)throw Error(issue)
-  if(measurementId!==round.requestId||!Number.isSafeInteger(measurementExpires)||measurementExpires<=now)
+  if(measurementId!==round.requestId||!Number.isSafeInteger(measurementExpires)||(persistent!==true&&measurementExpires<=now))
     throw Error('本次实测关联无效或已过期，请重新预检，或仅按源码分析。')
   return {...round,phase:'draft',runId:record.runId,measurementExpires,shapes,
+    ...(persistent===true?{persistent:true,reused:reused===true,head,adopted:adopted===true}:{}),
+    ...(measurementNotice?{measurementNotice}:{}),
     ...(record.status==='partial'?{statsGap:'complex'}:{})}
+}
+
+export function studioReuseRequest(row,snapshot,requestId){
+  if(!row||row.reason)throw Error(row?.reason||'请选择一条可用记录。')
+  const legacy=row.legacy===true,check=legacy||snapshot?.edited===true
+  if(check&&(!Array.isArray(snapshot?.inputs)||!snapshot.params))throw Error(snapshot?.error||'请先核对原输入和构造参数。')
+  return {runId:row.runId,requestId,legacy,inputs:check?snapshot.inputs:null,params:check?snapshot.params:null}
+}
+
+export function studioResumeMeasurement(graph,active,record,saved){
+  if(active?.persistent!==true||!/^[a-f0-9]{32}$/.test(active.measurementId)||active.runId!==record?.runId)
+    throw Error('实测回执不匹配，请重新核验记录。')
+  const round=studioMeasuredRound({mode:'ai',phase:'forward',requestId:active.measurementId,displayId:''},{...active,record},active.shapes)
+  const drawing=graph.drawing
+  const complete=drawing?.requestId===round.requestId&&!drawing.legacy&&drawing.model===graph.id&&drawing.revision===graph.revision
+  if(complete&&JSON.stringify(drawing.shapes)!==JSON.stringify(round.shapes))throw Error('图解输入与实测不一致，请重新核验记录。')
+  const same=saved?.model===graph.id&&saved.revision===graph.revision&&saved.runId===active.runId&&saved.displayId===drawing?.id
+  return {round:{...round,phase:complete?'ready':'waiting',displayId:complete?drawing.id:''},
+    measured:!complete||!!(same&&saved.measured),topic:complete&&drawing.topics?.length?(same&&saved.topic<=drawing.topics.length?saved.topic:1):0}
 }
 
 export function studioDraftOptions(round,graph,observed,append,active){
   const {requestId,runId,measurementExpires}=round
   const valid=()=>active()&&round.mode==='ai'&&['draft','waiting'].includes(round.phase)&&
-    (!runId||(observed?.runId===runId&&measurementExpires>Date.now()))
+    (!runId||(observed?.runId===runId&&(round.persistent===true||measurementExpires>Date.now())))
   return {graph,requestId,append,valid,...(runId?{measured:true}:{}),
+    ...(runId&&round.reused?{reused:true}:{}),
     ...(runId&&round.statsGap==='complex'?{statsGap:'complex'}:{})}
 }
 
