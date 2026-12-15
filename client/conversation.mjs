@@ -61,21 +61,26 @@ export async function prepareStudioSkill(ctx,api,reference,valid) {
   return appendStudioDraft(ctx,api,reference,studioSkillPrompt)
 }
 
-export function studioGraphPrompt(graph,requestId) {
+export function studioGraphPrompt(graph,requestId,measured=false) {
   const {id,name}=graph||{}
   if(typeof id!=='string'||!/^[a-f0-9]{16}$/.test(id)||
       typeof requestId!=='string'||!/^[a-f0-9]{32}$/.test(requestId))throw new Error('模型入口或本轮编号无效，请重新分析。')
   const label=typeof name==='string'&&/^(?=.{1,40}$)[\p{L}_][\p{L}\p{N}_]*(?: \[[A-Z][A-Z0-9_]{0,15}\])?$/u.test(name)&&
     !/(?:password|api_?key|secret|credential|access_?token|bearer|[a-f0-9]{32})/i.test(name)?`「${name}」`:''
+  if(measured===true)return [
+    `/dlstudio-model-graph 请用 dlstudio_graph inspect 检查${label||'当前入口'}（model=${id}，compact=true，measurementId=${requestId}）。`,
+    '本轮已完成一次合成前向。先核对 measurement 的调用、模块路径、形状、依赖与覆盖缺口，再结合源码绘制。区分实测与推导，按原端口索引核对同源分叉，禁止按同形猜边。记录失效时请说明，不要另跑前向。',
+    `请用同一 revision 和 measurement.shapes 调用 dlstudio_graph display，顶层回传 requestId=${requestId}，在本会话画布交付总览和必要专题。`
+  ].join('\n')
   return [
     `/dlstudio-model-graph 请直接用 dlstudio_graph inspect 检查当前入口${label}（model=${id}，compact=true），沿用本轮 revision。`,
-    '按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。区分张量与控制参数，详细数据流按原序号用 portShapes 补有依据的缺口。只做静态分析，无需代运行。',
+    '按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。区分张量与控制参数，核对同源分叉。详细数据流用 portShapes 按原序号补缺。静态分析，无需代运行。',
     `入口和版本一致时，先用一次 dlstudio_graph display 在会话画布交付简图和必要的局部专题，顶层原样回传 requestId=${requestId}。默认简短确认，不逐层复述。`
   ].join('\n')
 }
 
-export async function prepareStudioGraphDraft(ctx,api,ref,{graph,requestId,append=false,valid}) {
-  const prompt=studioGraphPrompt(graph,requestId)
+export async function prepareStudioGraphDraft(ctx,api,ref,{graph,requestId,append=false,valid,measured=false}) {
+  const prompt=studioGraphPrompt(graph,requestId,measured)
   const {sessionId,workspace}=api.context(),binding=ref?.binding
   function snapshot(){
     const current=api.context()
@@ -100,7 +105,14 @@ export async function prepareStudioGraphDraft(ctx,api,ref,{graph,requestId,appen
   catch{throw new Error('暂时无法核对当前会话的技能，请重试。')}
   const now=snapshot()
   if(!available)throw new Error('当前会话没有可用的 dlstudio-model-graph 技能，请重试或切换到程序直出。')
-  if(now.draft.includes(`requestId=${requestId}`))return {status:'existing'}
+  const references=Array.from(now.draft.matchAll(/\b(requestId|measurementId)=([a-f0-9]{32})\b/g))
+  if(now.draft.includes('/dlstudio-model-graph')&&references.some(([,key,id])=>id!==requestId||key==='measurementId'&&!measured)){
+    throw new Error('输入框有其他轮次的绘图请求。已保留文字和附件，请移除旧绘图指令后重试准备草稿。')
+  }
+  if(references.some(([,key,id])=>key==='requestId'&&id===requestId)){
+    if(measured&&!now.draft.includes(`measurementId=${requestId}`))throw new Error('草稿中缺少本轮实测关联。请移除旧绘图指令后重试准备草稿。')
+    return {status:'existing'}
+  }
   if(append!==true&&(now.draft.length||now.ids.length))return {status:'occupied'}
   if(now.draftRev!==before.draftRev||now.draft!==before.draft||now.ids.length!==before.ids.length||
       now.ids.some((id,i)=>id!==before.ids[i]))throw new Error('输入框内容已变化，请核对草稿后重试。')

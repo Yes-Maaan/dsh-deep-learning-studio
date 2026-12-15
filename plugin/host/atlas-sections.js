@@ -31,6 +31,8 @@ export function metadata(n,supplemental){
     if(typeof n.inputHint==='string'&&shapeLabel(n.inputHint.replace(/^推荐 /,'')))result.inputHint=n.inputHint
   }
   for(const key of ['source','site','conditionalSite','functionalSite'])result[key]=location(n[key])
+  const sites=list(n.derivedPorts?.callSites).slice(0,32).map(location).filter(Boolean)
+  if(sites.length)result.callSites=sites
   for(const key of ['inputs','outputs'])result[key]=list(n[key]).map(v=>supplemental&&shapeLabel(v)?v:label(v))
   if(n.external)result.external=label(n.external)
   if(n.conditional)result.conditional=true
@@ -76,7 +78,13 @@ export function evidence(raw,nodes,layoutNodes,edges,{notes,shapes,measured,supp
   for(const [i,n] of nodes.entries()){
     if(n.path===raw.nodes[i].path)byPath.set(n.path,byPath.has(n.path)?null:n.id)
     const record=result.nodes[n.id]
+    function origin(src){
+      if(!src)return {}
+      const where=src.kind==='local'&&location(src)
+      return {origin:where?{kind:'local',...where,...(numeric(src.sharedWith)?{sharedWith:src.sharedWith}:{})}:{kind:'unresolved'}}
+    }
     const ports=key=>list(record?.[key]).map((v,k)=>({
+      ...origin(v.origin),
       name:(supplemental&&topicTitle(v.name))||label(v.name,n[key][k]||`${key==='inputs'?'输入':'输出'} ${k+1}`),shape:computed(v.shape),...(v.isNone?{isNone:true}:{}),
       ...(v.upstream?{upstream:computed(v.upstream)}:{}),...(v.control?{control:v.control}:{}),
       ...(label(v.whenEnabled,'')?{whenEnabled:v.whenEnabled}:{}),

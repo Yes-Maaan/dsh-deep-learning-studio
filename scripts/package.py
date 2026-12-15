@@ -17,7 +17,7 @@ names = (
     'package.json', 'client.js', 'cordis.patch.yml', 'icon.svg',
     'core/records.js', 'core/extensions.js', 'host/index.js', 'host/storage.js',
     'host/process.js', 'host/debug-process.js', 'host/debug-session.js', 'host/inspect-project.js', 'host/python-environments.js',
-    'host/scaffold.js', 'host/experiments.js',
+    'host/scaffold.js', 'host/experiments.js', 'host/analysis-measurement.js',
     'host/graph-skill.js', 'host/atlas.js', 'host/atlas-sections.js', 'core/atlas-layout.js',
     'host/canvas.js', 'host/legacy.js', 'core/overview.js', 'python/studio_recommend.py',
     'core/shape-flow.js', 'core/input-spec.js', 'python/studio_signature.py', 'python/studio_quick.py',

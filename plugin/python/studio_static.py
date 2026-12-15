@@ -408,6 +408,7 @@ class Graph(Construction):
         self.transfers = set()
         self.bridges = {}
         self.joined = []
+        self.call_bindings = {}
         self.incomplete = set()
         self.tuple_outputs = {}
         self.constructor_args = {}
@@ -588,6 +589,117 @@ class Graph(Construction):
                                         if e['from']==key and (e['fromPort'],e['to'])==pair)]
             route['oldInputs'] = [mapping[i] for i in range(len(names))]
 
+    def argument_routes(self):
+        """Project a repeated call's formal positions onto its collection boundary.
+
+        Keep the base scan immutable for old receipts. A local binding proves
+        *where* an operand was assigned, not which tensor was used to make it.
+        """
+        groups = {}
+        for child in self.nodes:
+            if child['parent']:
+                groups.setdefault(child['parent'], []).append(child)
+
+        def origin(arg, operand):
+            if arg.ports or arg.details or isinstance(operand, ast.Constant):
+                return None
+            if arg.assignment and isinstance(operand, ast.Name):
+                return dict(kind='local', **arg.assignment)
+            return dict(kind='unresolved')
+
+        for key, call in self.call_bindings.items():
+            if not call:
+                continue
+            owner, _, bound = call
+            node = self.nodes[key-1]
+            if node['parent'] == owner['id']:
+                sources = [dict(index=i, **src) for i, pair in bound.items() if (src:=origin(*pair))]
+                if sources:
+                    node.setdefault('derivedPorts', {})['origins'] = sources
+
+        for key, children in groups.items():
+            node = self.nodes[key-1]
+            if node['type'] != 'ModuleList' or key in self.incomplete:
+                continue
+            uses = [self.call_bindings.get(n['id']) for n in children]
+            if not all(uses):
+                continue
+            owner, expr, bound = uses[0]
+            names = children[0]['inputs']
+            if owner['id'] != node['parent'] or any(
+                    o is not owner or site is not expr or b.keys() != bound.keys() or child['inputs'] != names
+                    for child, (o, site, b) in zip(children, uses)):
+                continue
+            meta = node.setdefault('derivedPorts', {})
+            route = meta.get('routing', {})
+            old = route.get('inputs', node.get('inputs', []))
+            # Independent values entering different iterations can need more
+            # slots than the signature. Do not collapse those distinct inputs.
+            if not bound or len(old) > len(names):
+                continue
+            outer = owner.get('derivedPorts', {}).get('routing', {}).get('portEdges', owner.get('portEdges', []))
+            inner = route.get('portEdges', node.get('portEdges', []))
+            self.step(len(inner)+len(outer)+len(uses)*len(bound))
+            incoming = {e['toPort'] for e in outer if e['to'] == key}
+            incoming.update(e['toPort'] for e in owner.get('derivedPorts', {}).get('edges', ()) if e['to']==key)
+            feeds = {}
+            for e in inner:
+                if e['from'] == key:
+                    feeds.setdefault(e['toPort'], set()).add(e['fromPort'])
+            if any(len(v)>1 or i not in bound for i,v in feeds.items()):
+                continue
+            # If one external value is read in two roles the old bridge may
+            # have allocated just one port. Split only a proven fan-out.
+            aliases = {i:next(iter(v)) for i,v in feeds.items() if i not in v}
+            if any(i in incoming or feeds.get(p)!={p} or p not in incoming for i,p in aliases.items()):
+                continue
+            if aliases:
+                copies = []
+                for i, p in aliases.items():
+                    edges = [e for e in outer if e['to']==key and e['toPort']==p]
+                    if len(edges)!=1 or edges[0]['conditional'] or edges[0].get('when'):
+                        break
+                    copies.append(dict(edges[0], toPort=i))
+                if len(copies)!=len(aliases):
+                    continue
+                owner.setdefault('derivedPorts', {}).setdefault('edges', []).extend(copies)
+                inner = [dict(e, fromPort=e['toPort']) if e['from']==key and e['toPort'] in aliases else e for e in inner]
+                incoming.update(aliases)
+
+            origins, local_edges, shared = [], [], {}
+            known = {p['index']:p for p in meta.get('inputs', ())}
+            for i, pair in bound.items():
+                if i in incoming or i in feeds:
+                    continue
+                arg, operand = pair
+                src = origin(arg, operand)
+                if not src:
+                    continue
+                if src['kind']=='local' and any(b[i][0].assignment is not arg.assignment for _, _, b in uses):
+                    src = dict(kind='unresolved')
+                if src['kind']=='local':
+                    first = shared.setdefault(id(arg.assignment), i)
+                    if first != i:
+                        src['sharedWith'] = first
+                origins.append(dict(index=i, **src))
+                if src['kind']!='local' or known.get(i, {}).keys() & {'value','control','isNone'}:
+                    continue
+                # The same assignment must reach every layer without a write
+                # between them. Record each real input even if shapes are absent.
+                for child in children:
+                    local_edges.append({'from':key, 'fromPort':i, 'fromCall':0, 'to':child['id'],
+                                        'toPort':i, 'toCall':0, 'conditional':False, 'modified':False})
+            if origins:
+                meta['origins'] = origins
+            route = meta.setdefault('routing', route)
+            route['inputs'] = names[:max(len(old),max(bound)+1)]
+            if aliases or local_edges:
+                edges = route['portEdges'] = inner + local_edges[:max(0,4096-len(inner))]
+                refs = dict.fromkeys((e['fromPort'],e['to']) for e in edges if e['from']==key)
+                route['inRefs'] = [list(pair) for pair in refs]
+                sure = {(e['fromPort'],e['to']) for e in edges if e['from']==key and not e['conditional']}
+                route['conditionalInRefs'] = [list(pair) for pair in refs if pair not in sure]
+
     def build(self, model):
         self.used.add(model['file'])
         try:
@@ -600,6 +712,7 @@ class Graph(Construction):
             self.nodes[0]['signature'] = signature(self, *self.project.entries[model['id']])
             derive_ports(self)
             self.joined_routes()
+            self.argument_routes()
         except (Truncated, RecursionError):
             self.project.warn(LIMIT)
         return dict(model, nodes=self.nodes, files={f: self.project.files[f] for f in sorted(self.used)},

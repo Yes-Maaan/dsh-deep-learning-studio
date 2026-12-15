@@ -189,6 +189,7 @@ function go(id,port,output){
     const hint=[input.recommendedShape?'['+input.recommendedShape.join(', ')+']':'',input.recommendedDtype].filter(Boolean).join(' · ');
     if(hint)pair(input.name+(input.optional?' · 启用时推荐':' · 推荐'),hint)
   }
+  if(node.callSites)pair('前向位置',node.callSites.map(location).join('\\n'));
   pair('定义或声明',location(node.source));pair('源码引用',location(node.site));pair('条件路径',location(node.conditionalSite));pair('参数引用',location(node.functionalSite));pair('外部声明',node.external);
   const props={layers:'层数',numHeads:'注意力头数',embedDim:'通道宽度',windowSize:'窗口',shiftSize:'配置位移',inFeatures:'输入特征',outFeatures:'输出特征',inChannels:'输入通道',outChannels:'输出通道',kernelSize:'卷积核',stride:'步长'};
   for(const [key,label] of Object.entries(props)){const v=node[key]??node.operator?.[key];pair(label,Array.isArray(v)?v.join(' × '):v)}
@@ -196,6 +197,7 @@ function go(id,port,output){
   const sources={given:'给定',declared:'声明',inferred:'推导',recommended:'推荐',topic:'专题',ai:'AI 补充'};
   for(const [key,title] of [['inputs','输入'],['outputs','输出']]){
     const all=row?.[key]||[],params=all.filter(studioArgumentKind),ports=all.filter(p=>!studioArgumentKind(p));
+    for(const port of ports)if(port.origin)pair(port.name,port.origin.kind==='local'?'局部赋值 · '+location(port.origin):'来源待核对');
     pair(title,ports.map(p=>p.name+(p.whenEnabled&&p.shape?' '+p.whenEnabled+' 开启时 ['+p.shape.join(', ')+']，否则 None':p.shape?' ['+p.shape.join(', ')+'] '+(sources[p.evidence]||''):p.upstream?' 上游 ['+p.upstream.join(', ')+']':' 未知')).join('\\n'))
     pair(title+'参数',params.map(p=>p.name+' · '+(p.isNone?'None':p.value??(p.control==='bool'?'布尔开关':'标量'))+' '+(sources[p.evidence]||'')).join('\\n'))
   }

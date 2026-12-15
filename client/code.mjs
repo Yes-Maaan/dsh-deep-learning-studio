@@ -1,3 +1,5 @@
+import { studioSourceLocations } from './source-index.mjs'
+
 const dlsPyWords = new Set('and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield'.split(' '))
 const dlsPyBuiltins = new Set('abs all any bool bytes callable dict enumerate filter float getattr hasattr int isinstance issubclass len list map max min next object open print property range repr reversed round set slice sorted str sum super tuple type zip Exception ValueError RuntimeError TypeError'.split(' '))
 const dlsPyToken = /#[^\r\n]*|(?:br|rb|fr|rf|[rbfu])?(?:'''|"""|'|")|(?:0x[\da-f_]+|0b[01_]+|0o[0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:e[+-]?[\d_]+)?j?)|[_\p{ID_Start}][_\p{ID_Continue}]*|\s+|./iuy
@@ -202,7 +204,7 @@ export function createCodeViewer(React, api) {
         h('div', { className: 'dls-codeview-text', ref: root, onPointerDown: e => { if (e.button === 0 && !e.shiftKey) clear() } }, rows)))
   }
 
-  function VerifiedFile({ record, loc, trusted, jump, publish }) {
+  function VerifiedFile({ record, loc, trusted, jump, publish, selectionKey }) {
     const [result, show] = useState(null)
     const request = useRef(0)
     const hash = record.source?.files?.[loc.file]
@@ -225,7 +227,7 @@ export function createCodeViewer(React, api) {
       if (trusted) load()
       return () => { request.current++; publish.current?.(null) }
     }, [record, trusted, loc.file, hash])
-    useLayoutEffect(() => { publish.current?.(null) }, [loc.line])
+    useLayoutEffect(() => { publish.current?.(null) }, [loc.line, selectionKey])
     return h(React.Fragment, null,
       bar(h('code', null, `${loc.file} · L${loc.line}`), result?.doc && h('small', { title: hash }, `✓ SHA-256 ${hash.slice(0, 12)}`),
         trusted ? button(t('重新核验'), () => load(), { disabled: result?.busy }) : h('label', null, t('选择本地源码，仅在浏览器内核验'),
@@ -233,24 +235,45 @@ export function createCodeViewer(React, api) {
       result?.busy && h('progress', { 'aria-label': t('正在核验源码') }),
       result?.error && h('p', { role: 'alert' }, result.error, ' ', t('请重新核验原始文件。')),
       result?.doc && (result.doc.line(loc.line) == null ? h('p', { role: 'alert' }, t('源码行号不匹配，请重新核验。')) :
-        h(Editor, { key: loc.line, doc: result.doc, target: loc.line, jump, publish })))
+        h(Editor, { key: `${selectionKey}/${loc.line}`, doc: result.doc, target: loc.line, jump, publish })))
   }
 
-  return function SourceView({ record, ix, m, call, go, select, trusted, onSelection }) {
-    const [definition, setDefinition] = useState(!!m?.source || !call?.source)
+  return function SourceView({ record, ix, m, call, go, select, trusted, onSelection, onLocation }) {
+    const {sites,definition,location}=useMemo(()=>studioSourceLocations(m,call),[m,call])
+    const [choice, setChoice] = useState(null)
     const [jump, setJump] = useState(0)
     const publish = useRef(onSelection)
     publish.current = onSelection
-    const loc = definition ? m?.source : call?.source
+    const selectionKey=`${m?.id}/${call?.id}`
+    useLayoutEffect(()=>{setChoice(null)},[record,m,call])
+    const loc = choice && choice.m===m && choice.call===call ? choice.site : location
+    const atDefinition=loc===definition
+    function choose(site){
+      if(!ix.static && !call && site!==definition){
+        const matches=m.instances.filter(c=>c.source?.file===site.file && c.source.line===site.line)
+        if(matches.length===1)return go(matches[0].first)
+      }
+      setChoice({m,call,site});setJump(prev=>prev+1);onLocation?.(site)
+    }
     const same = x => x && x.file === loc.file && x.line === loc.line
     const related = useMemo(() => !loc ? [] : [
-      ...(definition ? Array.from(ix.modules.values()).filter(x => same(x.source)).map(x => button(title(x), () => select(x), { key: `m${x.id}` })) : []),
-      ...Array.from(ix.calls.values()).filter(c => same(definition ? c.m?.source : c.source) && !(ix.static && definition)).map(c => button(ix.static ? title(c.m) : `#${c.id} ${title(c.m)}`, () => go(ix.static?c.id:c.first), { key: `c${c.id}`, 'aria-pressed': call?.id === c.id }))
-    ], [ix, definition, loc, call, go, select])
+      ...(atDefinition ? Array.from(ix.modules.values()).filter(x => same(x.source)).map(x => button(title(x), () => select(x), { key: `m${x.id}` })) : []),
+      ...Array.from(ix.calls.values()).filter(c => atDefinition ? !ix.static && same(c.m?.source) : (c.callSites??[c.source]).some(same)).map(c => button(ix.static ? title(c.m) : `#${c.id} ${title(c.m)}`, () => go(ix.static?c.id:c.first), { key: `c${c.id}`, 'aria-pressed': call?.id === c.id }))
+    ], [ix, atDefinition, loc, call, go, select])
+    const label=site=>{
+      if(ix.static && call?.parent==null)return t('前向入口')
+      const matches=x=>x?.file===site.file && x.line===site.line
+      if(matches(call?.functionalSite))return t('参数引用')
+      if(matches(call?.conditionalSite))return t('条件调用')
+      return t('调用位置')
+    }
     return h('section', { className: 'dls-codeview dls-scroll' },
-      bar([true, false].map(d => button(t(d ? '定义行' : '调用位置'), () => { setDefinition(d); setJump(prev => prev + 1) }, { key: String(d), 'aria-pressed': d === definition }))),
-      !loc ? h('p', null, t('当前选区没有对应的项目源码位置')) : h(React.Fragment, null,
-        h(VerifiedFile, { key: `${record.runId}/${trusted}/${loc.file}`, record, loc, trusted, jump, publish }),
+      bar(h('strong',null,title(m)),sites.length>1 && t('有多处候选位置，请选择'),
+        sites.map(site=>button(sites.length===1?label(site):`${label(site)} · ${site.file} · L${site.line}`,
+          ()=>choose(site),{key:`${site.file}:${site.line}`,'aria-pressed':!atDefinition&&loc===site})),
+        button(t('定义行'),()=>choose(definition),{disabled:!definition,'aria-pressed':!!definition&&atDefinition})),
+      !loc ? !sites.length && h('p', null, t('当前选区没有对应的项目源码位置')) : h(React.Fragment, null,
+        h(VerifiedFile, { key: `${record.runId}/${trusted}/${loc.file}`, record, loc, trusted, jump, publish, selectionKey }),
         h('div', { className: 'dls-codeview-related' }, h('strong', null, t(ix.static?'同一行的源码节点':'同一行的模块与调用')), related.length ? related : t('没有匹配的调用'))))
   }
 }

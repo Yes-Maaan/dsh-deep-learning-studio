@@ -150,7 +150,12 @@ export function studioBridge(ctx, binding, signal, translate) {
     if(!options.ticket)throw new Error('请先检查输入和执行范围。')
     const receipt=await project(action,options)
     if(receipt?.synthetic!==true)throw new Error('未收到本次合成前向回执。')
-    return open(receipt.runId)
+    const record=await open(receipt.runId)
+    if(action==='quickRun'?options.requestId!==undefined:options.mode==='ai-first'){
+      const {measurementId,measurementExpires}=receipt
+      return {record,measurementId,measurementExpires}
+    }
+    return record
   }
 
   const assertVerified = record => {
@@ -162,9 +167,10 @@ export function studioBridge(ctx, binding, signal, translate) {
     createProject: name=>project('createProject',{name}),
     pythonEnvironments,
     quickPreview:options=>project('quickPreview',options),
-    quickRun:(ticket,trustPartial)=>runSynthetic('quickRun',{ticket,trustPartial:trustPartial===true}),
+    quickRun:(ticket,trustPartial,requestId)=>runSynthetic('quickRun',{ticket,trustPartial:trustPartial===true,requestId}),
     quickArm:(ticket,requestId,trustPartial)=>project('quickArm',{ticket,requestId,trustPartial:trustPartial===true}),
     quickRevoke:ticket=>project('quickRevoke',{ticket}),
+    revokeMeasurement:requestId=>project('quickRevoke',{requestId}),
     quickRunAfter:(ticket,requestId,mode,displayId)=>runSynthetic('quickRunAfter',{ticket,requestId,mode,displayId}),
     async debugStart(graph,debugId,ticket,trustPartial,points,stopOnEntry=false){
       const ids=new Map(graph.nodes.map(n=>[n.path,n.id]))

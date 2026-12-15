@@ -1,5 +1,6 @@
 import { studioDtypes, studioPortKind, studioPortShape, resolveStudioDraft, studioSmallShapes, studioInputBytes } from '../plugin/core/input-spec.js'
 import { studioStepAvailability, studioDebugActions } from './debug.mjs'
+import { studioMeasuredRound } from './analysis.mjs'
 import { architectureBreakpoint, architectureBreakpointLimit, architectureObservation } from './architecture.mjs'
 
 const forwardShape = dims => dims ? `[${dims.map(n=>n??'?').join(', ')}]` : ''
@@ -116,16 +117,36 @@ function studioForwardDecision(permit,analysis,visible,scope,now){
   if(!permit)return 'none'
   if(!visible || !analysis || !/^[a-f0-9]{32}$/.test(permit.requestId) || permit.requestId!==analysis.requestId ||
     !(permit.expires>now) || permit.scope!==scope || (permit.mode && permit.mode!==analysis.mode))return 'revoke'
-  if((analysis.phase==='choice' && !analysis.mode) || (analysis.phase==='waiting' && analysis.mode==='ai'))return 'wait'
-  if(analysis.phase!=='ready' || (analysis.shapes?.length && JSON.stringify(analysis.shapes)!==permit.shapes))return 'revoke'
-  if(analysis.mode==='ai' && typeof analysis.displayId==='string' && analysis.displayId)return 'consume'
-  if(analysis.mode==='program' && analysis.displayId==='')return 'consume'
+  if(analysis.phase==='choice' && !analysis.mode)return 'wait'
+  if(analysis.displayId!=='' || (analysis.shapes?.length && JSON.stringify(analysis.shapes)!==permit.shapes))return 'revoke'
+  if(analysis.mode==='ai' && analysis.phase==='forward')return 'consume'
+  if(analysis.mode==='program' && analysis.phase==='ready')return 'consume'
   return 'revoke'
 }
 export function studioForwardTransition(permit,analysis,visible,scope,now=Date.now()){
   const action=studioForwardDecision(permit,analysis,visible,scope,now)
-  const next=action==='wait'?(analysis.mode && !permit.mode?{...permit,mode:analysis.mode}:permit):null
+  const next=action==='wait'?permit:null
   return {action,next}
+}
+export async function studioForwardRun(api,analysis,after,ticket,trust){
+  const ai=analysis?.mode==='ai'&&analysis.phase==='forward'
+  if(analysis&&!ai&&(!debugReady(analysis)||(after&&(analysis.mode!=='program'||analysis.phase!=='ready'))))
+    throw Error('本轮分析不接受前向执行。')
+  if(after)return api.quickRunAfter(ticket,analysis.requestId,ai?'ai-first':analysis.mode,'')
+  return ai?api.quickRun(ticket,trust,analysis.requestId):api.quickRun(ticket,trust)
+}
+export function studioAutoPreflight(analysis,launch,{visible,modelPane,permit,preview,pending,scope,previous}){
+  return analysis?.mode==='ai'&&analysis.phase==='forward'&&visible&&modelPane&&!permit&&!preview&&!pending&&
+    launch.field==='preview'&&previous!==scope
+}
+export function studioCancelledForward(round,state,record,error){
+  const reason=state==='failed'?'撤销请求失败。':state==='ended'?'撤销时已无运行中的任务。':''
+  // A cancellation acknowledgement only says that a stop was requested. The
+  // original command determines whether execution actually published a record.
+  if(!record)return {message:reason+error}
+  const completed=record.status==='completed'
+  const message=reason+(completed?'前向已完成，已保留本次记录。':'前向未完成。'+(record.error||''))+'未写入绘图草稿。'
+  return {message,next:completed?{...round,phase:'idle',stopped:true}:null}
 }
 export function createForward(React,api){
   const {createElement:h,useEffect,useMemo,useRef,useState}=React
@@ -275,9 +296,9 @@ export function createForward(React,api){
       h('span',{role:debug.error||(!result&&alert)?'alert':'status',title:text,'data-paused':paused},text))
   }
 
-  function Editor({graph,visible,modelPane=true,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes,analysis,onArmed,debug}){
+  function Editor({graph,visible,modelPane=true,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes,analysis,onArmed,onRetry,debug}){
     const {entry,inputs:ports}=signature
-    const early=analysis?.phase==='choice' || analysis?.phase==='waiting', ready=analysis?.phase==='ready'
+    const early=analysis?.phase==='choice', ready=analysis?.phase==='ready',ai=analysis?.phase==='forward'&&analysis.mode==='ai'
     const {sessionId,workspace}=api.context()
     const project=sessionId && workspace && JSON.stringify([sessionId,workspace])
     const reused=project && trustedPython?.project===project?trustedPython.path:''
@@ -288,7 +309,7 @@ export function createForward(React,api){
     const [open,expand]=useState(false),[preview,show]=useState(null),[trust,accept]=useState(false)
     const [pending,wait]=useState(''),[error,report]=useState(''),[status,say]=useState('')
     const request=useRef(null),resultPanel=useRef(null),live=useRef(null),touched=useRef(false)
-    const drawer=useRef(null),controls=useRef(null)
+    const drawer=useRef(null),controls=useRef(null),autoScope=useRef(null)
     const handledCheck=useRef(debug?.preflightToken||0),[attempt,refocus]=useState(0)
     const [aux,inspect]=useState('')
     const [permit,arm]=useState(null)
@@ -334,7 +355,8 @@ export function createForward(React,api){
       return ()=>{
         window.removeEventListener('pagehide',leave)
         document.removeEventListener('visibilitychange',hide)
-        if(request.current?.action==='after')revoke(request.current.ticket)
+        if(request.current?.measurementId)api.revokeMeasurement(request.current.measurementId).catch(()=>{})
+        else if(request.current?.action==='after')revoke(request.current.ticket)
         request.current=null;release();onPending(false)
       }
     },[onPending])
@@ -352,8 +374,9 @@ export function createForward(React,api){
     useEffect(()=>{
       if(!visible || !live.current || request.current)return
       const {action,next}=studioForwardTransition(permit,analysis,!document.hidden,scope)
-      const mismatch=ready && analysis.shapes?.length && JSON.stringify(analysis.shapes)!==JSON.stringify(inputShapes)
-      if(action==='revoke' || preview?.scope!==scope || (preview?.early && ((!early && !ready) || mismatch))){
+      const mismatch=(ready && analysis.shapes?.length && JSON.stringify(analysis.shapes)!==JSON.stringify(inputShapes)) ||
+        (permit && permit.shapes!==JSON.stringify(inputShapes))
+      if(action==='revoke' || preview?.scope!==scope || (preview?.early && ((!early && !ready && !ai) || mismatch))){
         if(mismatch)adopt(false)
         reset();report(t(mismatch?'会话形状与预检不符。已保留填写的输入，请核对后重新预检。':'本轮分析或输入已变化，预检已失效。请重新预检。'))
       }else if(action==='consume'){
@@ -362,6 +385,18 @@ export function createForward(React,api){
       else if(next!==permit)arm(next)
     },[visible,modelPane,permit,analysis,scope,preview,pending,early,ready])
     const launch=studioLaunchStep(resolved,validPath,preview)
+    useEffect(()=>{
+      if(!ai)return
+      expand(true);refocus(n=>n+1)
+    },[ai])
+    // Only preflight once per edit. Expiry, cancellation and failed runs require a manual retry.
+    useEffect(()=>{
+      if(!studioAutoPreflight(analysis,launch,{visible,modelPane,permit,preview,pending,scope,previous:autoScope.current}))return
+      const timer=setTimeout(()=>{
+        if(!document.hidden&&api.modelPaneActive?.()&&!request.current&&!live.current)submit('preview')
+      },400)
+      return ()=>clearTimeout(timer)
+    },[ai,visible,modelPane,permit,preview,pending,launch.field,scope])
     const result=debug&&debug.status!=='idle'
     const section=aux==='events'&&!result?'':aux||(open&&!result?(debugging?'debug':'forward'):'')
     function closeDrawer(){
@@ -379,12 +414,12 @@ export function createForward(React,api){
     React.useLayoutEffect(()=>{
       if(!visible||!modelPane||!open)return
       if(preview||error){resultPanel.current?.scrollIntoView({block:'nearest'});return}
-      if(!debugging||!attempt||!drawer.current)return
+      if((!debugging&&!ai)||!attempt||!drawer.current)return
       const issue=drawer.current.querySelector('[data-problem=true]')
       const target=issue?.matches('input,select,button')?issue:issue?.querySelector('[data-confirm],.dls-forward-shape,.dls-forward-path')||
         issue?.querySelector('input:enabled,select:enabled,button:enabled')||drawer.current.querySelector('[role=alert]')
       target?.focus({preventScroll:true});target?.scrollIntoView({block:'center'})
-    },[attempt,preview,error,visible,modelPane,open,debugging])
+    },[attempt,preview,error,visible,modelPane,open,debugging,ai])
     function reset(){release();arm(null);show(null);accept(false);report('');say('')}
     function switchDebug(next){
       if(!canDebug || request.current || live.current?.armed)return
@@ -414,7 +449,7 @@ export function createForward(React,api){
       catch(e){if(request.current===token){report(showError(e));setDebugMode(true);expand(true)}}
       finally{if(request.current===token)request.current=null}
     }
-    function change(set,value){reset();onInvalidate(null);onDirty?.(true);set(value)}
+    function change(set,value){autoScope.current=null;reset();onInvalidate(null);onDirty?.(true);set(value)}
     function edit(i,patch){
       touched.current=true
       if('suggestedShape' in patch)Object.assign(patch,{shape:rows[i].shape,edited:true})
@@ -428,7 +463,8 @@ export function createForward(React,api){
       if(action==='after' && (!live.current.armed || studioForwardTransition(permit,analysis,visible,scope).action!=='consume'))return
       if(action==='arm' && (!early || !(preview.expires>Date.now()) || !/^[a-f0-9]{32}$/.test(analysis.requestId)))return
       if(action==='run' && (early || permit))return
-      const token=request.current={run,action,ticket:preview?.ticket}
+      if(ai)autoScope.current=scope
+      const token=request.current={run,action,ticket:preview?.ticket,measurementId:ai&&run?analysis.requestId:null}
       expand(true)
       onPending(true);onInvalidate(null);onDirty?.(true);touched.current=true;adopt(true)
       if(run){live.current=null;onArmed?.(false)}
@@ -437,7 +473,9 @@ export function createForward(React,api){
       try{
         if(action==='preview'){
           const result=await api.quickPreview({model:graph.id,revision:graph.revision,python:path.trim(),inputs:resolved.inputs,params:resolved.params})
-          if(request.current!==token || token.ignore || token.cancelling){revoke(result.ticket);return}
+          if(request.current!==token || token.ignore || token.cancelling || token.stop){
+            revoke(result.ticket);if(request.current===token)say('已放弃预检结果，未运行前向');return
+          }
           if(result.allowed && result.ticket && project)trustedPython={project,path:path.trim()}
           live.current=result.ticket?{ticket:result.ticket}:null
           show({...result,scope,early})
@@ -449,28 +487,54 @@ export function createForward(React,api){
           if(result.armed!==true || !(result.expires>Date.now()))throw new Error(t('预约无效，请重新预检。'))
           live.current.armed=true
           arm({scope,shapes:JSON.stringify(inputShapes),requestId:analysis.requestId,mode:analysis.mode,expires:result.expires})
-          show({...preview,expires:result.expires});onArmed?.(true);expand(false);say('已预约分析完成后运行一次')
+          show({...preview,expires:result.expires});onArmed?.(true);expand(false);say('已预约，选择分析方式后运行一次')
           return
         }
-        const record=action==='after'?await api.quickRunAfter(preview.ticket,analysis.requestId,analysis.mode,analysis.displayId):
-          await api.quickRun(preview.ticket,preview.partial && trust)
-        if(request.current!==token)return
-        if(token.cancelling){say('已取消');return}
+        const result=await studioForwardRun(api,analysis,action==='after',preview.ticket,preview.partial && trust)
+        if(request.current!==token || token.cancelling || token.stop){
+          if(ai)api.revokeMeasurement(analysis.requestId).catch(()=>{})
+          if(request.current===token&&ai){
+            const {next,message}=studioCancelledForward(analysis,token.stop,result.record)
+            if(next){expand(false);onRecord(result.record,next,message)}
+            else{onRetry(analysis.requestId);report(message)}
+          }else if(request.current===token&&result.status==='completed')onRecord(result)
+          return
+        }
+        if(ai){
+          const next=studioMeasuredRound(analysis,result,inputShapes)
+          expand(false)
+          onRecord(result.record,next)
+          return
+        }
+        const record=result
         if(record.status==='completed')say('前向完成')
         else report(record.error || t('前向未完成，请查看调用记录并修正输入'))
         if(record.status==='completed' || record.events?.length)onRecord(record)
-      }catch(e){if(request.current===token){reset();if(token.cancelling || token.ignore)say('已取消');else report(showError(e))}}
+      }catch(e){
+        if(ai&&run)api.revokeMeasurement(analysis.requestId).catch(()=>{})
+        if(request.current===token){
+          if(ai&&run)onRetry(analysis.requestId)
+          reset()
+          if(token.stop)report(studioCancelledForward(analysis,token.stop,null,showError(e)).message)
+          else if(token.ignore)say('已放弃本次请求');else report(showError(e))
+        }
+      }
       finally{if(request.current===token){request.current=null;wait('');onPending(false)}}
     }
     async function cancel(){
       const token=request.current
       if(!token || token.cancelling)return
-      token.cancelling=true;wait('正在取消…')
+      token.cancelling=true;if(ai)token.stop='pending';wait('正在取消…')
       if(token.action==='arm'){reset();say('已撤回预约');return}
       try{
         const result=await api.cancel()
-        if(request.current===token && !result?.cancellationRequested){token.cancelling=false;wait('正在核对结果…')}
-      }catch(e){if(request.current===token){token.cancelling=false;report(showError(e));wait('等待任务结束…')}}
+        if(request.current!==token)return
+        if(ai)token.stop=result?.cancellationRequested?'requested':'ended'
+        if(!result?.cancellationRequested){token.cancelling=false;wait('任务已结束，正在核对结果…')}
+      }catch(e){if(request.current===token){
+        if(ai)token.stop='failed'
+        token.cancelling=false;report(t('撤销请求失败。')+showError(e));wait('等待任务结束…')
+      }}
     }
     function portEditor(port,i){
       const row=rows[i], kinds=forwardKinds(port), dims=studioPortShape(port,rows)
@@ -506,7 +570,7 @@ export function createForward(React,api){
     const interpreterField=()=>h('div',{'data-problem':launch.field==='python'||undefined},
       h(EnvironmentPicker,{key:project,active:visible&&modelPane,path,onPath:v=>change(setPath,v)}),
       reused && (path===reused?note(t('本会话在此项目中已通过预检')):button('复用上次解释器',()=>change(setPath,reused))))
-    const preflight=()=>button(small?'预检小尺寸输入':'预检输入',()=>missing?refocus(n=>n+1):submit('preview'),{disabled:!!missing&&!debugging})
+    const preflight=()=>button(ai&&missing?'定位缺项':small?'预检小尺寸输入':'预检输入',()=>missing?refocus(n=>n+1):submit('preview'),{disabled:!!missing&&!debugging&&!ai})
     const withdraw=()=>button('撤回预约',()=>{reset();say('已撤回预约')})
     const docked=!!debug&&!early&&!permit
     const alert=!!error||!!(debugging&&open&&(missing||preview&&!preview.allowed))
@@ -529,7 +593,7 @@ export function createForward(React,api){
     return h('section',{className:`dls-forward${docked?' dls-docked':''}`},
       docked?h(DebugToolbar,{debug,visible,section,toggle,message,alert,pending,cancel,locked:!canDebug,controls}):h('div',{className:'dls-forward-head'},
         h('button',{type:'button',className:'dls-forward-line','aria-expanded':open,disabled:!!pending,onClick:()=>expand(!open)},
-          h('strong',null,t(debugging?'前向调试':early?'提前设置一次前向':ready?'一次前向':'入口输入')),
+          h('strong',null,t(debugging?'前向调试':early?'提前设置一次前向':ai?'核对本次前向输入':ready?'一次前向':'入口输入')),
           h('span',{className:'dls-forward-summary'},summary.length?summary:t('未解析输入'),estimate && note(estimate)),
           h('span',null,t(pending || (open?'收起':status || (error?'查看错误':preview?'查看预检':'编辑输入'))),open?' ▴':' ▾')),
         !open && permit && withdraw(),
@@ -539,7 +603,7 @@ export function createForward(React,api){
       docked&&(section==='points'||section==='events')&&h('aside',panelProps,heading,section==='points'?
         h(Breakpoints,{debug,graph}):h(DebugPanel,{debug,close:closeDrawer})),
       !docked&&!open && !status && (error || (ready&&missing)) && h('small',{className:'dls-forward-hint',role:'status'},error || missing),
-      open && !result && h('div',docked?{...panelProps,ref:drawer}:{className:'dls-inline-forward'},heading,
+      open && !result && h('div',docked?{...panelProps,ref:drawer}:{className:'dls-inline-forward',ref:drawer},heading,
       h('div',{className:'dls-forward-body'},
         debugging&&h('div',{className:'dls-forward-setup'},
           h('strong',null,t(debug.stopOnEntry?'从入口单步':'运行到断点')),
@@ -555,24 +619,25 @@ export function createForward(React,api){
             small && !adopted && !resolved.error && button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)})),
           ...ports.map(portEditor),
           h('div',null,field('维度绑定',bindings,value=>{touched.current=true;change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048,'data-problem':launch.field==='bindings'||undefined}),note(t('可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。')))),
-        estimate && note(`${t('预计合成输入')} ${estimate}`),!debugging&&missing && note(missing),
-        preview && h('div',{className:'dls-forward-preview',ref:resultPanel},h('strong',null,t(permit?'已预约 · 分析完成后运行一次':'预检结果 · 尚未执行')),h('pre',null,preview.summary),
+        estimate && note(`${t('预计合成输入')} ${estimate}`),!debugging&&!ai&&missing && note(missing),
+        preview && h('div',{className:'dls-forward-preview',ref:resultPanel},h('strong',null,t(permit?'已预约 · 选择分析方式后运行一次':'预检结果 · 尚未执行')),h('pre',null,preview.summary),
           debugging && h('div',null,h('strong',null,t(debug.stopOnEntry?'确认后先停在根模块输入。':'确认后运行到所设断点。')),t(debugLimit)),
           preview.ticket && note(`${t('有效至')} ${new Date(preview.expires).toLocaleTimeString()}`),
           preview.partial && h('p',null,t('仅部分保护。项目代码可能访问网络或读写文件。仅完全访问会话可对可信入口逐次确认。')),
           !preview.allowed && h('p',{role:'alert'},t('当前权限或保护条件不允许运行。')),
-          preview.partial && preview.allowed && h('label',null,h('input',{type:'checkbox',checked:trust,disabled:!!pending,onChange:e=>permit?reset():accept(e.target.checked && (!debugging || e.isTrusted))}),t('我信任这个入口，愿意承担本次运行的网络和文件风险'))),
+          preview.partial && preview.allowed && h('label',null,h('input',{type:'checkbox',checked:trust,disabled:!!pending,onChange:e=>permit?reset():accept(e.target.checked && e.isTrusted===true)}),t('我信任这个入口，愿意承担本次运行的网络和文件风险'))),
         error && h('p',{role:'alert',ref:resultPanel},error),
         h('div',{className:'dls-forward-actions'},pending?h('progress',{'aria-label':t(pending)}):permit?withdraw():preflight(),
           !pending && !permit && preview && (debugging?button('确认启动一次前向调试',startDebug,{className:'dls-primary',disabled:debug.locked||!studioDebugGate({...debugState,live:live.current})}):
-            button(early?'分析完成后运行一次':'确认运行一次前向',()=>submit(early?'arm':'run'),{className:'dls-primary',disabled:!studioForwardGate(preview,trust)})),
-          !pending && !early && !debugging && button('跳过',skip),
+            button(early?'预约选择后运行一次':'确认运行一次前向',e=>{if(e.isTrusted)submit(early?'arm':'run')},{className:'dls-primary',disabled:!studioForwardGate(preview,trust)})),
+          !pending && !early && !debugging && !ai && button('跳过',skip),
+          ai&&missing&&h('span',{role:'alert',tabIndex:-1},missing),
           !debugging&&note(t(pending || status || 'CPU 单线程 · 种子 17 · 限时 120 秒 · 64 MiB 仅限制合成输入，不含模型内存'))))))
   }
   return function Forward(props){
     const {graph,displayId}=props, signature=graph?.nodes?.[0]?.signature
     if(!signature?.entry || !Array.isArray(signature.inputs))return props.debug?.active?h(DebugPanel,{debug:props.debug}):
       h('div',{className:'dls-forward'},note(t('未解析到入口签名，请重新扫描或使用诊断配置。')))
-    return h(Editor,{...props,signature,key:JSON.stringify([graph.id,graph.revision,props.analysis?.requestId || displayId])})
+    return h(Editor,{...props,signature,key:JSON.stringify([graph.id,graph.revision,props.analysis?.editorId || props.analysis?.requestId || displayId])})
   }
 }

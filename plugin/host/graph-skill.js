@@ -4,6 +4,7 @@ import {randomBytes} from 'node:crypto'
 import {check,hash,digest,locateSource,Notice,publishDiagram,readLocal,relative,runId} from './storage.js'
 import {studioDisplayFlow,studioShapeFlow,studioRoutedNode,studioArgumentKind} from '../core/shape-flow.js'
 import {studioParameterRows} from '../core/records.js'
+import {checkMeasurement,clearMeasurement,measurementPage,readMeasurement} from './analysis-measurement.js'
 
 const file = new URL('../skills/dlstudio-model-graph/SKILL.md',import.meta.url)
 const source = readFileSync(file,'utf8').replaceAll('\r\n','\n')
@@ -26,7 +27,8 @@ export function studioRevision(binding,graph) {
 
 function nodeEntry(node){
   const {id,parent,path,type,source,site,conditionalSite,functionalSite,conditional,external,operator,layers,layerNumber}=node
-  return {id,parent,path,type,source,site,conditionalSite,functionalSite,conditional,external,operator,layers,layerNumber}
+  const callSites=node.derivedPorts?.callSites
+  return {id,parent,path,type,source,site,callSites,conditionalSite,functionalSite,conditional,external,operator,layers,layerNumber}
 }
 
 // Only the host may attach captured shapes, from a matching stored receipt.
@@ -121,6 +123,13 @@ function checkedPortShapes(graph,shapes,rows=[],recover=false){
     if(recover&&ports?.[index]?.name!==name){
       const node=graph.nodes.find(n=>n.id===moduleId),map=field==='inputs'&&node?.derivedPorts?.routing?.oldInputs
       if(map&&node.inputs?.[index]===name&&map.filter(i=>i===map[index]).length===1)index=map[index]
+      // A saved collection could show the caller's local variable rather
+      // than the callee's formal argument. Accept the old label only on a
+      // one-to-one mapping, and only when recovering a signed drawing.
+      if(field==='inputs'&&node?.type==='ModuleList'&&node.derivedPorts?.routing?.inputs&&ports?.[index]){
+        const ids=(node.inputs||[]).flatMap((old,i)=>old===name?[map?map[i]:i]:[])
+        if(ids.length===1&&ids[0]===index&&(!map||map.filter(i=>i===index).length===1))name=ports[index].name
+      }
       // Older sketches stored the generated label when an operator had no
       // Python signature. Match its exact direction and ordinal, never a
       // similarly named slot. The checksum still authenticates the old row.
@@ -279,12 +288,14 @@ export async function prepareDrawing(binding,graph,args,legacy=false,recover=fal
   return {payload,sources,checksum:hash(raw)}
 }
 
-async function displayDrawing(binding,graph,args,order){
+async function displayDrawing(binding,graph,args,order,link){
   const drawing=await prepareDrawing(binding,graph,args)
   const {state,guard}=binding
   for(const name of Object.keys(graph.files))await locateSource(binding,{source:{files:graph.files}},name)
   guard()
   check(state.paintOrder===order,'已有更新的重绘请求，请查看当前模型。')
+  if(link)checkMeasurement(binding,link)
+  else if(state.measurement)clearMeasurement(state)
   const {model,revision,notes,topics,requestId}=drawing.payload
   const id=randomBytes(16).toString('hex')
   state.drawing={...drawing,id,order,previousId:state.drawing?.id??state.recovery?.id??''}
@@ -336,11 +347,13 @@ export function graphSection(graph,revision,moduleId,offset=0,shapes=[],compact=
     if(compact){
       const io=items=>items.slice(0,32).map(p=>{
         const argument=studioArgumentKind(p)
-        const hint=argument?{argument}:p.whenEnabled?{whenEnabled:p.whenEnabled,otherwise:null}:null
+        const hint=argument?{argument}:p.whenEnabled?{whenEnabled:p.whenEnabled,otherwise:null}:p.origin?{origin:p.origin}:null
         return [p.name,p.isNone?'None':p.value??p.control??p.shape,p.evidence,...(hint?[hint]:[])]
       })
       const {id,path,type,layers,source,site,conditional,operator}=node
-      return {id,path,type,layers,source,site,conditional,operator,inputs:io(row.inputs),outputs:io(row.outputs)}
+      const sites=node.derivedPorts?.callSites
+      const callSites=sites?.length===1&&sites[0].file===site?.file&&sites[0].line===site?.line?undefined:sites
+      return {id,path,type,layers,source,site,callSites,conditional,operator,inputs:io(row.inputs),outputs:io(row.outputs)}
     }
     return {...nodeEntry(node),shapeFlow:{...row,inputs:indexed(row.inputs),outputs:indexed(row.outputs)}}
   }
@@ -351,7 +364,7 @@ export function graphSection(graph,revision,moduleId,offset=0,shapes=[],compact=
     return {model:graph.id,name:graph.name,revision,static:true,nodeCount:graph.nodes.length,edgeCount:graph.edges.length,
       signature,module:describe(root),children:nodes.map(describe),childCount:children.length,
       offset,nextOffset:offset+nodes.length<children.length?offset+nodes.length:null,
-      format:'端口为 [名称,形状或参数,来源,可选说明]。argument 为 scalar、bool 或 none 时不画张量列。连接为 [来源模块,输出序号,接收模块,输入序号,变换,条件]。使用从 0 开始的原序号，所属模块编号代表边界。',
+      format:'端口为 [名称,形状或参数,形状依据,可选说明]。argument 为 scalar、bool 或 none 时不画张量列。origin 标注局部赋值或未知来源。callSites 优先于 site 定位前向。连接为 [来源模块,输出序号,接收模块,输入序号,变换,条件]。使用从 0 开始的原序号，所属模块编号代表边界。',
       portEdges:routes.slice(0,48).map(e=>[e.from,e.fromPort,e.to,e.toPort,e.transforms|| (e.modified?'中间变换':null),e.when||!!e.conditional]),
       edges:edges.slice(0,48).map(e=>[e.from,e.to,!!e.conditional]),...hints,
       limited:clipped||edges.length>48||routes.length>48||[root,...nodes].some(n=>['inputs','outputs'].some(k=>flow.nodes[n.id][k].length>32)),warnings:graph.warnings}
@@ -407,9 +420,11 @@ export function registerGraphSkill(ctx,bind,scan){
       moduleId:{type:'integer',minimum:1,description:'仅 inspect 可选。要展开的模块编号，默认根模块。'},
       compact:{type:'boolean',description:'仅 inspect。快速绘图用 true，返回简明输入输出、实际连接、可补形状的 missingPorts 和禁止补填的 reusedModules。'},
       offset:{type:'integer',minimum:0,description:'仅 inspect 可选。使用前页的 nextOffset。'},
+      measurementId:{type:'string',pattern:'^[a-f0-9]{32}$',description:'仅 inspect。传本轮实测绘图提示中的关联编号，附加已核验的脱敏调用和依赖。'},
+      measurementOffset:{type:'integer',minimum:0,description:'仅与 measurementId 合用，传 measurement.nextOffset 继续读取调用。'},
       revision:{type:'string',description:'inspect 返回的版本。display 和继续检查时使用。'},
       requestId:{type:'string',pattern:'^[a-f0-9]{32}$',description:'仅 display，原样传回本轮提示中的关联编号。'},
-      shapes:{type:'array',description:'按入口顺序的具体形状，非张量为 null。仅作静态推导。',items:{anyOf:[{type:'array',items:{type:'integer',minimum:1}},{type:'null'}]}},
+      shapes:{type:'array',description:'按入口顺序的具体形状，非张量为 null。用于静态推导，实测绘图时须与 measurement.shapes 一致。',items:{anyOf:[{type:'array',items:{type:'integer',minimum:1}},{type:'null'}]}},
       portShapes:{type:'array',maxItems:portLimit,description:'仅 display。按 inspect 的 shapeFlow 补充详细图缺失的张量形状，索引从 0 开始，名称须一致。',items:{type:'object',properties:{
         moduleId:{type:'integer',minimum:1},field:{type:'string',enum:['inputs','outputs']},index:{type:'integer',minimum:0},name:{type:'string',minLength:1,maxLength:256},
         shape:{type:'array',minItems:1,maxItems:16,items:{anyOf:[{type:'integer',minimum:0,maximum:2**30},{type:'string',pattern:portAxis.source}]}}
@@ -427,20 +442,30 @@ export function registerGraphSkill(ctx,bind,scan){
       try{
         check(['inspect','display'].includes(args?.action)&&typeof args.model==='string'&&/^[a-f0-9]{16}$/.test(args.model),'请使用当前会话列出的模型编号和 inspect 或 display。')
         const display=args.action==='display'
-        const allowed=display?['action','model','revision','shapes','notes','topics','requestId','portShapes']:['action','model','revision','moduleId','offset','shapes','compact']
+        const allowed=display?['action','model','revision','shapes','notes','topics','requestId','portShapes']:['action','model','revision','moduleId','offset','shapes','compact','measurementId','measurementOffset']
         check(Object.keys(args).every(k=>allowed.includes(k))&&(!display||digest(args.revision))&&
           (!('compact' in args)||typeof args.compact==='boolean')&&
           (!('requestId' in args)||runId(args.requestId))&&
+          (!('measurementId' in args)||runId(args.measurementId))&&
+          (!('measurementOffset' in args)||(args.measurementId&&Number.isSafeInteger(args.measurementOffset)&&args.measurementOffset>=0))&&
           (!('moduleId' in args)||(Number.isSafeInteger(args.moduleId)&&args.moduleId>0))&&
           (!('offset' in args)||(Number.isSafeInteger(args.offset)&&args.offset>=0)),'请先检查结构，再将同一版本展示在画布。')
         const binding=bind(exec.agent,exec.signal)
+        const measured=args.measurementId||(display&&binding.state.measuredRequests?.has(args.requestId))
+        const evidence=measured?await readMeasurement(binding,args,exec.signal):null
         const order=display?Symbol():null
         if(display)binding.state.paintOrder=order
         const graph=await scan(binding,args.model,exec.signal,{revision:args.revision,display})
         binding.guard()
         const revision=studioRevision(binding,graph)
+        if(evidence){
+          checkMeasurement(binding,evidence.link)
+          if(evidence.link.revision!==revision)clearMeasurement(binding.state)
+          check(evidence.link.revision===revision,'实测与当前模型版本不符，请核对源码。')
+        }
         if(args.revision!==undefined)check(args.revision===revision,'模型版本已变化，请重新检查。')
-        const result=display?await displayDrawing(binding,graph,args,order):graphSection(graph,revision,args.moduleId,args.offset,graphShapes(graph,args.shapes),args.compact)
+        const result=display?await displayDrawing(binding,graph,args,order,evidence?.link):graphSection(graph,revision,args.moduleId,args.offset,graphShapes(graph,args.shapes??evidence?.link.shapes),args.compact)
+        if(!display&&evidence)result.measurement=measurementPage(evidence.record,evidence.link.shapes,args.measurementOffset)
         binding.guard()
         return JSON.stringify(result)
       }catch(err){return err instanceof Notice?err.message:'结构分析未完成，请检查入口、文件版本及当前会话权限。'}

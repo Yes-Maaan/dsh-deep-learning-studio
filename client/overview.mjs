@@ -56,6 +56,8 @@ export function createStudioOverview(React,api) {
     const step=diagram?.nodes.find(n=>n.id===stepId && steps.get(n.id)?.id===selected) ||
       (selected!==root.id&&diagram?.nodes.find(n=>steps.get(n.id)?.id===selected))
     const focus=modules.get(selected) || scope
+    const sites=focus.derivedPorts?.callSites
+    const locationHint=sites?.length>1?`${sites.length} ${t('处候选位置')}`:citation(sites?.[0]||focus.site||focus.conditionalSite||focus.functionalSite||focus.source)
     const flow=useMemo(()=>view.shapeFlow(shapes),[view,shapes])
     const selectedId=boundary?undefined:diagram ? step?.id : focus.id
     const scene=useMemo(()=>view.layout(flow,width,selectedId,boundary),[view,flow,width,selectedId,boundary])
@@ -141,7 +143,7 @@ export function createStudioOverview(React,api) {
           !marked&&(step || (focus!==scope && groups.has(focus.id))) && button('进入原模块',()=>enter(focus.id)),
           button(marked?'查看范围内的数据流':'模块数据流',()=>onDetail(marked?scope.id:focus.id)),button('模块源码',()=>onSource(marked?scope.id:focus.id))),
         h('small',null,diagram ? t('会话专题 · 选择步骤查看对应模块') : t(measuredFlow?'实测调用 · 点击分组展开':'静态推导 · 点击分组展开'),
-          current?.legacy && t(' · 旧版图解'), step?.source && t(' · 步骤依据'), ' ',citation(step?.source || focus.source)),
+          current?.legacy && t(' · 旧版图解'), step?.source && t(' · 步骤依据'), ' ',step?.source?citation(step.source):locationHint),
         notes.length>0 && h('details',{className:'dls-overview-notes'},
           h('summary',null,`${t('会话说明')} · ${notes.length} · ${ordered[0].title}`),
           ordered.map((note,i)=>h('article',{key:i},h('strong',null,note.title),

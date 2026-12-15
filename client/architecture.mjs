@@ -66,6 +66,25 @@ const pinGap=14
 function archSpan(labels,slots) {
   return slots.data.length * Math.max(0,...slots.data.map(i=>archExtent(labels[i])+18)) + 30 + slots.pins.length*pinGap
 }
+function archOrigin(port,full=false) {
+  const src=port?.origin
+  if(!src)return ''
+  return src.kind==='local'?`局部赋值 ${full?src.file+' · ':''}L${src.line}`:'来源待核对'
+}
+function archInputOrigins(ports){
+  const groups=new Map()
+  for(const [i,p] of (ports||[]).entries())if(p.origin){
+    const key=p.origin.kind==='local'?p.origin.sharedWith??i:'unresolved'
+    if(!groups.has(key))groups.set(key,[])
+    groups.get(key).push(p)
+  }
+  const rows=[...groups.values()].map(group=>{
+    const names=group.map(p=>p.name).join('、')
+    const shared=group.length>1&&group[0].origin.kind==='local'
+    return `${names.length>26?names.slice(0,24)+'…':names} · ${archOrigin(group[0])}${shared?'（共用）':''}`
+  })
+  return rows.length>2?[rows[0],`另有 ${rows.length-1} 处来源，详见形状表`]:rows
+}
 function archCard(call, children, inside, counts, fused, flow) {
   const type = String(call.m?.type || '未登记模块').split('.').pop()
   const path = call.m?.path || type, repeated = !call.static && call.m?.instances?.length > 1
@@ -77,7 +96,7 @@ function archCard(call, children, inside, counts, fused, flow) {
     archParameters(call).map(label=>`实测参数 · ${label}`)
   const short = path.length > 24 ? '…' + path.slice(-23) : path
   const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
-  const badges=[], details=[]
+  const badges=[], details=archInputOrigins(known?.inputs)
   if(call.static)for(const item of (call.merges||[]).slice(0,4)){
     if(!Number.isInteger(item.count)||item.count<2||item.count>8||!Number.isInteger(item.index)||!inputs[item.index])continue
     const name=flow?.nodes[call.id]?.inputs?.[item.index]?.name || call.inputs[item.index]
@@ -160,6 +179,40 @@ export function archPort(node, output, index) {
   const count=slots?slots.data.length:node[field].length
   return node.x+15+(node.width-30-(slots?.pins.length||0)*pinGap)*(column+.5)/count
 }
+
+// A column stores the original index, shared by labels, trace and live values.
+// Sweep one side at a time so a reversed pair cannot swap at both ends. A
+// bypass approaches from its lane, even if the remote card is on the other side.
+export function archOrderPorts(links,output,guides){
+  const field=output?'outputs':'inputs',groups=new Map()
+  for(const [i,e] of links.entries()){
+    const n=output?e.a:e.b,index=output?e.output:e.input
+    const data=n.slots?.[field].data
+    if(index==null||!data||data.length<2||!data.includes(index))continue
+    if(!groups.has(n))groups.set(n,new Map())
+    const ports=groups.get(n)
+    if(!ports.has(index))ports.set(index,[])
+    ports.get(index).push(guides?.[i].lane??(output?archPort(e.b,false,e.input):archPort(e.a,true,e.output)))
+  }
+  let changed=false
+  for(const [n,ports] of groups){
+    if(ports.size<2)continue
+    const slots=n.slots[field],aim=new Map()
+    for(const [index,xs] of ports){
+      xs.sort((a,b)=>a-b)
+      aim.set(index,(xs[(xs.length-1)>>1]+xs[xs.length>>1])/2)
+    }
+    // Ties retain the prior order. Leave unused columns and control pins put.
+    const order=slots.data.filter(i=>aim.has(i)).sort((a,b)=>aim.get(a)-aim.get(b))
+    let j=0
+    const data=slots.data.map(i=>aim.has(i)?order[j++]:i)
+    if(data.every((i,k)=>i===slots.data[k]))continue
+    n.slots={...n.slots,[field]:{...slots,data}}
+    changed=true
+  }
+  return changed
+}
+
 // Two streams that meet at a single cross-link can stand side by side. The
 // bridge bends through the gap between them, preserving its exact target port.
 function archColumns(nodes, inputs, links, streams, widths) {
@@ -185,6 +238,7 @@ function archColumns(nodes, inputs, links, streams, widths) {
     height=Math.max(height,y)
   }
   for (const n of nodes) n.y=height-n.y
+  archOrderPorts(links,false)
   const peer=inputs[streams.get(bridge.b)]
   const peerEdge=links.find(e=>e.a===peer&&e.b===bridge.b)
   const direction=streams.get(bridge.b)===1?1:-1
@@ -476,9 +530,12 @@ function archRouteCost(scene,rows){
     stem(e.x2,end,e.b.y+e.b.height+3,i)
   }
   for(const [l,r,y,i] of horizontal)for(const [x,t,b,j] of vertical){
-    if(x<=l||x>=r||y<=t||y>=b||i===j)continue
+    // Reversed, equally spaced ports may overlap exactly along a stem.
+    // Count the resulting T contacts, except for a genuine shared receiver.
+    if(x<l||x>r||y<t||y>b||i===j)continue
     const a=scene.links[i],other=scene.links[j]
     if(a.a===other.a && a.output===other.output && (a.output!=null||a.a.outputs.length===1) && !!a.conditional===!!other.conditional)continue
+    if(a.b===other.b&&a.input===other.input&&x===a.x2)continue
     crossings.add(`${x}/${y}`)
   }
   return {crossings:crossings.size,length}
@@ -520,9 +577,14 @@ function archSweep(rows,links,forward,guides){
   }
 }
 
-function archSelectRoute(nodes,rows,links){
+function archSelectRoute(nodes,rows,links,columns){
   // Bound the pairwise crossing check and reserve the fast path for chains.
-  if(links.length>120||nodes.length>96||!rows.some(row=>row.items.length>1&&row.items.some(n=>!n.field)))return archRoute(nodes,rows,links)
+  const sweep=!columns&&rows.some(row=>row.items.length>1&&row.items.some(n=>!n.field))
+  const multi=nodes.some(n=>n.slots&&(n.slots.inputs.data.length>1||n.slots.outputs.data.length>1))
+  if(links.length>120||nodes.length>96||!sweep&&!multi){
+    if(multi){archOrderPorts(links,false);archOrderPorts(links,true)}
+    return archRoute(nodes,rows,links)
+  }
   let best,score,initial
   function consider(local,limit=initial){
     const copies=new Map(nodes.map(n=>[n,{...n}]))
@@ -539,21 +601,38 @@ function archSelectRoute(nodes,rows,links){
   consider(false)
   // A straight residual chain with one delayed input can already have a
   // single aligned rail and zero crossings. Keep that rail continuous.
-  if(!initial.crossings&&!rows.some(row=>row.items.filter(n=>!n.field).length>1))return best
-  consider(true)
-  for(const forward of [true,false]){
-    archSweep(rows,links,forward)
+  if(!initial.crossings&&(!sweep||!rows.some(row=>row.items.filter(n=>!n.field).length>1)))return best
+  if(sweep){
     consider(true)
+    for(const forward of [true,false]){
+      archSweep(rows,links,forward)
+      consider(true)
+    }
   }
   // The final receiver may sit behind another card. Order bypasses by their
   // actual vertical lanes so late boundary inputs can sit between them.
-  if(score.crossings){
+  if(sweep&&score.crossings){
     const guides=new Map()
     best.links.forEach((e,i)=>{if(e.lane!=null&&!e.feedback)guides.set(links[i],e.lane)})
     if(guides.size){
       best.nodes.forEach((n,i)=>{nodes[i].x=n.x})
       archSweep(rows,links,false,guides)
       consider(true,score)
+    }
+  }
+  // Keep the best existing card placement. Compare a bounded set of port
+  // sweeps on the actual paths, including frames with one card per rank.
+  if(multi&&score.crossings){
+    const base=best
+    for(const first of [false,true]){
+      if(!score.crossings)break
+      base.nodes.forEach((n,i)=>{nodes[i].x=n.x;nodes[i].slots=n.slots})
+      for(const output of [first,!first]){
+        if(!archOrderPorts(links,output,base.links))continue
+        consider(false,null)
+        if(score.crossings)consider(true,null)
+        if(!score.crossings)break
+      }
     }
   }
   return best
@@ -637,7 +716,7 @@ function archArrange(inputs, cards, outputs, links) {
     }
   }
   archPlaceInputs(rows,inputs,outputs,links)
-  return columns?archRoute(nodes,rows,links):archSelectRoute(nodes,rows,links)
+  return archSelectRoute(nodes,rows,links,columns)
 }
 
 // Collapse parallel evidence at frame boundaries. Multiple descendants may
@@ -1305,7 +1384,7 @@ export function createArchitecture(React, api, Formula) {
       const p=flow?.nodes[call.id]?.[field]?.[i]
       if(!record.static)return [call[field]?.[i]?.path,call[field]?.[i]?.shape && t('实测'),label].filter(Boolean).join(' · ')
       const source=p?.shape && archEvidence(p.evidence)
-      return source && !label.includes(source) ? `${label} · ${t(source)}` : label
+      return [label,source&&!label.includes(source)&&t(source),archOrigin(p,true)].filter(Boolean).join(' · ')
     }
     const boundaryName=kind=>t(kind==='enter'?'输入':'输出')
     const pointAt=(path,kind)=>debug.breakpoints.find(p=>p.path===path && p.kind===kind)
@@ -1482,7 +1561,8 @@ export function createArchitecture(React, api, Formula) {
         for(const [i,p] of (ports||[]).entries()){
           if(record.static&&studioArgumentKind(p)){parameters.push(`${p.name} · ${architectureShapeLabel(p,t)}`);continue}
           tensors.push(h('div',{key:i},h('span',null,record.static?p.name:p.path),' ',h('code',null,record.static?architectureShapeLabel(
-            field==='inputs'?{...p,evidence:inputEvidence(call.id,i,p.evidence)}:p,t):shapeLabel(p.shape,'measured'))))
+            field==='inputs'?{...p,evidence:inputEvidence(call.id,i,p.evidence)}:p,t):shapeLabel(p.shape,'measured')),
+            record.static&&p.origin&&h('small',null,' · ',archOrigin(p,true))))
         }
         const empty=record.static?(ports?.length?'无张量':'未知'):(ports?'无张量':'未采集')
         return h('td',null,tensors.length?tensors:t(empty),

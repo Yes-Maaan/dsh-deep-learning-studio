@@ -52,6 +52,36 @@ async function setup(){
   return {session,state,sessions,requests,input,api,run,close}
 }
 
+test('实测草稿只按本轮关联编号读取脱敏调用，不写入原值和权限',async()=>{
+  const {api,requests,state}=await setup()
+  const privateGraph={...graph,runId:'7'.repeat(32),ticket:'private',python:'D:/private',events:[{data:8834212}]}
+  const prepare=()=>api.prepareGraphDraft({graph:privateGraph,requestId,valid:()=>true,measured:true})
+  assert.deepEqual(await prepare(),{status:'applied'})
+  const [{prompt}]=requests
+  assert.match(prompt,/^\/dlstudio-model-graph /)
+  for(const term of [`measurementId=${requestId}`,`requestId=${requestId}`,'measurement.shapes','同源分叉','依赖','实测','不要另跑前向'])assert.ok(prompt.includes(term),term)
+  assert.doesNotMatch(prompt,/private|8834212|7{32}|只做静态/)
+  assert.doesNotMatch(studioGraphPrompt(privateGraph,requestId),/measurementId/)
+  state.draft=prompt
+  assert.deepEqual(await prepare(),{status:'existing'})
+  assert.equal(requests.length,1)
+})
+
+test('切换仅源码时不在旧实测草稿后追加冲突编号，已有附件及手工文字不改动',async()=>{
+  const {api,requests,state,run}=await setup()
+  const previous=studioGraphPrompt(graph,'1'.repeat(32),true)
+  const text='请同时看第二层。\n'+previous
+  state.draft=text
+  state.attachmentIds.push('file')
+  for(const append of [false,true])await assert.rejects(run(append),/其他轮次/)
+  assert.equal(requests.length,0);assert.equal(state.draft,text)
+  assert.deepEqual(state.attachmentIds,['file'])
+  state.draft=studioGraphPrompt(graph,requestId)
+  await assert.rejects(api.prepareGraphDraft({graph,requestId,valid:()=>true,measured:true}),/缺少本轮实测关联/)
+  state.draft='请同时看第二层。'
+  assert.deepEqual(await run(true),{status:'applied'})
+})
+
 test('空白使用 keep，文字或仅有附件需显式同意追加，同轮编辑后的提示不重复写入',async()=>{
   const {state,requests,run}=await setup()
   const prompt=studioGraphPrompt(graph,requestId)

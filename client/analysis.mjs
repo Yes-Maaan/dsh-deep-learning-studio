@@ -32,6 +32,13 @@ export function studioAnalysisRound(phase='choice',mode=null){
   return {phase,mode,requestId,displayId:'',shapes:[]}
 }
 
+// A failed or cancelled run can already have consumed its request ID on the host.
+// Keep the editor mounted for correction, but never reuse that correlation.
+export function studioRetryForward(round,requestId){
+  if(round.mode!=='ai'||round.phase!=='forward'||requestId!==round.requestId)return round
+  return {...studioAnalysisRound('forward','ai'),editorId:round.editorId||requestId}
+}
+
 export function studioAnalysisResume(saved,graph,intent){
   const drawing=graph.drawing
   const resume=saved?.model===graph.id&&saved.revision===graph.revision
@@ -41,20 +48,38 @@ export function studioAnalysisResume(saved,graph,intent){
   const topic=resume&&drawing?.id===saved.displayId?saved.topic:null
   return {round:studioAnalysisRound(phase,mode),
     topic:mode==='ai'&&drawing?.topics?.length?(topic!=null&&topic<=drawing.topics.length?topic:1):0,
-    restoreId:resume?saved.runId:'',measured:!!(resume&&saved.measured&&!newer)}
+    restoreId:resume&&!newer?saved.runId:'',measured:!!(resume&&saved.measured&&!newer)}
 }
 
 export function studioAnalysisMatch(round,graph,hint){
   return !!(graph && hint && round?.mode==='ai' && round.phase==='waiting' &&
+    (!round.runId||round.measurementExpires>Date.now()) &&
     /^[a-f0-9]{32}$/.test(hint.id) && /^[a-f0-9]{32}$/.test(round.requestId) && hint.requestId===round.requestId && !hint.legacy &&
     hint.id!==graph.drawing?.id && hint.model===graph.id && hint.revision===graph.revision)
 }
 
 export function studioAnalysisView(view,round,drawing){
   if(!studioAnalysisMatch(round,view?.graph,drawing))throw new Error('图解和本轮分析不一致，请核对入口与版本。')
+  if(round.runId && drawing.shapes?.length && JSON.stringify(drawing.shapes)!==JSON.stringify(round.shapes))
+    throw new Error('图解输入与本次实测不一致。已保留实测，请按本次输入重新绘图。')
   const graph={...view.graph,drawing,drawingNotice:''}
   return {view:{...view,graph,ix:{...view.ix,graph}},
-    round:{...round,phase:'ready',displayId:drawing.id,shapes:drawing.shapes||[]}}
+    round:{...round,phase:'ready',displayId:drawing.id,shapes:round.runId?round.shapes:drawing.shapes||[]}}
+}
+
+export function studioMeasuredRound(round,{record,measurementId,measurementExpires},shapes,now=Date.now()){
+  if(round.mode!=='ai'||round.phase!=='forward'||!studioRunSummary(record).complete)
+    throw Error(record.error||'前向失败或根调用记录不完整，请修正后重新预检，或仅按源码分析。')
+  if(measurementId!==round.requestId||!Number.isSafeInteger(measurementExpires)||measurementExpires<=now)
+    throw Error('本次实测关联无效或已过期，请重新预检，或仅按源码分析。')
+  return {...round,phase:'draft',runId:record.runId,measurementExpires,shapes}
+}
+
+export function studioDraftOptions(round,graph,observed,append,active){
+  const {requestId,runId,measurementExpires}=round
+  const valid=()=>active()&&round.mode==='ai'&&['draft','waiting'].includes(round.phase)&&
+    (!runId||(observed?.runId===runId&&measurementExpires>Date.now()))
+  return {graph,requestId,append,valid,...(runId?{measured:true}:{})}
 }
 
 // Compute coverage from actual root events and registered instances. Never

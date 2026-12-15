@@ -88,6 +88,9 @@ class Value:
     # result enters a block. Preserve that order apart from the old ports.
     joined: tuple = ()
     sum_only: bool = False
+    # Identity is shared only by reads of the same local assignment. A fresh
+    # evaluation at the same source line (e.g. in a loop) gets a new object.
+    assignment: dict = None
 
 
 EMPTY = Value({})
@@ -185,6 +188,12 @@ class Forward:
             node.pop('conditional', None)
         elif not node.get('site'):
             node['conditional'] = True
+
+    def call_site(self, node, expr):
+        sites = node.setdefault('derivedPorts', {}).setdefault('callSites', [])
+        loc = self.location(expr)
+        if len(sites) < 32 and loc not in sites:
+            sites.append(loc)
 
     def port(self, owner, field, index, child, possible):
         # Conditional references are a subset, keeping the legacy pair format intact.
@@ -337,7 +346,12 @@ class Forward:
 
     def invoke(self, dest, expr, args, functional=False):
         self.site(dest, expr, functional)
+        self.call_site(dest, expr)
         key = dest['id']
+        parent = self.graph.nodes[dest['parent'] - 1] if dest['parent'] else None
+        collection = parent and parent is not self.node and parent['type'] in CONTAINERS - SEQUENCES
+        if collection:
+            self.call_site(parent, expr)
         call = self.calls.get(key, 0)
         self.calls[key] = call + 1
         attention = dest['type'] == 'MultiheadAttention' and 'portEdges' not in dest and not dest.get('framework')
@@ -348,6 +362,7 @@ class Forward:
         if signature:
             formal = signature[0][1].args
             dynamic |= positional > len(formal.posonlyargs) + len(formal.args) - 1
+        bound = {}
         for i, arg in enumerate(args):
             keyword = expr.keywords[i - positional].arg if i >= positional else None
             slot = names.index(keyword) if not dynamic and keyword in names else i
@@ -355,7 +370,16 @@ class Forward:
                 self.route(source, key, possible or self.conditional, slot, arg.label)
             if dynamic or (i >= positional and keyword not in names):
                 continue
+            if signature and not functional and slot < len(names):
+                operand = expr.args[i] if i < positional else expr.keywords[i-positional].value
+                bound[slot] = (arg, operand)
             self.transfer(arg, (key, slot, call), self.conditional)
+        if signature and not functional:
+            # A shared module can be called with different roles. Its first
+            # invocation must not determine a binding for the entire card.
+            eligible = (key not in self.graph.call_bindings and not dynamic and len(bound) == len(args)
+                        and 0 < len(names) <= 64 and not self.conditional)
+            self.graph.call_bindings[key] = (self.node, expr, bound) if eligible else None
         label = dest['path'][len(self.prefix):]
 
         def output(port):
@@ -658,6 +682,9 @@ class Forward:
             key = target.id
             module = self.lookup(expr)
             n = self.integer(expr)
+            if (expr is not None and hasattr(expr, 'lineno') and not value.ports and not value.details
+                    and not isinstance(expr, (ast.Name, ast.Constant, ast.IfExp, ast.BoolOp))):
+                value = replace(value, assignment=self.location(expr))
             self.refs[key] = value
             self.env.pop(key, None)
             self.functions.pop(key, None)
@@ -811,6 +838,8 @@ class Forward:
 
     def read(self, fn):
         self.stack = (fn,)
+        if self.node['parent'] is None:
+            self.call_site(self.node, fn)
         args = (fn.args.posonlyargs + fn.args.args)[1:] + fn.args.kwonlyargs
         self.node['inputs'] = [a.arg for a in args]
         for i, arg in enumerate(args):

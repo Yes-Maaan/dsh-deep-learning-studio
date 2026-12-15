@@ -382,6 +382,13 @@ export function studioShapeFlow(graph,shapes=[]) {
     studioApplyDerived(outputs,details?.outputs,values)
     function ports(field,map) {
       const names=call[field] || [], previous=prior?.[field], output=field==='outputs'
+      const origins=new Map()
+      if(!output && Array.isArray(call.derivedPorts?.origins))for(const item of call.derivedPorts.origins.slice(0,64)){
+        if(!index(item?.index))continue
+        if(item.kind==='local'&&typeof item.file==='string'&&positive(item.line)){
+          origins.set(item.index,{kind:'local',file:item.file,line:item.line,...(index(item.sharedWith)?{sharedWith:item.sharedWith}:{})})
+        }else if(item.kind==='unresolved')origins.set(item.index,{kind:'unresolved'})
+      }
       let size=Math.max(names.length,previous?.length || 0,output ? 1 : 0)
       if(details)for(const i of details[field].keys())size=Math.max(size,i+1)
       for(const i of map.keys())size=Math.max(size,i+1)
@@ -396,7 +403,8 @@ export function studioShapeFlow(graph,shapes=[]) {
         // A reused module has one card. Differing invocations must not make
         // that card silently show the last invocation's dimensions.
         if(prior && JSON.stringify(previous[i]?.shape)!==JSON.stringify(value.shape))return {name,...fact(null)}
-        return {name,shape:value.shape,evidence:value.evidence,...(value.isNone ? {isNone:true} : {}),
+        const origin=!value.control&&!value.isNone&&origins.get(i)
+        return {name,shape:value.shape,evidence:value.evidence,...(origin?{origin}:{}),...(value.isNone ? {isNone:true} : {}),
           ...(value.whenEnabled?{whenEnabled:value.whenEnabled}:{}),
           ...(value.control?{control:value.control}:{}),...(value.value!=null?{value:value.value}:{})}
       })

@@ -25,7 +25,7 @@ test('同会话重进只恢复视图，首次、其他工作区、失效编号�
   assert.equal(restore.round.phase,'idle');assert.equal(restore.topic,2);assert.equal(restore.measured,true)
   assert.equal(restore.restoreId,runId);assert.notEqual(restore.round.requestId,runId)
   const newer=studioAnalysisResume(row,{...graph,drawing:{id:'0'.repeat(32),topics:[{}]}},'resume')
-  assert.equal(newer.measured,false);assert.equal(newer.topic,1)
+  assert.equal(newer.measured,false);assert.equal(newer.topic,1);assert.equal(newer.restoreId,'')
   assert.equal(studioAnalysisResume(row,{...graph,revision:'f'.repeat(64)},'resume').restoreId,'')
   assert.equal(studioAnalysisResume(row,{...graph,id:'0'.repeat(16)},'resume').round.phase,'choice')
   assert.equal(studioAnalysisResume(null,graph,'program').round.phase,'ready')
@@ -54,7 +54,7 @@ test('仅本轮匹配的新图解才将 AI 草稿等待切换到完成，重复�
   assert.equal(studioAnalysisMatch(update.round,graph,drawing),false)
   assert.equal(studioForwardTransition(null,update.round,true,'a').action,'none')
   const prior={expires:Date.now()+10000,scope:'a',requestId:round.requestId,mode:'ai',shapes:'[[1,7]]'}
-  assert.equal(studioForwardTransition(prior,update.round,true,'a').action,'consume')
+  assert.equal(studioForwardTransition(prior,update.round,true,'a').action,'revoke')
   assert.equal(studioForwardTransition(prior,{...update.round,shapes:[[1,8]]},true,'a').action,'revoke')
 })
 

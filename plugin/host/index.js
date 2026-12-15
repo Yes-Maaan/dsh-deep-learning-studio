@@ -12,6 +12,7 @@ import { experimentIndex } from './experiments.js'
 import { validateStudioInputs } from '../core/input-spec.js'
 import { registerGraphSkill, studioRevision, exportGraph, measuredCalls } from './graph-skill.js'
 import { drawingHint, drawingFor } from './canvas.js'
+import { clearMeasurement, linkMeasurement } from './analysis-measurement.js'
 import { check, hash, LIMIT, load, locateSource, Notice, publish, readLocal, receipts, relative, runId } from './storage.js'
 
 export const name = 'deep-learning-studio'
@@ -42,6 +43,10 @@ function parse(text) {
   try { body = JSON.parse(text) } catch { throw new Notice(invalid) }
   check(typeof body?.action === 'string' && Object.hasOwn(fields, body.action), invalid)
   let keys = fields[body.action]
+  if(['quickRun','quickRevoke'].includes(body.action)&&Object.hasOwn(body,'requestId')){
+    check(runId(body.requestId),invalid)
+    keys=body.action==='quickRun'?[...keys,'requestId']:['root','requestId']
+  }
   if(body.action==='debugStart'&&Object.hasOwn(body,'stopOnEntry')){
     check(typeof body.stopOnEntry==='boolean',invalid)
     keys = [...keys,'stopOnEntry']
@@ -94,11 +99,13 @@ async function sourceDirectories(binding,graph,signal,verify){
 
 export function apply(ctx) {
   const states = new Map()
+  const measuredRequests=new WeakMap()
   let disposed = false
   function invalidate(session) {
     const state = states.get(session)
     states.delete(session)
     clearTimeout(state?.clearTimer)
+    if(state)clearMeasurement(state)
     if (state) { state.ticket=undefined; state.structure=null; state.skillGraph=null; state.pending = null; state.values = []; state.debug=null }
     clearTimeout(state?.debugClear)
     state?.projectJob?.abort()
@@ -123,7 +130,8 @@ export function apply(ctx) {
     const { session, key } = base
     if (states.get(session)?.key !== key) {
       invalidate(session)
-      states.set(session, { key, offset: session.inheritedEventCount, runs: new Map(), started: new Set(), completedRequests:new Set() })
+      if(!measuredRequests.has(session))measuredRequests.set(session,new Set())
+      states.set(session, { key, offset: session.inheritedEventCount, runs: new Map(), started: new Set(), completedRequests:new Set(),measuredRequests:measuredRequests.get(session) })
     }
     const state = states.get(session)
     function guardCurrent() {
@@ -151,7 +159,7 @@ export function apply(ctx) {
     const {arm,graph,revision,spec}=prior
     const drawing=state.drawing
     check(arm && arm.requestId===body.requestId,'本轮分析尚未预约。')
-    if(body.mode==='program'){
+    if(body.mode==='program'||body.mode==='ai-first'){
       check(body.displayId==='' && (drawing?.id??state.recovery?.id??'')===arm.displayId &&
         state.paintOrder===arm.order,'分析期间画布已变化，请重新确认。')
       return
@@ -169,6 +177,7 @@ export function apply(ctx) {
     const { state, mode } = binding
     const prior = state.ticket
     const after=body.action==='quickRunAfter'
+    const measured=after?body.mode==='ai-first':body.action==='quickRun'&&!!body.requestId
     if(after||body.action==='quickRun'||debug)check(prior?.quick && prior.ticket===body.ticket,'前向确认无效或已过期，请重新预检。')
     state.ticket = undefined
     if(body.action==='quickPreview'||body.action==='quickRun'||after||debug){
@@ -178,13 +187,22 @@ export function apply(ctx) {
       const revision=studioRevision(binding,graph)
       if(preflight){
         check(body.model===graph.id && revision===body.revision,'模型已变化，请重新分析。')
+        clearMeasurement(state)
       }else{
         verifyQuick(binding,body,prior,trustPartial)
         if(after){
           verifyAnalysis(state,body,prior)
+        }else check(!prior.arm,'已预约的前向须等待本轮分析完成。')
+        if(measured){
+          check(!state.completedRequests.has(body.requestId)&&!state.measuredRequests.has(body.requestId)&&
+            state.recovery?.args?.requestId!==body.requestId&&state.drawing?.payload.requestId!==body.requestId,'本轮关联编号已使用，请重新确认。')
+          state.measuredRequests.add(body.requestId)
+          state.job.measurementId=body.requestId
+        }
+        if(after||measured){
           state.completedRequests.add(body.requestId)
           state.job.pendingTicket=prior.ticket
-        }else check(!prior.arm,'已预约的前向须等待本轮分析完成。')
+        }
       }
       const signature=graph.nodes[0].signature
       check(signature?.entry && graph.files[signature.entry.file],'没有可验证的模型构造入口，请用配置诊断。')
@@ -195,7 +213,8 @@ export function apply(ctx) {
       const stillCurrent=()=>{
         binding.guard()
         check(state.structure===graph && !state.projectJob,'模型选择已变化，前向已停止。')
-        if(after && state.job.pendingTicket)verifyAnalysis(state,body,prior)
+        if(after && (state.job.pendingTicket||measured))verifyAnalysis(state,body,prior)
+        if(measured&&!after)check(prior.order===state.paintOrder,'分析期间画布已变化，请重新确认。')
       }
       const locked={...binding,guard:stillCurrent}
       for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
@@ -203,7 +222,7 @@ export function apply(ctx) {
       stillCurrent()
       // The sandbox may await confinement. Close the revocation window only
       // at spawn, so a running job can finish after its ticket expires.
-      const runner=after||debug?{sandbox:ctx.sandbox,subprocess:{
+      const runner=after||debug||measured?{sandbox:ctx.sandbox,subprocess:{
         resolveExecutable:(...args)=>ctx.subprocess.resolveExecutable(...args),
         spawn(options){
           stillCurrent()
@@ -217,14 +236,15 @@ export function apply(ctx) {
       if(preflight){
         const ticket=result.allowed?randomBytes(32).toString('hex'):null
         const expires=ticket?Date.now()+300000:null
-        if(ticket)state.ticket={...result,ticket,quick:true,revision,graph,spec,python,expires}
+        if(ticket)state.ticket={...result,ticket,quick:true,revision,graph,spec,python,expires,order:state.paintOrder}
         return {ticket,expires,summary:result.summary,partial:result.partial,allowed:result.allowed}
       }
       // A verified run receipt, never a client-supplied event list, is the
       // only source of measured shapes in a static diagram export.
       if(debug)for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
       const receipt=await publishSelection(locked,result,{synthetic:true})
-      return {...receipt,entryId:graph.id,revision,synthetic:true}
+      const link=measured?await linkMeasurement(locked,prior,receipt,body.requestId):{}
+      return {...receipt,entryId:graph.id,revision,synthetic:true,...link}
     }
     if (body.action === 'adopt') {
       check(mode !== 'read-only', '当前会话只读，无法保存离线记录。')
@@ -321,6 +341,19 @@ export function apply(ctx) {
     }
     if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog)}
     if(action==='quickRevoke'){
+      if(body.requestId){
+        if(state.ticket?.arm?.requestId===body.requestId){
+          state.ticket=undefined
+          return {revoked:true}
+        }
+        const revoked=state.measurement?.id===body.requestId
+        if(revoked)clearMeasurement(state)
+        if(state.job?.measurementId===body.requestId){
+          state.job.controller.abort()
+          return {revoked:true}
+        }
+        return {revoked}
+      }
       if(state.job?.pendingTicket && state.job.pendingTicket===body.ticket){
         state.job.controller.abort()
         return {revoked:true}
@@ -334,7 +367,7 @@ export function apply(ctx) {
       check(!state.job && !state.writing && prior?.quick && prior.ticket===body.ticket && !prior.arm,'没有可预约的前向预检。')
       state.ticket=undefined
       verifyQuick(binding,body,prior,body.trustPartial)
-      check(runId(body.requestId) && !state.completedRequests.has(body.requestId) && state.recovery?.args?.requestId!==body.requestId,
+      check(runId(body.requestId) && !state.completedRequests.has(body.requestId) && !state.measuredRequests.has(body.requestId) && state.recovery?.args?.requestId!==body.requestId,
         '本轮关联编号无效或分析已完成，请重新确认。')
       prior.arm={requestId:body.requestId,trustPartial:body.trustPartial,displayId:state.drawing?.id??state.recovery?.id??'',order:state.paintOrder}
       state.ticket=prior
@@ -389,6 +422,7 @@ export function apply(ctx) {
     check(!state.job,'有诊断正在处理，请先完成或取消。')
     state.debug=null;clearTimeout(state.debugClear)
     if(state.ticket?.quick)state.ticket=undefined
+    clearMeasurement(state)
     state.structure=null
     state.skillGraph=null
     state.skillScan?.abort()
@@ -445,6 +479,7 @@ export function apply(ctx) {
     }
     if (action === 'cancel') {
       check(!state.job?.debug,'请从当前调试窗口停止本次前向。')
+      clearMeasurement(state)
       state.ticket = undefined
       const job = state.job
       job?.controller.abort()

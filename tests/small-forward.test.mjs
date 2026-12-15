@@ -82,15 +82,14 @@ test('未确认的秩、轴、类型与待填参数不能预检，固定轴不�
 
 const requestId='f'.repeat(32), scope='frozen', now=1000
 const permit={requestId,scope,mode:null,expires:now+10,shapes:'[[1,8],null]'}
-const ready={requestId,mode:'ai',phase:'ready',displayId:'drawing',shapes:[[1,8],null]}
+const ready={requestId,mode:'ai',phase:'forward',displayId:'',shapes:[[1,8],null]}
 const step=(state,event,visible=true,key=scope,time=now)=>studioForwardTransition(state,event,visible,key,time)
 
 test('两种分析路径都只消费一次授权，重复回执或未授权不能启动',()=>{
-  for(const event of [ready,{...ready,mode:'program',displayId:'',shapes:[]}]){
+  for(const event of [ready,{...ready,phase:'ready',mode:'program',displayId:'',shapes:[]}]){
     let state=null
     assert.equal(step(state,event).action,'none')
     state=step(permit,{requestId,mode:null,phase:'choice'}).next
-    if(event.mode==='ai')state=step(state,{...ready,phase:'waiting',displayId:''}).next
     const result=step(state,event)
     assert.equal(result.action,'consume')
     assert.equal(step(result.next,event).action,'none')
@@ -98,9 +97,9 @@ test('两种分析路径都只消费一次授权，重复回执或未授权不�
 })
 
 test('不可见、过期、切换、范围或回执不符都撤销，不因恢复而消费',()=>{
-  const waiting=step(permit,{...ready,phase:'waiting',displayId:''}).next
   for(const result of [step(permit,ready,false),step(permit,ready,true,'other'),step(permit,ready,true,scope,permit.expires),
-    step(waiting,{...ready,mode:'program',displayId:''}),step(permit,{...ready,phase:'idle'}),step(permit,{...ready,displayId:''}),
+    step(permit,{...ready,mode:'program'}),step(permit,{...ready,phase:'idle'}),step(permit,{...ready,displayId:'drawing'}),
+    ...['draft','waiting','ready'].map(phase=>step(permit,{...ready,phase})),
     step(permit,{...ready,requestId:'0'.repeat(32)}),step(permit,{...ready,shapes:[[2,8],null]})]){
     assert.deepEqual(result,{action:'revoke',next:null})
     assert.equal(step(result.next,ready).action,'none')

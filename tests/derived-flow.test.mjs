@@ -2,12 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
-import {studioSourceIndex} from '../client/source-index.mjs'
+import {studioSourceIndex,studioSourceLocations} from '../client/source-index.mjs'
 import {studioShapeFlow,studioDisplayFlow} from '../plugin/core/shape-flow.js'
 import {studioOverview} from '../plugin/core/overview.js'
 import {architectureLayout,architectureTraceOutputs} from '../client/architecture.mjs'
 import {traceStudioInput} from '../client/trace.mjs'
-import {graphSection} from '../plugin/host/graph-skill.js'
+import {graphSection,prepareDrawing,studioRevision} from '../plugin/host/graph-skill.js'
 import {renderStudioAtlas} from '../plugin/host/atlas.js'
 
 // Use the analyzer on a local, deliberately non-importable Python fixture. The
@@ -19,6 +19,98 @@ f=runpy.run_path('tests/test_derived_ports.py')
 print(json.dumps(f['graph'](${source===undefined?"f['SOURCE']":JSON.stringify(source)}),ensure_ascii=True))`
   return JSON.parse(execFileSync('python',['-I','-B','-S','-c',program],{cwd:root,encoding:'utf8',timeout:15000}))
 }
+
+function repeatedInputs(expression,args='left, right, clock, p, p'){
+  return fixture(`from torch import nn
+import torch
+raise RuntimeError('static only')
+class Cell(nn.Module):
+    def forward(self, first, second, tick, west, east, padding=None):
+        return first, second
+class Net(nn.Module):
+    def __init__(self):
+        self.bank = nn.ModuleList([Cell() for i in range(3)])
+        self.make = nn.Identity()
+        self.other = nn.Identity()
+    def forward(self, left, right, clock):
+        p = ${expression}
+        for unit in self.bank:
+            left,right = unit(${args})
+        return left,right
+`)
+}
+const entryShapes=[[1,16,8],[1,16,8],[1,1,8]]
+test('容器保留无注册层的局部赋值、两种角色和可选项，跳转到实际调用行',()=>{
+  const g=repeatedInputs('torch.arange(left.shape[1])'),bank=g.nodes[1]
+  const {record,ix}=studioSourceIndex(g),c=ix.calls.get(bank.id)
+  assert.equal(studioSourceLocations(c.m,c).location.line,15)
+  assert.equal(c.m.source.line,9)
+  assert.equal(ix.calls.get(1).source.line,12)
+  const summary=graphSection(g,'rev',1,0,entryShapes,true).children[0]
+  assert.deepEqual(summary.callSites,[{file:'unit.py',line:15}])
+  assert.deepEqual(summary.inputs.map(p=>p[0]),['first','second','tick','west','east','padding'])
+  assert.deepEqual(summary.inputs[3][3].origin,{kind:'local',file:'unit.py',line:13})
+  assert.equal(summary.inputs[4][3].origin.sharedWith,3)
+  const portShapes=['west','east'].map((name,i)=>({moduleId:bank.id,field:'inputs',index:i+3,name,shape:[16]}))
+  const flow=studioDisplayFlow(g,entryShapes,[],portShapes)
+  const root=architectureLayout(record,ix,new Set(),undefined,null,{flow}),card=root.positions.get(bank.id).node
+  assert.deepEqual([...card.slots.inputs.data].sort(),[0,1,2,3,4]);assert.deepEqual(card.slots.inputs.args,[5])
+  assert.ok(card.details.includes('west、east · 局部赋值 L13（共用）'))
+  assert.deepEqual(root.links.filter(e=>e.b===card).map(e=>e.input).sort(),[0,1,2])
+  assert.match(card.inputs[4],/east · AI 补充 16/)
+  const inner=architectureLayout(record,ix,new Set(),undefined,bank.id,{flow})
+  for(const i of [3,4]){
+    assert.equal(inner.links.filter(e=>e.a.port===i&&e.input===i).length,3)
+    assert.ok(traceStudioInput(record,ix,bank.id,i,undefined,flow).nodeIds.has(5))
+  }
+  const [atlas]=JSON.parse(renderStudioAtlas([g],{shapes:entryShapes,portShapes}).match(/const graphs=(.+);\n/)[1])
+  assert.match(atlas.pages[1].html,/west、east · 局部赋值 L13/)
+  assert.equal(atlas.flow.nodes[bank.id].inputs[4].origin.sharedWith,3)
+  assert.equal(atlas.nodes[1].callSites[0].line,15)
+})
+
+test('重复块将同一张量连到两个实参，关键字逆序和不同同形来源均按实际位置',()=>{
+  for(const [args,expected] of [['left, right, clock, p, p',[6,6]],
+    ['left, right, clock, east=p, west=p',[6,6]],['left, right, clock, p, q',[6,7]]]){
+    const g=repeatedInputs('self.make(left)\n        q = self.other(right)',args)
+    const {record,ix}=studioSourceIndex(g),flow=studioShapeFlow(g,entryShapes)
+    const scene=architectureLayout(record,ix,new Set(),undefined,null,{flow})
+    const links=scene.links.filter(e=>e.b.id===2&&e.input>=3).sort((a,b)=>a.input-b.input)
+    assert.deepEqual(links.map(e=>e.input),[3,4]);assert.deepEqual(links.map(e=>e.a.id),expected)
+    assert.deepEqual(flow.nodes[2].inputs.slice(3,5).map(p=>p.shape),entryShapes.slice(0,2))
+    const inner=architectureLayout(record,ix,new Set(),undefined,2,{flow})
+    for(const i of [3,4])assert.deepEqual(inner.links.filter(e=>e.a.port===i).map(e=>e.input),[i,i,i])
+    const edges=graphSection(g,'rev',1,0,entryShapes,true).portEdges
+    assert.deepEqual(edges.filter(e=>e[2]===2&&e[3]>=3).sort((a,b)=>a[3]-b[3]).map(e=>e[0]),expected)
+  }
+})
+
+test('实参来源未解析时保留形参名，不能靠相同形状补出来源',()=>{
+  const g=repeatedInputs('None','left, right, clock, mystery(), mystery()')
+  const {record,ix}=studioSourceIndex(g),flow=studioShapeFlow(g,entryShapes)
+  const scene=architectureLayout(record,ix,new Set(),undefined,null,{flow})
+  assert.ok(scene.positions.get(2).node.details.includes('west、east · 来源待核对'))
+  assert.equal(scene.links.some(e=>e.b.id===2&&e.input>=3),false)
+})
+
+test('已保存的匿名输入 4 和 5 恢复到各自形参，不能用旧编号提交新图',async()=>{
+  const current=repeatedInputs('torch.arange(left.shape[1])'),old=structuredClone(current)
+  delete old.nodes[1].derivedPorts.routing
+  delete old.nodes[1].derivedPorts.origins
+  const binding={scope:'sample',guard(){},state:{}}
+  const args={model:old.id,revision:studioRevision(binding,old),shapes:entryShapes,
+    portShapes:[3,4].map(index=>({moduleId:2,field:'inputs',index,name:`输入 ${index+1}`,shape:[16]}))}
+  const proof=await prepareDrawing(binding,old,args)
+  await assert.rejects(prepareDrawing(binding,current,args),/名称/)
+  const restored=await prepareDrawing(binding,current,args,false,true)
+  assert.equal(restored.checksum,proof.checksum)
+  assert.deepEqual(restored.payload.portShapes.map(p=>p.name),['west','east'])
+  const raw=structuredClone(old)
+  delete raw.nodes[1].derivedPorts.inputs
+  const recovery={...args,portShapes:[{moduleId:2,field:'inputs',index:0,name:'left',shape:[1,16,8]}]}
+  const previous=await prepareDrawing(binding,raw,recovery)
+  assert.equal((await prepareDrawing(binding,current,recovery,false,true)).checksum,previous.checksum)
+})
 
 test('不同项目自定义实参名和调用顺序，静态扫描、技能、平台、离线图按证据区分张量与参数',()=>{
   for(const [type,fields,args,indices,types,shapes] of [

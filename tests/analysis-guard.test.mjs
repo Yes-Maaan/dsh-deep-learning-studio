@@ -37,7 +37,7 @@ async function fixture(t){
     return {session,id}
   }
   const alice=agent('alice'),bob=agent('bob')
-  const host={mode:'workspace-write',enforcement:'full',runs:0,scans:0,graph,listeners:{}}
+  const host={mode:'workspace-write',enforcement:'full',runs:0,scans:0,graph,record,listeners:{}}
   const ctx={sessions,commands:{register:c=>host.command=c},tools:{register:c=>tools.set(c.name,c)},skills:{register(){}},
     on(name,fn){host.listeners[name]=fn},effect:f=>host.dispose=f(),workingDirectory:{get:()=>root,host:()=>undefined},
     sandboxPolicy:{resolve:({session})=>({workspaceRoot:root,mode:host.mode,sessionId:session.id})},
@@ -184,7 +184,7 @@ test('技能扫描隔离会话、权限、目录切换和取消，失败后允�
   assert.equal(host.scans-start,4)
 })
 
-test('关联编号仅供 display，读取图解不重扫，AI 预约只能消费一次，原实测按会话及版本恢复',async t=>{
+test('requestId 仅供 display，读取图解不重扫，AI 预约只能消费一次，原实测按会话及版本恢复',async t=>{
   const {host,tool,target,display,preview,arm,after,send,bob,scan,reload}=await fixture(t)
   assert.equal(host.command.recordInput,false)
   for(const args of [{action:'inspect',requestId},{action:'display',requestId:'A'.repeat(32)},{action:'quickArm',requestId}]){
@@ -300,4 +300,133 @@ test('直接选入口也能恢复旧回执，篡改关联编号无法通过来�
   const report=await scan()
   assert.equal(report.drawing,null)
   assert.match(report.drawingNotice,/图解已变化/)
+})
+
+async function measuredFixture(t){
+  const f=await fixture(t),{host,preview,send,tool,target}=f
+  const tensor={shape:[1,3],path:'private-tensor',stats:{mode:'missing'},dtype:'float32',device:'cpu'}
+  host.record.events[0].inputs=[tensor]
+  host.record.events[0].parameters=[{name:'height',value:987654321,index:1}]
+  host.record.events[1].outputs=[tensor]
+  host.record.warnings=['private-warning']
+  const inspect={action:'inspect',...target,measurementId:requestId,compact:true}
+  const run=async(ticket,id=requestId)=>send('quickRun',{ticket:ticket??(await preview()).ticket,trustPartial:false,requestId:id})
+  return {...f,inspect,run,read:()=>tool(inspect)}
+}
+
+test('直接确认的实测按本轮编号读取，不能按运行编号、其他会话或其他模型读取，不泄露原值',async t=>{
+  const {host,run,read,tool,inspect,bob,display,reload,scan,send,target,preview,root}=await measuredFixture(t)
+  assert.doesNotMatch(await read(),/^\{/)
+  const {ticket}=await preview()
+  const ok=await run(ticket)
+  assert.equal(ok.measurementId,requestId,ok.error)
+  assert.ok(ok.measurementExpires>Date.now())
+  assert.ok((await run(ticket)).error)
+  const text=await read(),data=JSON.parse(text)
+  assert.deepEqual(data.measurement.shapes,[[1,3]])
+  assert.deepEqual(data.measurement.calls,[{callId:1,parentCallId:null,modulePath:'',inputs:[[1,3]],outputs:[[1,3]],upstream:[]}])
+  assert.equal(data.measurement.nextOffset,null)
+  assert.doesNotMatch(text,/private-|987654321|runId|ticket|launchDigest|stats|parameters/)
+  for(const hidden of [root,ticket,ok.runId,ok.sha256])assert.ok(!text.includes(hidden))
+  assert.equal(JSON.parse(await tool({action:'inspect',...target})).measurement,undefined)
+  for(const patch of [{measurementId:ok.runId},{measurementId:other},{measurementOffset:1},{measurementOffset:-1},
+    {revision:hash('wrong')},{model:'4'.repeat(16)},{shapes:[[2,3]]},{action:'display'},{runId:ok.runId}]){
+    assert.doesNotMatch(await tool({...inspect,...patch}),/^\{/)
+  }
+  assert.doesNotMatch(await tool({action:'inspect',...target,measurementOffset:0}),/^\{/)
+  assert.doesNotMatch(await tool(inspect,bob),/^\{/)
+  assert.match(await tool({action:'display',...target,requestId,shapes:[[2,3]]}),/形状/)
+  assert.equal((await display({requestId})).requestId,requestId)
+  assert.equal(await read(),text)
+  await reload()
+  assert.equal((await scan()).drawing.requestId,requestId)
+  assert.doesNotMatch(await read(),/^\{/)
+  assert.ok((await send('restoreMeasured',{...target,runId:ok.runId})).sha256)
+  assert.equal(host.runs,1)
+})
+
+test('预约 ai-first 只在画布未变且票有效时启动一次，定向撤销阻止旧图与复用',async t=>{
+  const {host,read,preview,arm,after,display,send,tool,target,run}=await measuredFixture(t)
+  const launch=ticket=>after(ticket,{mode:'ai-first'})
+  const issue=async()=>(await preview()).ticket
+  assert.ok((await launch(await issue())).error)
+  const cancelled=await issue();await arm(cancelled)
+  assert.equal((await send('quickRevoke',{requestId})).revoked,true)
+  assert.ok((await launch(cancelled)).error)
+  const stale=await issue();await arm(stale);await display()
+  assert.ok((await launch(stale)).error)
+  const wrong=await issue();await arm(wrong)
+  assert.ok((await after(wrong,{mode:'ai-first',displayId:other})).error)
+  assert.equal(host.runs,0)
+  const valid=await issue();await arm(valid)
+  const [ok,duplicate]=await Promise.all([launch(valid),launch(valid)])
+  assert.equal(ok.measurementId,requestId,ok.error)
+  assert.ok(duplicate.error)
+  assert.equal((await send('quickRevoke',{requestId:other})).revoked,false)
+  assert.ok(JSON.parse(await read()).measurement)
+  await display({requestId,shapes:[[1,3]]})
+  assert.equal((await send('quickRevoke',{requestId})).revoked,true)
+  assert.doesNotMatch(await read(),/^\{/)
+  assert.doesNotMatch(await tool({action:'display',...target,requestId}),/^\{/)
+  assert.ok((await run()).error)
+  assert.equal(host.runs,1)
+})
+
+test('不完整、失败、根调用形状错误、无本轮编号的普通执行均不分享实测',async t=>{
+  for(const mode of ['partial','failed','missing','wrong','plain']){
+    const {host,run,read,send,preview}=await measuredFixture(t)
+    const {record}=host
+    if(mode==='partial'||mode==='failed')record.status=mode
+    if(mode==='missing')delete record.events[1].outputs
+    if(mode==='wrong')record.events[0].inputs=[]
+    const ok=mode==='plain'?await send('quickRun',{ticket:(await preview()).ticket,trustPartial:false}):await run()
+    assert.equal(ok.runId,record.runId,ok.error)
+    assert.equal(ok.measurementId,undefined)
+    assert.doesNotMatch(await read(),/^\{/)
+  }
+})
+
+test('实测关联核验票据来源、文件完整性、版本、输入变更、取消、过期和会话权限',async t=>{
+  const now=Date.now
+  let delta=0
+  t.mock.method(Date,'now',()=>now()+delta)
+  for(const mode of ['receipt','record','source','import','preview','cancel','expired','policy','scan','redraw']){
+    const {host,run,read,send,preview,root,alice,scan,display}=await measuredFixture(t)
+    if(mode==='import'){
+      await writeFile(path.join(root,'runtime.py'),'pass')
+      host.record.source.files={...host.record.source.files,'runtime.py':hash('pass')}
+    }
+    const ok=await run()
+    assert.equal(ok.measurementId,requestId,ok.error)
+    if(mode==='receipt')alice.session.events.at(-2).data.source.kind='agent'
+    if(mode==='record')await writeFile(path.join(root,'.dlstudio',ok.scope,ok.runId,'record.json'),'{}')
+    if(mode==='source')await writeFile(path.join(root,'model.py'),'edit')
+    if(mode==='import')await writeFile(path.join(root,'runtime.py'),'edit')
+    if(mode==='preview')await preview()
+    if(mode==='cancel')assert.equal((await send('cancel',{root:undefined})).cancellationRequested,false)
+    if(mode==='expired')delta+=1800000
+    if(mode==='policy')host.mode='read-only'
+    if(mode==='scan')await scan()
+    if(mode==='redraw')await display()
+    assert.doesNotMatch(await read(),/^\{/,mode)
+    if(mode==='source'){
+      await writeFile(path.join(root,'model.py'),'pass')
+      assert.doesNotMatch(await read(),/^\{/)
+    }
+    assert.equal(host.runs,1)
+  }
+})
+
+test('AI 预检后等待隔离期间取消、过期和重绘均不能启动',async t=>{
+  const now=Date.now
+  let delta=0
+  t.mock.method(Date,'now',()=>now()+delta)
+  for(const mode of ['cancel','expired','redraw','ticket']){
+    const {host,run,read,send,preview,display}=await measuredFixture(t)
+    const {ticket}=await preview()
+    host.beforeSpawn=()=>mode==='expired'?(delta+=300000):mode==='redraw'?display():send('quickRevoke',mode==='ticket'?{ticket}:{requestId})
+    assert.ok((await run(ticket)).error,mode)
+    assert.equal(host.runs,0)
+    assert.doesNotMatch(await read(),/^\{/)
+  }
 })

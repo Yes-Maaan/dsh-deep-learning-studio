@@ -34,7 +34,7 @@ dsh plugin --profile web add dsh-deep-learning-studio
 
 在 DSH 本地会话中打开本仓库，点标题栏的 **平台模式 → 项目模型**，选择 [StackedTransformer](examples/stacked/model.py#L68)。本地静态分析只需 Python，无需安装 PyTorch 或加载权重。
 
-本地开发版首次进入会让你选择 **程序直出** 或 **AI + Skill**。前者直接看源码结构，后者把可编辑的预设提示词放入当前对话，由你发送。默认先交付画布及必要专题，按需展开详细解释。两种方式都可以用一组小尺寸输入验证实际路径，详见[一次前向与实测对照](GUIDE.md#先看形状再试一次前向)。
+本地开发版首次进入时，选 **程序直出** 可直接看源码结构。选 **AI + Skill** 会先准备小尺寸输入，按你的单次授权记录一次前向，再把绘图草稿放到当前对话栏。发送后，技能用本次调用、形状和源码绘制总览与专题。也可以选 **仅按源码分析**。详见[一次前向与实测对照](GUIDE.md#先看形状再试一次前向)。
 
 在 **详细数据流** 点模块的 **入** 或 **出** 设置断点，调试准备区会自动打开。选 **从入口单步** 或 **运行到断点**，完成预检并确认一次前向。暂停后可以步过当前层、步入子层、单步查看下一次输出或继续到下一处断点。详见[实时调试说明](<GUIDE.md#在详细图调试一次前向>)。
 
@@ -50,7 +50,7 @@ dsh plugin --profile web add dsh-deep-learning-studio
 
 ### 从图上跳到实际调用
 
-选中 `cross_attn`，打开 **源码 → 调用位置**。在[单层 Transformer 示例的第 48 行](examples/transformer/model.py#L48)，`self.cross_attn(x, memory, memory, ...)` 的三个实参与上图的三条输入一一对应。
+选中 `cross_attn`，打开 **源码**，默认定位到[单层 Transformer 示例的第 48 行](examples/transformer/model.py#L48)。`self.cross_attn(x, memory, memory, ...)` 的三个实参与图中三条输入一一对应。端口会按连线调整位置，请按名称核对。
 
 ![源码视图，左侧选中 cross_attn，右侧高亮 forward 中第 48 行的调用](docs/images/source.png)
 

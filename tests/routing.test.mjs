@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {architectureLayout,architectureTraceLink} from '../client/architecture.mjs'
+import {archPort,architectureLayout,architectureLivePorts,architectureTraceLink} from '../client/architecture.mjs'
+import {studioArrangeScene} from '../client/arrangement.mjs'
 import {studioSourceIndex} from '../client/source-index.mjs'
 import {studioShapeFlow} from '../plugin/core/shape-flow.js'
 import {traceStudioInput} from '../client/trace.mjs'
@@ -32,9 +33,10 @@ function block(){
 // the same source port is a junction. Turns and common endpoints do not count.
 function inspectRoutes(scene){
   const vertical=[],horizontal=[],crossings=new Set()
+  const {left=0,top=0}=scene,right=left+scene.width,bottom=top+scene.height
   let ink=0
   for(const n of scene.nodes){
-    assert.ok(n.x>=0&&n.y>=0&&n.x+n.width<=scene.width+.001&&n.y+n.height<=scene.height+.001)
+    assert.ok(n.x>=left&&n.y>=top&&n.x+n.width<=right+.001&&n.y+n.height<=bottom+.001)
     for(const m of scene.nodes)if(n!==m)assert.ok(n.x+n.width<=m.x||m.x+m.width<=n.x||n.y+n.height<=m.y||m.y+m.height<=n.y,
       `${n.name} overlaps ${m.name}`)
   }
@@ -42,7 +44,7 @@ function inspectRoutes(scene){
     let x=e.x1,y=e.a.y
     for(const [,axis,v] of e.path.matchAll(/([HV])(-?[\d.]+)/g)){
       const nx=axis==='H'?+v:x,ny=axis==='V'?+v:y
-      assert.ok(nx>=0&&ny>=0&&nx<=scene.width&&ny<=scene.height,`outside ${e.path}`)
+      assert.ok(nx>=left&&ny>=top&&nx<=right&&ny<=bottom,`outside ${e.path}`)
       if(x===nx&&y===ny)continue
       const x0=Math.min(x,nx),x1=Math.max(x,nx),y0=Math.min(y,ny),y1=Math.max(y,ny)
       for(const n of scene.nodes)assert.ok(x1<=n.x||x0>=n.x+n.width||y1<=n.y||y0>=n.y+n.height,`${e.path} crosses ${n.name}`)
@@ -97,6 +99,83 @@ function checkImprovement(t,routes,before){
   assert.ok(routes.crossings<=before.crossings/2)
   assert.ok(routes.ink<before.ink*.75)
 }
+
+function visualPorts(edges){
+  const last=Math.max(...edges.map(e=>e[2]))
+  const root={id:1,path:'',type:'Model',inputs:['x'],outputs:['y'],inRefs:[[0,2]],outRefs:[[0,last]],
+    portEdges:edges.map(([from,fromPort,to,toPort])=>({from,fromPort,to,toPort}))}
+  const nodes=[root],flow={nodes:{}}
+  for(let id=2;id<=last;id++){
+    const inputs=['scalarTensor','enabled','tokens'],outputs=['alpha','unused','beta']
+    nodes.push({id,path:`layer${id}`,type:'Stage',parent:1,inputs,outputs})
+    flow.nodes[id]={inputs:[{name:inputs[0],shape:[]},{name:inputs[1],control:'bool'},{name:inputs[2],shape:[2,8]}],
+      outputs:[{name:outputs[0],shape:[2,8]},{name:outputs[1],isNone:true},{name:outputs[2],shape:[]}]}
+  }
+  const pairs=new Map(root.portEdges.map(({from,to})=>[`${from}/${to}`,{from,to}]))
+  const {record,ix}=studioSourceIndex({nodes,warnings:[],edges:[...pairs.values()]})
+  const layout=()=>architectureLayout(record,ix,new Set(),undefined,1,{flow})
+  const scene=layout()
+  assert.deepEqual(scene.links.map(e=>e.path),layout().links.map(e=>e.path))
+  assert.deepEqual(scene.links.filter(e=>!e.slot).map(e=>[e.a.id,e.output,e.b.id,e.input]),edges)
+  return {scene,flow}
+}
+
+test('单列反序双边消除一次逆序，控制值、零维张量、追踪和实测均按原编号',()=>{
+  const {scene,flow}=visualPorts([[2,0,3,2],[2,2,3,0]])
+  const [a,b]=scene.links
+  assert.ok((a.output-b.output)*(a.input-b.input)<0)
+  assert.ok((a.x1-b.x1)*(a.x2-b.x2)>0)
+  assert.equal(inspectRoutes(scene).crossings,0)
+  const card=a.b,indices=card.slots.inputs.data
+  assert.deepEqual(indices,[2,0]);assert.deepEqual(card.slots.inputs.args,[1])
+  assert.deepEqual(indices.map(i=>card.call.inputs[i]),['tokens','scalarTensor'])
+  const live=architectureLivePorts(card.call,'inputs',{hit:{path:card.call.m.path,kind:'enter'},enter:{tensors:[
+    {path:'args[0]',shape:[]},{path:'args[2]',shape:[2,8]}]}},flow)
+  assert.deepEqual(indices.map(i=>[live[i].name,live[i].value,live[i].state]),[['tokens','2×8','current'],['scalarTensor','标量','current']])
+  assert.deepEqual(indices.map(i=>card.inputs[i]),['tokens · 2×8','scalarTensor · 标量'])
+  assert.equal(a.x2,archPort(card,false,2))
+  assert.deepEqual(a.evidence.map(e=>[e.output,e.input]),[[0,2]])
+  assert.deepEqual(scene.links.filter(e=>architectureTraceLink(e,{edgeIds:new Set(['2:0/3:2'])})),[a])
+})
+
+test('回放同形张量按身份逆序接入，视觉列与精确追踪保持一致',()=>{
+  const tensors=ids=>ids.map(tensorId=>({tensorId,shape:[2,4]}))
+  const calls=new Map([[1,[1],[4]],[2,[1],[2,3]],[3,[3,2],[4]]].map(([id,inputs,outputs])=>[id,{
+    id,parent:id===1?null:1,first:id,m:{type:'Layer',path:`stage${id}`},inputs:tensors(inputs),outputs:tensors(outputs)
+  }]))
+  const scene=architectureLayout({edges:[]},{calls},new Set(),new Map())
+  const pair=scene.links.filter(e=>e.b.id===3).sort((a,b)=>a.x2-b.x2)
+  assert.equal(inspectRoutes(scene).crossings,0)
+  assert.deepEqual(pair.map(e=>[e.tensorId,e.output,e.input]),[[2,0,1],[3,1,0]])
+  assert.deepEqual(pair.map(e=>architectureTraceLink(e,{edgeIds:new Set(['2:1/3:0'])})),[false,true])
+})
+
+test('跨行旁路按实际通道进入接收端，保持原输出索引',()=>{
+  const {scene}=visualPorts([[2,0,3,0],[2,2,4,0],[3,0,4,2]])
+  const [direct,skip,tail]=scene.links
+  assert.equal(inspectRoutes(scene).crossings,0)
+  assert.ok(skip.lane<direct.x2&&skip.x1<direct.x1&&skip.x2<tail.x2)
+  assert.deepEqual(skip.a.slots.outputs.data,[2,0])
+  assert.equal(skip.a.call.outputs[skip.output],'beta')
+})
+
+test('多支路拖过相邻卡片后重排两端视觉列，静止支路重新接线且自动场景不变',()=>{
+  const {scene}=visualPorts([[2,0,3,0],[2,2,4,0],[3,0,5,2],[4,0,5,0]])
+  const original=structuredClone(scene.nodes.map(n=>n.slots))
+  const [left,right]=[3,4].map(id=>scene.positions.get(id).node).sort((a,b)=>a.x-b.x)
+  const moved=studioArrangeScene(scene,new Map([[`call:${left.id}`,[right.x+right.width+36-left.x,0]]]),archPort)
+  assert.equal(moved.collision,false)
+  for(const view of [scene,moved]){
+    assert.equal(inspectRoutes(view).crossings,0)
+    for(const [i,e] of view.links.entries()){
+      assert.equal(e.x1,archPort(e.a,true,e.output));assert.equal(e.x2,archPort(e.b,false,e.input))
+      assert.equal(e.evidence,scene.links[i].evidence)
+    }
+  }
+  for(const [id,field] of [[2,'outputs'],[5,'inputs']])assert.deepEqual(moved.positions.get(id).node.slots[field].data,
+    [...scene.positions.get(id).node.slots[field].data].reverse())
+  assert.deepEqual(scene.nodes.map(n=>n.slots),original)
+})
 
 test('六路入口与三路相加，同一行的两路外部输入就近接入双端口嵌入层',t=>{
   const root={id:1,path:'',type:'Forecast',inputs:['history','environment','land','grid','clock','auxiliary'],
