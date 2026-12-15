@@ -13,6 +13,13 @@ const debuggerFile = fileURLToPath(new URL('../python/studio_debug.py', import.m
 const pythonName = /^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i
 const unavailable = '需要可信的项目外 Python 解释器绝对路径。'
 const limited = '无法提供完整的只读保护。请仅对可信项目离线运行并导入记录。'
+const noSandbox = '无法确认只读沙箱有效，未启动本次操作。请检查宿主沙箱或仅按源码分析。'
+
+// Session writability permits publishing a record. Python still runs under a
+// separate read-only policy, including for explicitly trusted partial protection.
+export function canRunSynthetic(mode) {
+  return mode === 'workspace-write' || mode === 'danger-full-access'
+}
 
 async function fingerprint(file, signal) {
   const info = await stat(file)
@@ -39,10 +46,13 @@ async function collect(ctx, binding, args, signal, running, trustedSynthetic=fal
   let wrapped
   try {
     wrapped = await ctx.sandbox.confine(args, { mode: 'read-only', workspaceRoot: root, sessionId: session.id }, signal)
-  } catch { throw new Notice(limited) }
-  const approved=trustedSynthetic && binding.mode==='danger-full-access'
-  check(wrapped?.enforcement === 'full' || (wrapped?.enforcement === 'partial' && (!running || approved)), limited)
-  check(Array.isArray(wrapped.argv) && wrapped.argv.length && JSON.stringify(wrapped.argv) !== JSON.stringify(args), limited)
+  } catch { throw new Notice(noSandbox) }
+  check(wrapped?.enforcement === 'full' || wrapped?.enforcement === 'partial', noSandbox)
+  check(Array.isArray(wrapped.argv) && wrapped.argv.length && JSON.stringify(wrapped.argv) !== JSON.stringify(args), noSandbox)
+  if (running && wrapped.enforcement === 'partial') {
+    check(trustedSynthetic === true && canRunSynthetic(binding.mode),
+      args.includes('--quick') ? '沙箱已无法提供完整的只读保护。请重新预检并核对本次风险。' : limited)
+  }
   guard()
   const handle = ctx.subprocess.spawn({
     argv: wrapped.argv, cwd: path.dirname(runner), graceMs: 1500, signal,
@@ -119,8 +129,9 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
   check(payload.length<=16000,'输入参数过多，请缩小本次前向范围。')
   const version=hash(JSON.stringify([program,await fingerprint(synthetic,signal),await fingerprint(debuggerFile,signal),payload]))
   check(!prior || prior.version===version && Date.now()<=prior.expires,'解释器、输入或采集程序已变更，请重新预检。')
-  const allowPartial=!!prior && prior.partial===true && trustPartial===true && mode==='danger-full-access'
-  if(prior)check(mode!=='read-only' && prior.allowed && (!prior.partial||allowPartial),'缺少本次可信入口确认，请重新预检。')
+  const allowed=canRunSynthetic(mode)
+  const allowPartial=allowed && prior?.partial===true && trustPartial===true
+  if(prior)check(allowed && prior.allowed===true && (prior.partial===false||allowPartial),'缺少本次可信入口确认，请重新预检。')
   const args=[program.exe,'-I','-B',...prior?[]:['-S'],runner,'--project',root,'--quick',payload,
     ...prior?['--run','--expect-digest',prior.launchDigest]:['--preflight']]
   if(prior && debug)args.push('--debug')
@@ -144,12 +155,7 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
   }
   check(value.status==='ready','未通过前向预检。')
   const partial=enforcement==='partial'
-  const allowed=mode!=='read-only'&&(!partial||mode==='danger-full-access')
-  const blockedReason=allowed?null:mode==='read-only'?'read-only':'partial-protection'
-  const reason=blockedReason==='read-only'?'当前会话只读，无法保存前向记录。':
-    blockedReason==='partial-protection'?'工作区写入模式要求完整的只读保护，当前宿主只能提供部分保护。':''
-  const next=partial?'仅当你信任此入口时，才可手动切换到完全访问，重新分析并预检，再单独确认本次运行。':
-    '如需运行，请手动切换到工作区写入，重新分析并预检。'
+  const blockedReason=allowed?null:'read-only'
   const detail=spec.inputs.map(x=>x.kind==='tensor'?`${x.name} [${x.shape.join(', ')}] ${x.dtype} · ${x.fill==='small'?'小随机数 0.01～0.1':x.fill}`:`${x.name} = ${x.value??'None'}`)
   const summary=[
     `${spec.entry.file} · ${spec.entry.name}  L${spec.entry.line}${spec.entry.preset?' · '+spec.entry.preset.name:''}`,
@@ -159,7 +165,7 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
     `合成输入 · 随机种子 ${spec.seed} · CPU 单线程 · 120 秒 · 最多 64 MiB 输入`,
     '仅执行一次前向，不主动加载外部权重或业务样本。记录在当前项目 .dlstudio 中，包含张量形状、统计和可确认的尺寸及开关参数，不保存张量原值。',
     partial?'宿主仅提供部分只读保护。执行项目代码可能读写文件或访问网络，请仅对可信入口确认。':'宿主提供只读文件保护，不能保证网络隔离。仅确认可信入口。',
-    blockedReason?reason+next:'',
+    allowed?'':'当前会话只读，无法保存前向记录。如需运行，请手动切换到工作区可写，返回后点“重新检查”。',
     `本次预检 ${value.launchDigest.slice(0,16)}`
   ].filter(Boolean).join('\n')
   return {summary,version,projectId,launchDigest:value.launchDigest,allowed,partial,blockedReason}

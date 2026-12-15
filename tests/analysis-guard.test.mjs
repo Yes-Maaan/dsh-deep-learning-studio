@@ -41,8 +41,11 @@ async function fixture(t){
   const ctx={sessions,commands:{register:c=>host.command=c},tools:{register:c=>tools.set(c.name,c)},skills:{register(){}},
     on(name,fn){host.listeners[name]=fn},effect:f=>host.dispose=f(),workingDirectory:{get:()=>root,host:()=>undefined},
     sandboxPolicy:{resolve:({session})=>({workspaceRoot:root,mode:host.mode,sessionId:session.id})},
-    sandbox:{async confine(argv){
+    sandbox:{async confine(argv,policy){
+      assert.equal(policy.mode,'read-only');assert.equal(policy.workspaceRoot,root)
+      assert.ok(sessions.has(policy.sessionId))
       if(argv.includes('--run'))await host.beforeSpawn?.()
+      if(host.wrap)return host.wrap(argv)
       return {argv:['managed',...argv],enforcement:host.enforcement}
     }},
     subprocess:{resolveExecutable:async name=>name==='python'?python:name,spawn({argv}){
@@ -85,7 +88,7 @@ test('前向预检按会话权限和实际保护说明阻塞原因，仅签发�
   const {host,scan,preview}=await fixture(t)
   for(const [mode,enforcement,blockedReason] of [
     ['read-only','full','read-only'],['read-only','partial','read-only'],
-    ['workspace-write','full',null],['workspace-write','partial','partial-protection'],
+    ['workspace-write','full',null],['workspace-write','partial',null],
     ['danger-full-access','full',null],['danger-full-access','partial',null],
   ]){
     host.mode=mode
@@ -103,8 +106,8 @@ test('前向预检按会话权限和实际保护说明阻塞原因，仅签发�
       assert.equal(result.expires,null)
       assert.doesNotMatch(result.summary,/五分钟|有效期/)
       assert.match(result.summary,/未签发确认票/)
-      assert.match(result.summary,mode==='read-only'?/会话只读/:/工作区写入模式要求完整的只读保护/)
-      assert.match(result.summary,partial?/手动切换到完全访问.*重新分析并预检.*单独确认/:/手动切换到工作区写入.*重新分析并预检/)
+      assert.match(result.summary,/会话只读.*手动切换到工作区可写.*重新检查/)
+      assert.doesNotMatch(result.summary,/完全访问/)
     }else{
       assert.match(result.ticket,/^[a-f0-9]{64}$/)
       assert.ok(result.expires>Date.now())
@@ -129,7 +132,7 @@ test('签票后保护降级，即使附带信任也不能沿用完整保护下�
   }
 })
 
-test('手动切换会话权限后旧票失效，须重新分析、预检并单次确认部分保护',async t=>{
+test('部分保护下只读拒绝，改为工作区可写后仍需重新分析、预检和单次确认',async t=>{
   const {host,alice,scan,preview,send}=await fixture(t)
   const run=(ticket,trustPartial)=>send('quickRun',{ticket,trustPartial})
   function changeMode(mode){
@@ -138,16 +141,15 @@ test('手动切换会话权限后旧票失效，须重新分析、预检并单�
   }
   const old=(await preview()).ticket
   changeMode('read-only')
-  changeMode('workspace-write')
   assert.match((await run(old,true)).error,/重新预检/)
   host.enforcement='partial'
   await scan()
-  assert.equal((await preview()).blockedReason,'partial-protection')
-  changeMode('danger-full-access')
+  assert.equal((await preview()).blockedReason,'read-only')
+  changeMode('workspace-write')
   assert.match((await preview()).error,/分析模型/)
   await scan()
   const fresh=await preview()
-  assert.equal(fresh.mode,'danger-full-access')
+  assert.equal(fresh.mode,'workspace-write')
   assert.equal(fresh.blockedReason,null)
   assert.notEqual(fresh.ticket,old)
   assert.match((await run(fresh.ticket,false)).error,/部分保护/)
@@ -157,6 +159,65 @@ test('手动切换会话权限后旧票失效，须重新分析、预检并单�
   assert.ok((await run(confirmed,true)).runId)
   assert.ok((await run(confirmed,true)).error)
   assert.equal(host.runs,1)
+})
+
+test('完全访问与工作区可写互换时旧票和预约失效，漏掉通知也按当前模式重检',async t=>{
+  for(const notify of [true,false]){
+    const {host,alice,scan,preview,send,arm,after}=await fixture(t)
+    host.enforcement='partial'
+    const setMode=mode=>{
+      host.mode=mode
+      if(notify)host.listeners['session/event'](alice.session,{type:'sandbox/mode',data:{mode}})
+    }
+    const run=ticket=>send('quickRun',{ticket,trustPartial:true})
+    for(const [from,to] of [['danger-full-access','workspace-write'],['workspace-write','danger-full-access']]){
+      for(const reserve of [false,true]){
+        setMode(from);await scan()
+        const {ticket}=await preview()
+        assert.ok(ticket)
+        if(reserve)assert.ok((await arm(ticket,{trustPartial:true})).armed)
+        setMode(to)
+        assert.match((await (reserve?after(ticket):run(ticket))).error,/重新预检/)
+        assert.equal(host.runs,0)
+      }
+    }
+    setMode('workspace-write');await scan()
+    const fresh=await preview()
+    assert.equal(fresh.mode,'workspace-write');assert.equal(fresh.partial,true)
+    assert.ok((await run(fresh.ticket)).runId)
+    assert.equal(host.runs,1)
+  }
+})
+
+test('可写会话在沙箱缺失、未知或未包装时不得预检或启动，即使已确认部分保护',async t=>{
+  const {host,preview,send}=await fixture(t)
+  host.enforcement='partial'
+  for(const invalid of [()=>{throw Error('unavailable')},()=>undefined,
+    argv=>({argv:['managed',...argv],enforcement:'unknown'}),argv=>({argv,enforcement:'partial'})]){
+    host.wrap=invalid
+    assert.match((await preview()).error,/只读沙箱/)
+    host.wrap=null
+    const {ticket}=await preview()
+    assert.ok(ticket)
+    host.wrap=invalid
+    assert.match((await send('quickRun',{ticket,trustPartial:true})).error,/只读沙箱/)
+    assert.equal(host.runs,0)
+  }
+})
+
+test('普通合成前向在等待只读沙箱时过期或权限变化，启动前再次拒绝',async t=>{
+  const {host,preview,send}=await fixture(t)
+  const now=Date.now
+  let delta=0
+  t.mock.method(Date,'now',()=>now()+delta)
+  host.enforcement='partial'
+  for(const change of [()=>{delta+=300000},()=>{host.mode='danger-full-access'}]){
+    const {ticket}=await preview()
+    assert.ok(ticket)
+    host.beforeSpawn=change
+    assert.match((await send('quickRun',{ticket,trustPartial:true})).error,/过期|权限已变化/)
+    assert.equal(host.runs,0)
+  }
 })
 
 test('调试拒绝预约票、错误入口、跨会话控制、缺少信任和未知断点，不启动进程',async t=>{
@@ -172,9 +233,14 @@ test('调试拒绝预约票、错误入口、跨会话控制、缺少信任和�
   assert.ok((await arm(ticket)).armed)
   assert.match((await send('debugStart',args)).error,/预约/)
   assert.ok((await send('quickRevoke',{ticket})).revoked)
-  host.mode='danger-full-access';host.enforcement='partial';await scan()
+  host.enforcement='partial'
+  for(const mode of ['danger-full-access','workspace-write']){
+    host.mode=mode;await scan()
+    const next=(await preview()).ticket
+    assert.ok(next)
+    assert.match((await send('debugStart',{...args,ticket:next})).error,/部分保护/)
+  }
   const next=(await preview()).ticket
-  assert.match((await send('debugStart',{...args,ticket:next})).error,/部分保护/)
   host.mode='read-only';await scan()
   assert.equal((await preview()).allowed,false)
   assert.ok((await send('debugStart',{...args,ticket:next,trustPartial:true})).error)
@@ -315,9 +381,9 @@ test('拒绝旧图、其他轮次、额外重绘、错误形状与未预约的�
   assert.equal(host.runs,0)
 })
 
-test('部分保护逐次确认，撤回严格按票，普通确认不能使用预约票，程序直出只运行一次',async t=>{
+for(const mode of ['workspace-write','danger-full-access'])test(`${mode} 部分保护须逐次确认，普通确认不能使用预约票，程序直出只运行一次`,async t=>{
   const {host,preview,arm,after,send,scan}=await fixture(t)
-  host.mode='danger-full-access';host.enforcement='partial';await scan()
+  host.mode=mode;host.enforcement='partial';await scan()
   const issue=async()=>(await preview()).ticket
   const rejected=await issue()
   assert.ok((await arm(rejected)).error)

@@ -9,20 +9,19 @@ export function studioForwardStatus({preview,missing,field,pending,error,permit,
   if(!preview)return {kind:'check',title:'核对运行设置',hint:'预检只检查入口、环境和输入，不执行模型。',action:'预检输入'}
   const p=preview
   const manual={manual:true,action:'重新检查'}
-  if(p.mode==='read-only'||p.blockedReason==='read-only')return {...manual,kind:'readonly',title:'当前会话只读',
-    hint:p.partial?'本机仅提供部分保护。若信任该项目，请在 DSH 当前项目会话的“权限”菜单中手动选择“完全访问”，再回来点“重新检查”。':
-      '请在 DSH 当前项目会话的“权限”菜单中手动选择“工作区可写”，再回来点“重新检查”。'}
-  if(!p.allowed&&p.mode==='workspace-write'&&p.partial===true&&p.blockedReason==='partial-protection'){
-    return {...manual,kind:'permission',title:'请手动切换会话权限',hint:'本机仅提供部分保护。若信任该项目，请在 DSH 当前项目会话的“权限”菜单中手动选择“完全访问”，再回来点“重新检查”。'}
+  if(p.mode==='read-only')return {...manual,kind:'readonly',title:'当前会话只读',
+    hint:'运行需要在项目内保存记录。请在 DSH 当前项目会话的“权限”菜单中手动选择“工作区可写”，再回来点“重新检查”。'}
+  if(p.mode==='workspace-write'&&p.blockedReason==='partial-protection'){
+    return {...manual,kind:'blocked',title:'宿主仍按旧规则拒绝运行',hint:'请核对工作台插件版本，更新并重新加载插件后再点“重新检查”。'}
   }
-  if(p.allowed!==true||p.blockedReason||typeof p.ticket!=='string'||!p.ticket||typeof p.partial!=='boolean'||
-     !['workspace-write','danger-full-access'].includes(p.mode)||(p.partial&&p.mode!=='danger-full-access')){
-    return {...manual,kind:'blocked',title:'当前权限不允许运行',hint:'请在 DSH 当前项目会话中手动核对权限，调整后回来点“重新检查”。'}
+  if(p.allowed!==true||p.blockedReason!==null||typeof p.ticket!=='string'||!p.ticket||typeof p.partial!=='boolean'||
+     !['workspace-write','danger-full-access'].includes(p.mode)){
+    return {...manual,kind:'blocked',title:'未取得有效的前向确认',hint:'请重新检查当前入口和权限。仍无法通过时，可返回查看模型结构。'}
   }
   if(!Number.isSafeInteger(p.expires)||p.expires<=now)return {kind:'expired',title:'预检已过期',hint:'本次未执行，请重新检查输入和权限。',action:'重新预检'}
   if(locked)return {kind:'locked',title:'有其他操作待处理',hint:'请先完成当前操作或处理新图解，再继续。',action:'返回设置'}
   const confirm=debugging?'信任并启动调试':early?'信任并预约一次':'信任并运行一次'
-  return {kind:'ready',title:'预检通过，等待你确认',hint:'模型尚未执行。请核对本次运行范围和风险。',action:'查看并确认',confirm}
+  return {kind:'ready',title:'预检通过，等待你确认',hint:p.partial?'本机仅提供部分保护。请核对本次运行的文件和网络风险。':'模型尚未执行。请核对本次运行范围和风险。',action:'查看并确认',confirm}
 }
 
 export function studioForwardApproval({event,preview,scope,live,status,visible}){

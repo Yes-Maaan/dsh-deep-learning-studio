@@ -671,13 +671,13 @@ export function createForward(React,api){
       return h('div',{key},field(key,params[key],v=>change(setParams,{...params,[key]:v}),
         {placeholder:t('必填，整数或 true / false'),'data-problem':problem||undefined,'aria-invalid':problem||undefined}))
     })
-    const attention=['error','permission','readonly','blocked','expired','missing','constraint','locked'].includes(step.kind)
+    const attention=['error','readonly','blocked','expired','missing','constraint','locked'].includes(step.kind)
     const executionHint=debugging?t(debug.stopOnEntry?'确认后先停在根模块输入。':'确认后运行到所设断点。')+t(debugLimit):''
     const sourceOnly=ai&&onSourceOnly?()=>{reset();onSourceOnly()}:null
     const decision=h('div',{className:'dls-forward-decision','data-state':step.kind,ref:resultPanel},
       h('div',{className:'dls-forward-feedback',role:attention?'alert':'status'},
         h('strong',null,t(step.title)),step.hint&&h('span',null,t(step.hint)),
-        step.manual&&note(t(preview.partial?'可输入 /permission 查看本会话权限。完全访问会影响后续操作，默认关闭常规审批提示。':'可在当前项目会话输入 /permission 查看可用权限。')),
+        step.kind==='readonly'&&note(t('可在当前项目会话输入 /permission 查看可用权限。')),
         status&&!pending&&!permit&&!preview&&!error&&note(t(status))),
       h('div',{className:'dls-forward-actions'},pending?h(React.Fragment,null,h('progress',{'aria-label':t(pending)}),
         !docked&&button('取消',cancel)):

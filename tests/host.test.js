@@ -115,7 +115,7 @@ test('只读预检、一票一次、隔离与确认退出', async t => {
   assert.equal(host.terminated, 2)
 })
 
-test('只有完全访问且本次确认的合成前向可以在部分保护下执行，不能串用旧运行票据',async t=>{
+for(const mode of ['workspace-write','danger-full-access'])test(`${mode} 部分保护仅允许本次确认的合成前向，不能串用旧运行票据`,async t=>{
   const {host,send,pre,python,root,record,bob}=await fixture(t)
   const source={file:'model.py',line:1},id='f'.repeat(16)
   const signature={entry:{...source,name:'Model',kind:'class'},inputs:[{kind:'tensor',name:'image',shape:['B',3,'H','W']}]}
@@ -126,12 +126,10 @@ test('只有完全访问且本次确认的合成前向可以在部分保护下�
   const preview=(fields={})=>send({action:'quickPreview',root,model:id,revision,python,params:{},inputs,...fields})
   const run=(ticket,trustPartial=false,agent)=>send({action:'quickRun',root,ticket,trustPartial},agent)
   host.enforcement='partial'
-  for(const mode of ['read-only','workspace-write']){
-    host.mode=mode;revision=(await scan()).revision
-    const result=await preview()
-    assert.equal(result.ticket,null,result.error);assert.equal(result.allowed,false)
-  }
-  host.mode='danger-full-access';revision=(await scan()).revision
+  host.mode='read-only';revision=(await scan()).revision
+  const result=await preview()
+  assert.equal(result.ticket,null,result.error);assert.equal(result.allowed,false)
+  host.mode=mode;revision=(await scan()).revision
   assert.ok((await preview({inputs:[{...inputs[0],shape:[1,4,224,224]}]})).error)
   assert.ok((await preview({revision:hash('stale')})).error)
   const trusted=await preview()

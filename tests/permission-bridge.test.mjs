@@ -5,8 +5,8 @@ import {studioBridge} from '../client/bridge.mjs'
 import {studioReviewPreflight,studioForwardStatus} from '../client/forward-review.mjs'
 
 const python='static-python',binding={sessionId:'project-session',workspace:'/example'}
-const ready={allowed:true,mode:'danger-full-access',partial:true,blockedReason:null,ticket:'new',expires:Date.now()+300000}
-const denied={allowed:false,mode:'workspace-write',partial:true,blockedReason:'partial-protection',ticket:null,expires:null}
+const ready={allowed:true,mode:'workspace-write',partial:true,blockedReason:null,ticket:'new',expires:Date.now()+300000}
+const denied={allowed:false,mode:'read-only',partial:true,blockedReason:'read-only',ticket:null,expires:null}
 async function setup(){
   const controller=new AbortController(),{signal}=controller
   const snapshot={sessionId:binding.sessionId,openState:'open'}
@@ -35,7 +35,7 @@ test('客户端不注册或调用权限预设，手动调整前后只核实入�
   assert.equal('changeForwardPermission' in f.api,false)
   for(const name of ['entry.js','bridge.mjs','forward.mjs','forward-review.mjs']){
     const source=readFileSync(new URL(`../client/${name}`,import.meta.url),'utf8')
-    assert.doesNotMatch(source,/permissionPresets|changeForwardPermission|切换本会话为完全访问|无法读取 DSH 权限预设/)
+    assert.doesNotMatch(source,/permissionPresets|changeForwardPermission|切换本会话为完全访问|无法读取 DSH 权限预设|选择“完全访问”|完全访问会影响后续操作/)
   }
   const inputs=[{name:'signal',kind:'tensor',shape:[1,8]}],params={depth:4}
   const check=()=>studioReviewPreflight(f.api,{graph,python,path:'run-python',inputs,params,valid:()=>true})

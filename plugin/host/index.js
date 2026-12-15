@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { summary, validateRecord, shareCandidates } from '../core/records.js'
-import { launch, launchSynthetic } from './process.js'
+import { canRunSynthetic, launch, launchSynthetic } from './process.js'
 import { debugPoints, debugSession } from './debug-session.js'
 import { scanStudioProject, studioRepository } from './inspect-project.js'
 import { discoverPython } from './python-environments.js'
@@ -151,8 +151,8 @@ export function apply(ctx) {
     const {mode,root,state}=binding
     check(root===body.root && prior?.quick && prior.allowed && prior.ticket===body.ticket &&
       prior.graph===state.structure && !state.projectJob && prior.revision===studioRevision(binding,prior.graph) &&
-      typeof trustPartial==='boolean' && mode!=='read-only' && Date.now()<prior.expires,'前向确认无效或已过期，请重新预检。')
-    check(!prior.partial||(mode==='danger-full-access' && trustPartial),'本次部分保护运行须单独确认可信入口。')
+      typeof trustPartial==='boolean' && canRunSynthetic(mode) && Date.now()<prior.expires,'前向确认无效或已过期，请重新预检。')
+    check(prior.partial===false || (prior.partial===true && trustPartial),'本次部分保护运行须单独确认可信入口。')
   }
 
   function verifyAnalysis(state,body,prior){
@@ -222,7 +222,7 @@ export function apply(ctx) {
       stillCurrent()
       // The sandbox may await confinement. Close the revocation window only
       // at spawn, so a running job can finish after its ticket expires.
-      const runner=after||debug||measured?{sandbox:ctx.sandbox,subprocess:{
+      const runner=preflight?ctx:{sandbox:ctx.sandbox,subprocess:{
         resolveExecutable:(...args)=>ctx.subprocess.resolveExecutable(...args),
         spawn(options){
           stillCurrent()
@@ -230,7 +230,7 @@ export function apply(ctx) {
           state.job.pendingTicket=undefined
           return ctx.subprocess.spawn(options)
         },
-      }}:ctx
+      }}
       const result=await launchSynthetic(runner,locked,python,spec,signal,preflight?undefined:prior,trustPartial,debug)
       stillCurrent()
       if(preflight){

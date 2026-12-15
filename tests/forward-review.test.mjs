@@ -4,15 +4,14 @@ import {studioForwardStatus,studioForwardApproval,studioReviewPreflight} from '.
 import {studioForwardRun,studioForwardGate,studioConsumeDebugTicket} from '../client/forward.mjs'
 
 const scope='current-inputs'
-const preview={mode:'workspace-write',allowed:false,partial:true,blockedReason:'partial-protection',ticket:null,expires:null,scope}
-const fresh={mode:'danger-full-access',allowed:true,partial:true,blockedReason:null,ticket:'new',expires:Date.now()+300000,scope}
+const preview={mode:'read-only',allowed:false,partial:true,blockedReason:'read-only',ticket:null,expires:null,scope}
+const fresh={mode:'workspace-write',allowed:true,partial:true,blockedReason:null,ticket:'new',expires:Date.now()+300000,scope}
 const event={type:'click',isTrusted:true,detail:1}
 const allowed={event,preview:fresh,scope,live:{ticket:fresh.ticket},status:studioForwardStatus({preview:fresh}),visible:true}
 
-test('工作区可写但仅部分保护时明确显示权限步骤，缺项和只读不显示运行操作',()=>{
+test('只读会话只提示工作区可写，缺项和过时的拒绝回执不显示运行操作',()=>{
   const state=studioForwardStatus({preview})
-  assert.equal(state.kind,'permission')
-  assert.match(state.hint,/部分保护.*完全访问/)
+  assert.equal(state.kind,'readonly')
   assert.equal(state.action,'重新检查')
   assert.equal(state.manual,true)
   assert.match(state.hint,/当前项目会话.*手动选择.*重新检查/)
@@ -22,11 +21,17 @@ test('工作区可写但仅部分保护时明确显示权限步骤，缺项和�
   for(const partial of [false,true]){
     const denied=studioForwardStatus({preview:{...preview,mode:'read-only',blockedReason:'read-only',partial}})
     assert.equal(denied.kind,'readonly');assert.equal(denied.manual,true)
-    assert.match(denied.hint,partial?/完全访问/:/工作区可写/)
+    assert.match(denied.hint,/工作区可写/)
+    assert.doesNotMatch(denied.hint,/完全访问/)
     assert.equal(denied.action,'重新检查')
   }
-  for(const other of [{mode:undefined},{blockedReason:'unknown'},{partial:false},{mode:'danger-full-access'}]){
-    assert.equal(studioForwardStatus({preview:{...preview,...other}}).kind,'blocked')
+  const legacy=studioForwardStatus({preview:{...preview,mode:'workspace-write',blockedReason:'partial-protection'}})
+  assert.equal(legacy.kind,'blocked');assert.equal(legacy.confirm,undefined)
+  assert.match(legacy.hint,/插件版本.*重新加载/);assert.doesNotMatch(legacy.hint,/完全访问/)
+  for(const other of [{mode:undefined},{blockedReason:'unknown'},{partial:undefined},{mode:'other'}]){
+    const state=studioForwardStatus({preview:{...fresh,...other}})
+    assert.equal(state.kind,'blocked');assert.equal(state.confirm,undefined)
+    assert.doesNotMatch(state.hint,/完全访问/)
   }
   assert.equal(studioForwardStatus({preview:fresh},fresh.expires).kind,'expired')
   assert.equal(studioForwardStatus({preview:fresh,pending:'检查中'}).kind,'busy')
@@ -35,14 +40,20 @@ test('工作区可写但仅部分保护时明确显示权限步骤，缺项和�
 })
 
 test('已有运行许可只需一次本人点击，按实际上下文区分普通、预约和断点调试',()=>{
+  assert.match(allowed.status.hint,/部分保护.*文件和网络风险/)
   assert.equal(allowed.status.confirm,'信任并运行一次')
   assert.equal(studioForwardStatus({preview:fresh,early:true}).confirm,'信任并预约一次')
   assert.equal(studioForwardStatus({preview:fresh,debugging:true}).confirm,'信任并启动调试')
   const choice=studioForwardApproval(allowed)
   assert.deepEqual(choice,{trustPartial:true})
   assert.ok(studioForwardGate(fresh,choice.trustPartial))
-  const full={...fresh,mode:'workspace-write',partial:false}
-  assert.deepEqual(studioForwardApproval({...allowed,preview:full}),{trustPartial:false})
+  for(const mode of ['workspace-write','danger-full-access'])for(const partial of [false,true]){
+    const current={...fresh,mode,partial}
+    const status=studioForwardStatus({preview:current})
+    assert.equal(status.kind,'ready')
+    assert.equal(/部分保护/.test(status.hint),partial)
+    assert.deepEqual(studioForwardApproval({...allowed,preview:current,status}),{trustPartial:partial})
+  }
   const live={current:{ticket:'new'}}
   const state={debug:{status:'idle'},scope,preview:fresh,trust:choice.trustPartial,analysis:{phase:'ready'}}
   assert.deepEqual(studioConsumeDebugTicket(state,live,true),{ticket:'new',trustPartial:true})
@@ -51,7 +62,7 @@ test('已有运行许可只需一次本人点击，按实际上下文区分普�
 
 test('隐藏、过期、输入变化、重复点击、锁定及过时回执均不批准',()=>{
   const changes=[{visible:false},{scope:'changed'},{live:null},{live:{ticket:'old'}},{live:{ticket:'new',armed:true}},
-    {status:studioForwardStatus({preview})},{status:{kind:'busy'}},{preview},{preview:{...fresh,mode:'workspace-write'}},
+    {status:studioForwardStatus({preview})},{status:{kind:'busy'}},{preview},{preview:{...fresh,mode:'read-only'}},
     {preview:{...fresh,expires:0}},{preview:{...fresh,ticket:null}},{preview:{...fresh,blockedReason:'read-only'}},
     ...[{type:'change'},{isTrusted:false},{isTrusted:'yes'},{detail:2}].map(x=>({event:{...event,...x}}))]
   for(const change of changes)assert.equal(studioForwardApproval({...allowed,...change}),null)

@@ -15,7 +15,7 @@ import {architectureObservation,architectureLivePorts} from '../client/architect
 // Opt-in real CPU test for the plugin's whole client/command/process chain.
 // This adapter exercises only the toy model below. It does not test OS isolation.
 const python=process.env.DLSTUDIO_DEBUG_PYTHON
-async function fixture(t){
+async function fixture(t,enforcement='full'){
   const temp=await realpath(tmpdir()),root=await mkdtemp(path.join(temp,'studio-live-'))
   const proc=new Set(),events=[],signal=AbortSignal.timeout(75000)
   const sample=`from torch import nn
@@ -56,7 +56,10 @@ class Toy(nn.Module):
   apply({sessions:active,commands:{register:c=>host.command=c},tools:{register(){}},skills:{register(){}},
     on(){},effect:f=>host.dispose=f(),workingDirectory:{get:()=>root,host:()=>undefined},
     sandboxPolicy:{resolve:()=>({workspaceRoot:root,mode:'workspace-write',sessionId:session.id})},
-    sandbox:{async confine(argv){return {argv:['fixture',...argv],enforcement:'full'}}},
+    sandbox:{async confine(argv,policy){
+      assert.deepEqual(policy,{mode:'read-only',workspaceRoot:root,sessionId:session.id})
+      return {argv:['fixture',...argv],enforcement}
+    }},
     subprocess:{resolveExecutable:async()=>python,spawn:launch}})
   t.after(async()=>{
     await host.dispose();assert.equal(proc.size,0)
@@ -142,16 +145,36 @@ test('真实 Python 控制链贯通预检、暂停、单步、受控取消及脱
   t.diagnostic(`暂停位置 ${states.filter(s=>s.status==='paused'&&!s.pending).map(s=>`${s.current.path}#${s.current.occurrence} ${s.current.kind}`).join(' → ')}。完整记录 ${record.events.length} 个边界，2 次终止均回收进程。`)
 })
 
-test('只设模型输出断点，也可从入口单步，停在各子层并以同一次运行结束', {skip:!python,timeout:90000},async t=>{
-  const {host,api,graph,preview,proc}=await fixture(t)
-  const points=[{path:'',kind:'exit',occurrence:0}],{ticket}=await preview()
+test('工作区可写且模拟部分保护，普通前向只有本次确认后才启动一次真实 CPU 样例', {skip:!python,timeout:90000},async t=>{
+  const {host,api,preview,proc}=await fixture(t,'partial')
+  const rejected=await preview()
+  assert.equal(rejected.mode,'workspace-write');assert.equal(rejected.partial,true)
+  await assert.rejects(api.quickRun(rejected.ticket,false),/部分保护/)
+  await assert.rejects(api.quickRun(rejected.ticket,true),/重新预检/)
+  assert.equal(host.runs,0)
+  const {ticket}=await preview()
+  const record=await api.quickRun(ticket,true)
+  assert.equal(record.status,'completed')
+  assert.deepEqual(record.events.at(-1).outputs.map(t=>t.shape),[[2,2],[2,3]])
+  await assert.rejects(api.quickRun(ticket,true),/重新预检/)
+  assert.equal(host.runs,1);assert.equal(proc.size,0)
+  assert.deepEqual((await api.list()).map(item=>item.runId),[record.runId])
+})
+
+test('工作区可写且模拟部分保护，信任后从入口单步到输出断点并以同一次运行结束', {skip:!python,timeout:90000},async t=>{
+  const {host,api,graph,preview,proc}=await fixture(t,'partial')
+  const points=[{path:'',kind:'exit',occurrence:0}],review=await preview()
+  assert.equal(review.mode,'workspace-write');assert.equal(review.partial,true);assert.ok(review.ticket)
+  await assert.rejects(api.debugStart(graph,'8'.repeat(32),review.ticket,false,points),/部分保护/)
+  assert.equal(host.runs,0)
+  const {ticket}=await preview()
   const stops=[]
   let wake=Promise.withResolvers(),evidence
   const driver=studioDebugDriver(api,graph,'9'.repeat(32),points,s=>{
     if(s.status==='paused'&&!s.pending||!s.active){stops.push(s);wake.resolve(s)}
   },r=>evidence=r)
   t.after(()=>driver.dispose())
-  await driver.start(ticket,false,studioDebugStartAtEntry(points))
+  await driver.start(ticket,true,studioDebugStartAtEntry(points))
   let state=await wake.promise
   assert.equal(state.status,'paused',state.error)
   assert.equal(state.current.reason,'entry')
