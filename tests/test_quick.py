@@ -153,6 +153,8 @@ class QuickTest(unittest.TestCase):
         shape[1] = 2
         failed = self.forward(fail=True)
         self.assertIn('RuntimeError', failed['error'])
+        self.assertEqual(failed['failure'], dict(stage='前向采集', exception='RuntimeError',
+            code='channels', dimensions=[3, 2], source=dict(file='pkg/model.py', line=15)))
         self.assertTrue(any(e['kind'] == 'error' and e['source']['file'] == 'pkg/model.py'
                             for e in failed['events'] if e.get('source')))
         shape[1] = 3
@@ -165,6 +167,27 @@ class QuickTest(unittest.TestCase):
         self.assertEqual((self.root / 'pkg/calls').read_text(), '11')
         self.assertIn('pkg/presets.py', success['source']['files'])
         self.assertFalse((self.root / 'pkg/__pycache__').exists())
+
+    def test_root_failure_in_imported_helper(self):
+        file = self.root / 'pkg/model.py'
+        file.write_text(MODEL.replace('return self.conv(image * mask) * scale',
+                                      'from .helper import bad\n        return bad(image)'), encoding='utf-8')
+        (file.parent / 'helper.py').write_text('def bad(x):\n    return x.reshape(5, 7)\n')
+        failed = self.forward(fail=True)
+        self.assertEqual([(e['kind'], e['callId']) for e in failed['events']], [('enter', 1), ('error', 1)])
+        self.assertEqual(failed['failure'], dict(stage='前向采集', exception='RuntimeError',
+            code='reshape', dimensions=[5, 7, 150528], source=dict(file='pkg/helper.py', line=2)))
+        self.assertIn('pkg/helper.py', failed['source']['files'])
+        self.assertNotIn(self.root.name, json.dumps(failed, ensure_ascii=False))
+
+    def test_no_events_on_construction_failure(self):
+        (self.root / 'pkg/model.py').write_text(MODEL.replace('super().__init__()',
+            "raise type('PrivateName', (RuntimeError,), {})('private-key')"), encoding='utf-8')
+        failed = self.forward(fail=True)
+        self.assertEqual(failed['error'], '构建模型失败')
+        self.assertFalse(failed['events'])
+        self.assertNotIn('failure', failed)
+        self.assertNotIn('private', json.dumps(failed).lower())
 
     def test_complex_marker_requires_output_digest_and_unchanged_sources(self):
         file = self.root / 'pkg/model.py'

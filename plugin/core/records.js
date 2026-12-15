@@ -101,6 +101,51 @@ export function studioParameterRows(rows) {
   return validParameters(rows) ? rows.map(({name,index,value}) => ({name,index,value})) : []
 }
 
+// Mirrors studio_probe._failure. Neither saved text nor event/definition
+// positions establish the cause or location of the escaping exception.
+const exceptionNames = new Set(`Exception RuntimeError ValueError TypeError IndexError KeyError AttributeError
+  AssertionError NotImplementedError ZeroDivisionError OverflowError MemoryError ImportError ModuleNotFoundError
+  FileNotFoundError OSError`.split(/\s+/))
+
+function cleanFailure(record) {
+  const failure = record?.failure
+  if (record?.status !== 'failed' || !Array.isArray(record.events) || !record.events.length ||
+      !isObject(failure) || failure.stage !== '前向采集' || !exceptionNames.has(failure.exception)) return null
+  const {stage, exception, code, dimensions:d, source} = failure
+  if (!Array.isArray(d) || d.length > 13 || (code !== 'unknown' && exception !== 'RuntimeError')) return null
+  for (const n of d) if (!(natural(n) && n <= 999999999) && !(code === 'reshape' && n === -1)) return null
+  switch (code) {
+    case 'matrix': if (d.length !== 4 || d[1] === d[2]) return null; break
+    case 'channels': if (d.length !== 2 || d[0] === d[1]) return null; break
+    case 'broadcast': if (d.length !== 3 || d[0] === d[1] || d[2] > 99) return null; break
+    case 'reshape': if (d.length < 2 || d.at(-1) < 0 || d.filter(n => n === -1).length > 1) return null; break
+    case 'unknown': if (d.length) return null; break
+    default: return null
+  }
+  const result = {stage, exception, code, dimensions:[...d]}
+  const files = record.source?.files
+  if (isObject(source) && safeRelative(source.file) && /^[\p{L}\p{N}_./-]+\.py$/u.test(source.file) &&
+      !source.file.toLowerCase().split('/').includes('.dlstudio') &&
+      natural(source.line) && source.line > 0 && source.line <= 8 * 1024 * 1024 &&
+      isObject(files) && Object.hasOwn(files, source.file) && typeof files[source.file] === 'string' &&
+      /^[a-f0-9]{64}$/i.test(files[source.file])) result.source = {file:source.file, line:source.line}
+  return result
+}
+
+export function studioFailureEvidence(record) {
+  const failure = cleanFailure(record)
+  if (!failure) return null
+  const {stage, exception, code, dimensions:d, source} = failure
+  let reason = '未识别出可核实的尺寸冲突。'
+  switch (code) {
+    case 'matrix': reason = `矩阵乘法维度不匹配，左矩阵为 ${d[0]}×${d[1]}，右矩阵为 ${d[2]}×${d[3]}。`; break
+    case 'channels': reason = `输入通道数不匹配，预期 ${d[0]}，实际 ${d[1]}。`; break
+    case 'broadcast': reason = `张量在维度 ${d[2]} 上的尺寸不匹配，分别为 ${d[0]} 和 ${d[1]}。`; break
+    case 'reshape': reason = `输入有 ${d.at(-1)} 个元素，无法重塑为 [${d.slice(0,-1).join(', ')}]。`; break
+  }
+  return {stage, exception, reason, ...(source ? {source} : {})}
+}
+
 export function validateRecord(r) {
   ensure(isObject(r) && r.schemaVersion === 1 && identifier(r.runId) && identifier(r.projectId), '版本或标识')
   ensure(['completed', 'partial', 'failed'].includes(r.status), '运行状态')
@@ -221,8 +266,10 @@ export function redactRecord(record, {synthetic = false} = {}) {
   const r = validateRecord(record)
   const files = Object.entries(r.source?.files ?? {}).filter(([,v]) => typeof v === 'string' && /^[a-f0-9]{64}$/i.test(v))
   const complexGap = synthetic === true && r.status === 'partial' && r.statsGap === 'complex' && !studioMeasurementIssue(r)
+  const failure = synthetic === true && cleanFailure(r)
   return {
     ...keep(r,'schemaVersion projectId runId parentRunId createdAt status seed inputDigest outputDigest'),
+    ...(failure ? {failure} : {}),
     ...(complexGap ? {statsGap:'complex'} : {}),
     source:{...keep(r.source,'codeDigest configDigest weightsDigest stateDigest'), files:Object.fromEntries(files)},
     capture:keep(r.capture,'maxCalls maxBytes maxElements sliceBytes trace'),

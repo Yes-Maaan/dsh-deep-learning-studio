@@ -11,11 +11,16 @@ import {studioDebugDriver,studioDebugActions,studioDebugStartAtEntry,studioDebug
 import {studioSourceIndex} from '../client/source-index.mjs'
 import {studioPauseSummary} from '../client/forward.mjs'
 import {architectureObservation,architectureLivePorts} from '../client/architecture.mjs'
+import {studioFailureReport,studioFailurePoint,studioSubmitFailure} from '../client/failure.mjs'
+import {studioChatBinding} from '../client/conversation.mjs'
+import {studioRecoverFields} from '../client/recovery.mjs'
+import {studioAnalysisRound,studioMeasuredRound} from '../client/analysis.mjs'
+import {resolveStudioDraft} from '../plugin/core/input-spec.js'
 
 // Opt-in real CPU test for the plugin's whole client/command/process chain.
 // This adapter exercises only the toy model below. It does not test OS isolation.
 const python=process.env.DLSTUDIO_DEBUG_PYTHON
-async function fixture(t,enforcement='full'){
+async function fixture(t,enforcement='full',dynamic=false){
   const temp=await realpath(tmpdir()),root=await mkdtemp(path.join(temp,'studio-live-'))
   const proc=new Set(),events=[],signal=AbortSignal.timeout(75000)
   const sample=`from torch import nn
@@ -26,7 +31,7 @@ class Toy(nn.Module):
         self.stage = nn.Sequential(nn.Linear(3,3), nn.ReLU())
         self.end = nn.Linear(3,2)
     def forward(self, x):
-        once = self.stage(x)
+        once = self.stage(${dynamic?'x.t() if x.shape[0] == 4 else x':'x'})
         twice = self.stage(once)
         Path(__file__).with_name('tail').write_text('done')
         return self.end(twice), once
@@ -77,13 +82,83 @@ class Toy(nn.Module):
     const bytes=await readFile(path.join(root,name)),end=range.offset+range.length
     return {ok:true,value:{data:bytes.subarray(range.offset,end),bytes:bytes.length,version:1,eof:end>=bytes.length}}
   }}}
-  const api=studioBridge({get:()=>remote},{sessionId:session.id,workspace:root},signal,String)
+  const sent=[]
+  const binding={sessionId:session.id,session:{sessionId:session.id,getSnapshot:()=>({sessionId:session.id,openState:'open'}),
+    beginSubmission:()=>({requestId:'mock-id'}),prompt:async(parts,mode)=>{sent.push({parts,mode});return {ok:true,value:{accepted:true}}}}}
+  const ctx={get:()=>remote,sessions:{binding:()=>binding,retain:()=>({sessionId:session.id,binding,ready:Promise.resolve(binding),release(){}}),
+    list:{getSnapshot:()=>({byId:{[session.id]:{id:session.id,cwd:root}}})}}}
+  const api=studioBridge(ctx,{sessionId:session.id,workspace:root},signal,String,{current:()=>true})
+  const closeChat=studioChatBinding(ctx,api,{mounted:()=>session.id}).attach()
+  t.after(closeChat)
   api.getSourceIndex=studioSourceIndex
   const model=(await api.scan()).models.find(m=>m.name==='Toy').id
   const {graph}=await api.structure(model)
   const preview=()=>api.quickPreview({model,revision:graph.revision,python,params:{},inputs:[{name:'x',kind:'tensor',shape:[2,3],dtype:'float32',fill:'small'}]})
-  return {host,api,graph,preview,root,file,sample,proc}
+  return {host,api,graph,preview,root,file,sample,proc,sent}
 }
+
+test('真实 CPU 前向失败后只向模拟会话提交脱敏预览，修正输入并移动入口行后重新确认才进入绘图', {skip:!python,timeout:90000},async t=>{
+  const {host,api,graph,root,file,sample,proc,sent}=await fixture(t,'partial',true)
+  const input={name:'x',kind:'tensor',shape:[4,3],dtype:'float32',fill:'small'}
+  const first=studioAnalysisRound('forward','ai')
+  const old=await api.quickPreview({model:graph.id,revision:graph.revision,python,inputs:[input],params:{}})
+  const bad=await api.quickRun(old.ticket,true,first.requestId)
+  assert.equal(bad.record.status,'failed');assert.equal(bad.measurementId,undefined)
+  assert.throws(()=>studioMeasuredRound(first,bad,[input.shape]),/异常/)
+  const report=studioFailureReport(graph,{phase:'run',record:bad.record,inputs:[input]})
+  assert.match(report.text,/RuntimeError/);assert.match(report.text,/矩阵乘法.*3×4.*3×3/)
+  assert.match(report.text,/异常位置.*sample\.py · L9/)
+  assert.equal(report.text.includes(root),false);assert.equal(report.text.includes(python),false)
+  assert.equal(report.text.includes(old.ticket),false);assert.equal(sent.length,0)
+  assert.deepEqual(studioFailurePoint(graph,report.call),{path:'stage.0',kind:'enter',occurrence:1})
+  const incident={id:first.requestId,graph,report},click={type:'click',isTrusted:true,detail:1}
+  const help=()=>studioSubmitFailure(api,graph,'',incident,'send',{...click},()=>true)
+  assert.equal((await help()).status,'accepted')
+  assert.deepEqual(sent,[{parts:[{type:'text',text:report.text}],mode:'queue'}])
+  assert.equal(host.runs,1);assert.equal(proc.size,0)
+  await writeFile(file,'# moved declaration\n'+sample)
+  await assert.rejects(help(),/未核实原入口/);assert.equal(sent.length,1)
+  const {view:{graph:next}}=await api.recoverForward(graph,'',()=>true)
+  assert.notEqual(graph.id,next.id)
+  const prior={rows:[{...input,shape:'[2, 3]'}],params:{},bindings:'',path:python,small:true}
+  const signature=next.nodes[0].signature,settings=studioRecoverFields(prior,signature)
+  assert.equal(settings.needsReview,false,settings.notice)
+  const {inputs,params}=resolveStudioDraft(signature,settings.rows,settings.bindings,settings.params)
+  const fresh=await api.quickPreview({model:next.id,revision:next.revision,python:settings.path,inputs,params})
+  assert.ok(fresh.ticket);assert.notEqual(fresh.ticket,old.ticket)
+  await assert.rejects(api.quickRun(old.ticket,true,first.requestId),/重新预检/)
+  assert.equal(host.runs,1)
+  const round=studioAnalysisRound('forward','ai')
+  const ok=await api.quickRun(fresh.ticket,true,round.requestId)
+  assert.equal(studioMeasuredRound(round,ok,[[2,3]]).phase,'draft')
+  assert.equal(host.runs,2);assert.equal(proc.size,0);assert.equal(sent.length,1)
+})
+
+test('失败模块的输入断点在新授权后命中，调试退出仍有异常证据且不会代发', {skip:!python,timeout:90000},async t=>{
+  const {host,api,graph,proc,sent}=await fixture(t,'partial',true)
+  const inputs=[{name:'x',kind:'tensor',shape:[4,3],dtype:'float32',fill:'small'}]
+  const preview=g=>api.quickPreview({model:g.id,revision:g.revision,inputs,params:{},python})
+  const prior=await preview(graph),record=await api.quickRun(prior.ticket,true)
+  const failure=studioFailureReport(graph,{record,inputs})
+  const {view:{graph:next}}=await api.recoverForward(graph,'',()=>true)
+  const point=studioFailurePoint(next,failure.call)
+  assert.equal(point.path,'stage.0')
+  const fresh=await preview(next),id='7'.repeat(32)
+  assert.equal(host.runs,1)
+  await api.debugStart(next,id,fresh.ticket,true,[point],false)
+  let result={phase:'starting',seq:0}
+  while(['starting','running'].includes(result.phase))result=await api.debugRead(id,result.seq)
+  assert.equal(result.phase,'paused',result.error)
+  assert.equal(result.events.at(-1).path,point.path)
+  assert.deepEqual(result.events.at(-1).tensors[0].shape,[3,4])
+  await api.debugControl(id,'continue',result.seq)
+  do{result=await api.debugRead(id,result.seq)}while(result.phase==='running')
+  assert.equal(result.phase,'failed')
+  const debugRecord=await api.restoreMeasured(next,result.runId)
+  assert.notEqual(debugRecord.runId,record.runId)
+  assert.match(studioFailureReport(next,{record:debugRecord,inputs}).text,/矩阵乘法.*3×4.*3×3/)
+  assert.equal(host.runs,2);assert.equal(proc.size,0);assert.equal(sent.length,0)
+})
 
 test('真实 Python 控制链贯通预检、暂停、单步、受控取消及脱敏回放', {skip:!python,timeout:90000},async t=>{
   const {host,api,graph,preview,root,file,sample,proc}=await fixture(t)

@@ -2,6 +2,8 @@ import { observedEdges } from '../plugin/core/shape-flow.js'
 import { studioSourceLocations } from './source-index.mjs'
 import { useStudioDebug, studioDebugKey } from './debug.mjs'
 import { studioAnalysisPreferences, studioAnalysisRound, studioAnalysisMatch, studioAnalysisView, studioAnalysisResume, studioRunSummary, studioDraftOptions, studioRetryForward } from './analysis.mjs'
+import { createStudioFailureCard, studioFailureReport, studioFailurePoint } from './failure.mjs'
+import { studioRecoverFields } from './recovery.mjs'
 
 // Source views have no event stream. Never feed a static node into the inference
 // receipt, selection or raw-data grant operations.
@@ -70,6 +72,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
   const note=message=>h('small',null,t(message))
   const textOf=e=>String(e?.message || e)
   const Forward=createForward(React,api)
+  const FailureCard=createStudioFailureCard(React,api)
   const Overview=createStudioOverview(React,api)
 
   function DiagramExport({graph,shapes,runId,disabled=false,initialTopic=0}) {
@@ -184,6 +187,8 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
     const [draft,setDraft]=state(''),[draftError,failDraft]=state('')
     const [topic,onTopic]=state(0),[incoming,queue]=state(null),[notice,announce]=state('')
     const [dirty,onDirty]=state(false)
+    const [incident,problem]=state(null),[helpBusy,setHelpBusy]=state(false),[restoring,restoreBusy]=state(false)
+    const fields=ref(null),recovery=ref(null),handledDebug=ref(null),recovering=ref(null)
     const handled=ref(''),checkRef=ref(null),prefs=ref(null),writing=ref(false),adopting=ref(null)
     const token=ref(0),started=ref(false),foreground=ref(false)
     const choosing=round.phase==='choice',waiting=round.phase==='waiting',graph=view?.graph
@@ -195,9 +200,9 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       change(current=>current.runId||current.stopped?{...current,runId:null,measurementExpires:null,stopped:false}:current)
     },[])
     const enabled=!!graph&&!choosing&&!preparing&&!handover&&!!graph.nodes[0]?.signature?.entry
-    const debug=useStudioDebug(React,api,graph,enabled,visible&&modelPane,!!loading||forwardBusy||armed||!!incoming,onPending,
-      ()=>{invalidate();setReference(null);onDirty(true)},record=>{latest(record);onDirty(false);showMeasured(false)})
-    const busy=!!loading||forwardBusy||debug.active||draft==='writing'
+    const debug=useStudioDebug(React,api,graph,enabled,visible&&modelPane,!!loading||forwardBusy||armed||!!incoming||helpBusy||restoring,onPending,
+      ()=>{invalidate();setReference(null);onDirty(true);problem(null)},record=>{latest(record);onDirty(false);showMeasured(false)})
+    const busy=!!loading||forwardBusy||debug.active||draft==='writing'||helpBusy||restoring
     const clearResult=React.useCallback(()=>{invalidate();debug.dismiss();announce('')},[invalidate])
     const binding=round.runId?round.requestId:null
     effect(()=>{
@@ -207,12 +212,74 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       foreground.current=visible
       return ()=>{foreground.current=false}
     },[visible])
+    React.useLayoutEffect(()=>{
+      if(recovering.current&&(!visible||!modelPane||incoming)){
+        token.current++;recovering.current=null;restoreBusy(false)
+        announce('已停止重载，没有执行前向。请回到原入口重新核对。')
+      }
+    },[visible,modelPane,incoming])
     function reset(next){
       change(next);onArmed(false);setDraft('');failDraft('');announce('');setReference(null)
-      writing.current=false;adopting.current=null
+      writing.current=false;adopting.current=null;problem(null);recovery.current=null
     }
+    function failure(info){
+      const input=fields.current?.snapshot()
+      if(!graph||!input)return
+      const report=studioFailureReport(graph,{inputs:input.inputs,...info})
+      problem({id:studioAnalysisRound().requestId,report,graph,form:input.form})
+      onDirty(true)
+    }
+    effect(()=>{
+      if(!enabled||debug.status!=='failed'||!debug.id||debug.id===handledDebug.current)return
+      handledDebug.current=debug.id
+      failure({phase:'debug',message:debug.error,record:observed?.status==='failed'?observed:null})
+    },[enabled,debug.status,debug.id,observed])
+    function editFailure(){
+      if(busy||incoming)return
+      showMeasured(false);debug.dismiss();setReference(null);fields.current?.edit()
+    }
+    // Only a user action can move the form to a new source snapshot. A chat
+    // response never dispatches a refresh, runs a model or consumes a ticket.
+    async function recover(action){
+      if(busy||incoming||recovering.current||!visible||!modelPane||document.hidden||!graph)return
+      const previous=fields.current?.snapshot().form||incident?.form
+      if(!previous)return
+      const key=++token.current
+      recovering.current=key;restoreBusy(true);announce('正在核对原入口与修正后的源码…')
+      const valid=()=>key===token.current&&foreground.current&&!document.hidden&&api.modelPaneActive?.()===true
+      fields.current?.release()
+      try{
+        const found=await api.recoverForward(graph,python.trim(),valid)
+        if(!valid()||!found)return
+        const {view:next,catalog:list}=found,g=next.graph
+        const settings=studioRecoverFields(previous,g.nodes[0].signature)
+        const debugMode=action==='debug',ai=preparing||!!round.returnToAI
+        const nextRound=studioAnalysisRound(debugMode?'ready':ai?'forward':round.mode?'ready':'choice',debugMode?'program':ai?'ai':round.mode)
+        nextRound.recovered=true
+        if(debugMode&&ai)nextRound.returnToAI=true
+        const point=debugMode&&graph.revision===g.revision?studioFailurePoint(g,incident?.report.call):null
+        reset(nextRound);invalidate();debug.dismiss();models(list);choose(g.id);publish(next);fill([]);onTopic(0);onDirty(true)
+        handled.current=g.drawing?.id||list.drawing?.id||''
+        recovery.current={key:nextRound.requestId,settings,debugMode,point}
+        announce([settings.notice,debugMode?(point?'已准备异常模块的输入断点。':'将从模型入口单步调试。'):'已重新加载同一入口。',
+          settings.needsReview?'请先核对输入设置。':'预检后仍需你确认一次。'].filter(Boolean).join(' '))
+      }catch(e){if(key===token.current)announce(valid()?textOf(e):'重载已中止。请返回原入口再点“修正后继续”。')}
+      finally{
+        if(recovering.current===key){recovering.current=null;restoreBusy(false)}
+      }
+    }
+    effect(()=>{
+      const restored=recovery.current
+      if(!restored||restored.key!==round.requestId||restoring||!visible||!modelPane||!fields.current)return
+      recovery.current=null
+      if(restored.debugMode){
+        debug.setBreakpoints(restored.point?[restored.point]:[])
+        debug.preferEntry(!restored.point);debug.enterDetail()
+      }
+      fields.current.prepare(!restored.settings.needsReview)
+    },[round.requestId,restoring,visible,modelPane])
     const start=async (requested,scan,intent='resume')=>{
-      if(forwardBusy||writing.current)return
+      if(forwardBusy||writing.current||helpBusy||recovering.current)return
       const ticket=++token.current
       reset(studioAnalysisRound());fill([]);invalidate();queue(null);onDirty(false)
       const alive=()=>ticket===token.current
@@ -345,7 +412,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       if(incoming.id===handled.current){queue(null);return}
       if(studioAnalysisMatch(round,graph,incoming)){adopt(incoming);return}
       let stale=false
-      const replace=!handover&&!preparing&&!dirty&&!armed&&!choosing&&!binding&&!round.stopped
+      const replace=!incident&&!handover&&!preparing&&!dirty&&!armed&&!choosing&&!binding&&!round.stopped
       if(replace&&incoming.model===graph.id&&incoming.revision===graph.revision){
         const key=++token.current
         api.readDrawing(graph,incoming.id).then(drawing=>{
@@ -357,7 +424,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         }).catch(e=>{if(!stale&&key===token.current){queue(null);announce(textOf(e))}})
       }else if(replace)start(incoming.model,true,'incoming')
       return ()=>{stale=true}
-    },[incoming,visible,modelPane,busy,dirty,round,graph,armed])
+    },[incoming,visible,modelPane,busy,dirty,round,graph,armed,incident])
     effect(()=>()=>{started.current=false;token.current++;writing.current=false},[])
     const warnings=[...new Set([...(catalog?.warnings||[]),...(view?.graph?.warnings||[])])]
     const matched=studioAnalysisMatch(round,graph,incoming)
@@ -384,6 +451,11 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       incoming&&!matched && div('drawing-notice',t('收到另一份图解。载入会放弃当前编辑和本次预约。'),
         btn('载入新图解',()=>start(incoming.model,true,'incoming'),{disabled:busy}),btn('保留当前',()=>{handled.current=incoming.id;queue(null)},{disabled:busy})),
       notice && h('div',{className:'dls-drawing-notice',role:'status'},notice,round.stopped&&sourceAction),
+      incident&&incident.graph===graph&&h(FailureCard,{key:incident.id,incident,graph,python:python.trim(),
+        active:visible&&modelPane&&!incoming,locked:busy||!!incoming,onSending:setHelpBusy,
+        onEdit:editFailure,onRecover:recover}),
+      round.returnToAI&&!debug.active&&div('ai-wait',h('span',null,t('调试记录仅供排查。回到 AI 前向后，重新确认一次即可继续实测绘图。')),
+        btn('返回 AI 前向',()=>recover('resume'),{disabled:busy||!!incoming})),
       h('section',{className:'dls-analysis-settings',hidden:!manual||handover,'aria-label':t('本地解析设置')},
         div('project-options',h('label',null,t('静态分析解释器（自动查找失败时填写）'),
           h('input',{type:'text',value:python,placeholder:t('项目外的 Python 解释器'),onChange:e=>interpreter(e.target.value),disabled:busy||armed})),
@@ -399,14 +471,16 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       view&&(!handover||binding)&&h('div',{className:preparing?'dls-method-home dls-ai-prepare':choosing?'dls-method-home':'dls-analysis-flow'},
         choosing&&h(MethodPicker,{graph,armed,disabled:busy||!!incoming,program:useProgram,ai:useAI,existing:useExisting}),
         preparing&&div('method-picker',h('small',null,t('AI + Skill')),h('h2',null,t('准备一次前向')),
-          h('p',null,t('输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。')),
+          h('p',null,t(incident||round.recovered?'请核对保留的设置。修改后点“预检输入”，确认运行后再按实测准备绘图草稿。':'输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。')),
           !graph.nodes[0]?.signature?.entry&&sourceAction),
         h('div',{className:'dls-prepare-run',hidden:showingRun||handover},h(api.panelBoundary,{key:`inputs-${graph.revision}-${round.editorId||round.requestId}`},
           h(Forward,{graph,debug:enabled?debug:null,visible:visible&&!showingRun&&!handover,modelPane,python:python.trim(),onShapes:fill,onDirty,analysis:round,onArmed,
+            fields,restored:recovery.current?.key===round.requestId?recovery.current:null,
+            onFailure:failure,onBegin:()=>problem(null),hasFailure:!!incident,repairBusy:helpBusy||restoring,
             onSourceOnly:preparing&&!busy&&!incoming?sourceOnly:null,
             suppliedShapes:round.mode==='ai'&&!preparing?(binding?round.shapes:graph.drawing?.shapes):undefined,displayId:graph.drawing?.id,
             onInvalidate:clearResult,onPending,onRetry:id=>change(current=>studioRetryForward(current,id)),onRecord:(record,next,message)=>{
-              latest(record);onDirty(false);showResult(true)
+              latest(record);onDirty(record.status==='failed'||record.status==='partial'&&!next);showResult(true)
               if(message)announce(message)
               if(next){if(next.runId)fill(next.shapes);change(next)}
             }})))),

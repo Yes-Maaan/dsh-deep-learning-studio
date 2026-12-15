@@ -93,6 +93,34 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(sum(e['to'] == cat['id'] for e in graph['edges']), 2)
         self.assertEqual(trace_graph(Shared(), ROOT, {'maxCalls': 1})['status'], 'partial')
 
+    def test_synthetic_failure_allowlist(self):
+        class Fail(nn.Module):
+            def forward(self, x):
+                return operation(x)
+
+        x = torch.zeros(2, 3)
+        for operation, code, dims in [(lambda x: x @ torch.zeros(4, 5), 'matrix', [2, 3, 4, 5]),
+                                      (lambda x: x + torch.zeros(2, 4), 'broadcast', [3, 4, 1])]:
+            _, result = observe(Fail(), (x,), {}, {}, ROOT, synthetic=True)
+            self.assertEqual(result['failure'], dict(stage='前向采集', exception='RuntimeError',
+                                                    code=code, dimensions=dims))
+            self.assertNotIn('failure', self.run_model(Fail(), x)[1])
+
+        class PrivateError(RuntimeError):
+            def __str__(self):
+                raise AssertionError('must not stringify')
+
+        def operation(x):
+            raise error
+
+        for error in (PrivateError('private-key'), RuntimeError(x),
+                      RuntimeError('mat1 and mat2 shapes cannot be multiplied (2x3 and 4x5)\nprivate-key'),
+                      RuntimeError("shape '[2, 3]' is invalid for input of size 1000000000")):
+            _, result = observe(Fail(), (x,), {}, {}, ROOT, synthetic=True)
+            self.assertEqual(result['failure']['code'], 'unknown')
+            self.assertEqual(result['failure']['dimensions'], [])
+            self.assertNotIn('private', json.dumps(result).lower())
+
     def test_failure_removes_only_probe_hooks(self):
         model = nn.Sequential(nn.ReLU(), nn.Linear(4, 1))
         existing = model.register_forward_hook(lambda *args: None)

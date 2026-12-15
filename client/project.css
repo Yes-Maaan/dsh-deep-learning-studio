@@ -25,6 +25,23 @@
 .dls-project-options>.dls-diagram-export {margin:0;max-width:100%;}
 .dls-project-options>.dls-diagram-export>button:first-child {color:var(--dls-brand);background:var(--dls-accent);}
 .dls-drawing-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 14px;font-size:12px;color:var(--dls-ink);background:var(--dls-accent);}
+.dls-project-models>.dls-drawing-notice {max-height:20%;overflow:auto;overflow-wrap:anywhere;flex:none;}
+.dls-failure-card {
+  flex:none;overflow:auto;max-height:min(42%,325px);min-width:0;padding:10px 14px;
+  border-inline-start:3px solid var(--dls-error);border-bottom:1px solid var(--dls-line);
+  background:var(--dls-surface);color:var(--dls-ink);font-size:13px;line-height:1.6;overflow-wrap:anywhere;
+}
+.dls-failure-summary,.dls-failure-actions {display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;}
+.dls-failure-summary strong,.dls-failure-card [role=alert] {color:var(--dls-error);}
+.dls-failure-summary code {font:12px var(--dls-mono);user-select:text;white-space:normal;}
+.dls-failure-card summary,.dls-failure-card small {font-size:12px;color:var(--dls-muted);}
+.dls-failure-card summary {cursor:pointer;}
+.dls-failure-actions {margin-block:7px 2px;}
+.dls-root .dls-failure-actions button {min-height:30px;padding-inline:10px;}
+.dls-root .dls-failure-actions .dls-primary {border-color:var(--dls-brand);color:var(--dls-brand);background:var(--dls-accent);font-weight:650;}
+.dls-failure-actions button:last-child {margin-inline-start:auto;}
+.dls-failure-card pre {font:12px/1.65 var(--dls-mono);background:var(--dls-fill);padding:10px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;}
+.dls-failure-dialog [role=status] {color:var(--dls-brand);}
 .dls-measured {display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;padding:6px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}
 .dls-measured .dls-diagram-export {margin:0;}
 .dls-measured>code {overflow-wrap:anywhere;}

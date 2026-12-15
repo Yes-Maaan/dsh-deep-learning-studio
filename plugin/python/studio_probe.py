@@ -2,6 +2,7 @@
 import inspect
 import json
 import math
+import re
 import sys
 import weakref
 from contextlib import contextmanager
@@ -19,6 +20,48 @@ _MAX_SLICE = 1 << 20
 
 class _Limit(Exception):
     pass
+
+
+_EXCEPTIONS = (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError,
+               AssertionError, NotImplementedError, ZeroDivisionError, OverflowError,
+               MemoryError, ImportError, ModuleNotFoundError, FileNotFoundError, OSError)
+
+
+def _exception_name(exc):
+    return next((kind.__name__ for kind in _EXCEPTIONS if type(exc) is kind), 'Exception')
+
+
+# Match complete, bounded PyTorch messages only. Never stringify arbitrary
+# exceptions or arguments (which can include tensors or custom objects).
+_SIZE = r'[0-9]{1,9}'
+_TENSOR = rf'\[{_SIZE}(?:, {_SIZE}){{2,4}}\]'
+_CONFLICTS = (
+    ('matrix', rf'mat1 and mat2 shapes cannot be multiplied \(({_SIZE})x({_SIZE}) and ({_SIZE})x({_SIZE})\)'),
+    ('channels', rf'Given groups={_SIZE}, weight of size {_TENSOR}, expected input{_TENSOR} to have ({_SIZE}) channels, but got ({_SIZE}) channels instead'),
+    ('broadcast', rf'The size of tensor a \(({_SIZE})\) must match the size of tensor b \(({_SIZE})\) at non-singleton dimension ([0-9]{{1,2}})'),
+    ('reshape', rf"shape '\[((?:-1|{_SIZE})(?:, (?:-1|{_SIZE})){{0,11}})\]' is invalid for input of size ({_SIZE})"),
+)
+
+
+def _failure(exc):
+    result = dict(stage='前向采集', exception=_exception_name(exc), code='unknown', dimensions=[])
+    if type(exc) is RuntimeError and len(exc.args) == 1 and type(exc.args[0]) is str and len(exc.args[0]) <= 512:
+        for code, pattern in _CONFLICTS:
+            match = re.fullmatch(pattern, exc.args[0])
+            if match:
+                result.update(code=code, dimensions=[int(n) for part in match.groups() for n in part.split(', ')])
+                break
+    return result
+
+
+def _failure_frames(trace, root):
+    # Keep only relative candidates in memory. The runner checks them against
+    # the completed source manifest, which can include newly imported helpers.
+    while trace is not None:
+        path = Path(trace.tb_frame.f_code.co_filename)
+        if path.suffix == '.py' and path.is_relative_to(root) and '..' not in path.parts:
+            yield dict(file=path.relative_to(root).as_posix(), line=trace.tb_lineno)
+        trace = trace.tb_next
 
 
 def _bytes(value):
@@ -476,13 +519,14 @@ class _Recorder:
             if frame.pop('success', False):
                 self._emit('exit', frame, [('outputs', output)])
             else:
-                self._emit('error', frame, error=type(sys.exc_info()[1]).__name__)
+                exc = sys.exc_info()[1]
+                self._emit('error', frame, error=_exception_name(exc) if self.synthetic else type(exc).__name__)
                 self.warn('模块调用异常，详见 error 事件')
         except Exception as exc:
             self._stop(exc)
 
 
-def observe(model, args, kwargs, options, root, *, synthetic=False, debug=None):
+def observe(model, args, kwargs, options, root, *, synthetic=False, debug=None, failure_frames=None):
     """Run one eager forward and return its unchanged output and JSON evidence."""
     handles = []
     output = None
@@ -511,8 +555,13 @@ def observe(model, args, kwargs, options, root, *, synthetic=False, debug=None):
         if recorder.partial_reasons == {'complex'}:
             data['statsGap'] = 'complex'
     except Exception as exc:
+        name = _exception_name(exc) if synthetic else type(exc).__name__
         data.update(status='failed', error=str(exc) if isinstance(exc, _Limit)
-                    else f'模型诊断失败（{type(exc).__name__}）')
+                    else f'模型诊断失败（{name}）')
+        if synthetic and data['events'] and not isinstance(exc, _Limit):
+            data['failure'] = _failure(exc)
+            if failure_frames is not None:
+                failure_frames.extend(_failure_frames(sys.exc_info()[2], directory))
     finally:
         for handle in reversed(handles):
             handle.remove()

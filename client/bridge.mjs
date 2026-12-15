@@ -104,9 +104,20 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
   const structures = new WeakMap()
   const project = (action,options={})=>command(action,{root:binding?.workspace,...options})
 
+  // 目录展示的类与真正调用的工厂可能不同。只忽略行号，保留两处身份和完整预设。
+  function forwardIdentity(graph){
+    const signature=graph?.nodes?.[0]?.signature,entry=signature?.entry
+    if(!entry || !Array.isArray(signature.inputs))return null
+    const fields=[graph.file,graph.name,entry.file,entry.name,entry.kind]
+    if(entry.kind==='preset')fields.push(entry.preset?.file,entry.preset?.name,entry.preset?.param)
+    else if(entry.preset!==undefined)return null
+    return fields.every(value=>typeof value==='string' && value)?JSON.stringify(fields):null
+  }
+
   function forwardOrigin(graph){
     const original=structures.get(graph?.nodes)
-    if(!original || !original.revision || graph.id!==original.id || graph.projectId!==original.projectId || graph.revision!==original.revision)
+    if(!original || !original.revision || graph.id!==original.id || graph.projectId!==original.projectId || graph.revision!==original.revision ||
+      original.identity!==forwardIdentity(graph))
       throw Error('模型入口、项目或源码版本已变化，请重新分析。')
     const live=original.live, state=live?.session?.getSnapshot()
     if(signal.aborted || !session || !workspace || binding.sessionId!==session || binding.workspace!==workspace ||
@@ -180,6 +191,28 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
     context: () => ({connected, connectionError, sessionId:session, workspace:binding?.workspace || ''}),
     createProject: name=>project('createProject',{name}),
     pythonEnvironments,
+    forwardCurrent(graph){
+      try{return !!forwardOrigin(graph).identity}catch{return false}
+    },
+    async recoverForward(graph,python='',valid){
+      const original=forwardOrigin(graph)
+      const check=()=>{
+        if(valid?.()!==true || forwardOrigin(graph)!==original)throw Error('当前视图或请求已变化，请重新检查。')
+        if(!original.identity || original.python!==python)throw Error('入口签名不可用或静态分析解释器已变化，请重新分析。')
+      }
+      check()
+      const catalog=await this.scan(python)
+      check()
+      if(catalog?.projectId!==original.projectId || !Array.isArray(catalog.models))throw Error('项目或入口目录已变化，请重新分析。')
+      const matches=catalog.models.filter(item=>item?.file===graph.file && item.name===graph.name)
+      if(matches.length!==1 || !matches[0].id)throw Error('原入口已缺失或有多个匹配，请重新选择模型。')
+      const view=await this.structure(matches[0].id,python)
+      check()
+      const next=forwardOrigin(view.graph)
+      if(next.live!==original.live || next.projectId!==original.projectId || next.identity!==original.identity || next.id!==matches[0].id)
+        throw Error('原项目、入口或预设已变化，请重新选择模型。')
+      return {view,catalog}
+    },
     async recheckForward(graph,python=''){
       const original=forwardOrigin(graph)
       if(python!==original.python)throw Error('静态分析解释器已变化，请重新分析。')
@@ -239,7 +272,7 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
       const {ix,record}=this.getSourceIndex(graph)
       record.projectId=graph.projectId
       sourceViews.add(record)
-      if(live)structures.set(graph.nodes,{live,python,id:model,projectId:graph.projectId,revision:graph.revision})
+      if(live)structures.set(graph.nodes,{live,python,id:model,projectId:graph.projectId,revision:graph.revision,identity:forwardIdentity(graph)})
       return {ix,record,graph}
     },
     async skillsAvailable(name='algorithm-development'){

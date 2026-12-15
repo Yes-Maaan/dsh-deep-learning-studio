@@ -1,3 +1,5 @@
+import {studioWorkspaceKey,studioWorkspaceSession} from './workspaces.mjs'
+
 // 只持有本面板申请的引用。相同 ID 重新打开后也必须核对绑定对象。
 export function retainStudioChat(ctx, sessionId, onReady, onFailure) {
   const ref = ctx.sessions.retain(sessionId, {source:'dlStudio', facets:{conversation:true}})
@@ -125,12 +127,105 @@ export async function prepareStudioGraphDraft(ctx,api,ref,{graph,requestId,appen
   throw new Error('未能写入分析草稿，请检查输入框后重试。')
 }
 
-// Borrow only the input facade. The original main conversation owns the
-// transcript, approval controls, editor, attachments and draft throughout.
+// The Host may acknowledge through the Inbox before the RPC returns. A timeout
+// ends our wait only. Never abandon an echo once prompt has been invoked.
+async function queueStudioHelp(session,text,current) {
+  const controller=new AbortController()
+  let accept,handle,timer
+  const accepted=new Promise(resolve=>{accept=()=>resolve('accepted')})
+  try{
+    handle=session.beginSubmission({mode:'queue',text,attachments:[],onAccept:accept})
+    if(typeof handle?.requestId!=='string'||!handle.requestId||!current())throw new Error()
+  }catch{
+    try{handle?.abandon()}catch{}
+    throw new Error('无法准备求助消息，请核对当前会话。')
+  }
+  try{
+    const timeout=new Promise(resolve=>{timer=setTimeout(()=>{
+      resolve('unknown')
+      controller.abort()
+    },30000)})
+    const receipt=session.prompt([{type:'text',text}],'queue',controller.signal,handle.requestId).then(result=>{
+      if(result?.ok===true&&result.value?.accepted===true)return 'accepted'
+      // RemoteResult also wraps transport errors, so ok:false alone is inconclusive.
+      if(result?.ok===false&&['session/agent-busy','session/writer-held','session/migration-required',
+        'session/model-unavailable','session/conflict'].includes(result.error?.code))return 'rejected'
+      return 'unknown'
+    })
+    const status=await Promise.race([accepted,receipt,timeout])
+    return current()?status:'unknown'
+  }catch{return 'unknown'}
+  finally{clearTimeout(timer)}
+}
+
+function studioHelpTransport(ctx,api,target,valid) {
+  const {sessionId,workspace}=api.context()
+  const clicks=new WeakSet(),submitted=new Set()
+  let busy=false,confirmation
+  return async function forwardHelp({text,id,action,valid:currentRound,event}) {
+    const click=event?.nativeEvent??event
+    if(click?.type!=='click'||click.isTrusted!==true||click.detail>1||clicks.has(click)||
+       (typeof MouseEvent!=='undefined'&&!(click instanceof MouseEvent))||
+       !['send','draft','append'].includes(action)||typeof id!=='string'||!/^[a-f0-9]{32}$/.test(id)||
+       typeof text!=='string'||!text.startsWith('请排查')||text.length>3600){
+      throw new Error('请核对本次诊断预览后点击对应按钮。')
+    }
+    clicks.add(click)
+    if(busy||submitted.has(id))throw new Error('已处理本次求助，请先核对会话记录。')
+    busy=true
+    try{
+      const ref=target()
+      let binding,session
+      try{binding=ref.binding;session=binding.session}
+      catch{throw new Error('当前会话尚未就绪，请重新核对。')}
+      function current(){
+        try{
+          if(currentRound()!==true||!valid(ref))return false
+          const context=api.context(),state=session.getSnapshot()
+          return ref.sessionId===sessionId&&ref.binding===binding&&session.sessionId===sessionId&&
+            binding.session===session&&binding.sessionId===sessionId&&ctx.sessions.binding(sessionId)===binding&&
+            context.sessionId===sessionId&&context.workspace===workspace&&!!workspace&&
+            !!studioWorkspaceKey(workspace)&&studioWorkspaceKey(studioWorkspaceSession(ctx.sessions.list.getSnapshot(),null,sessionId)?.path)===studioWorkspaceKey(workspace)&&
+            state.sessionId===sessionId&&!state.removed&&state.openState==='open'
+        }catch{return false}
+      }
+      if(!current())throw new Error('会话、项目或本次诊断已变化，请重新核对。')
+      if(action==='send'){
+        confirmation=null
+        const status=await queueStudioHelp(session,text,current)
+        if(status==='rejected')throw new Error('当前会话拒绝接收求助，请检查会话状态。')
+        submitted.add(id)
+        return {status}
+      }
+      try{
+        const input=ctx.conversation.input,editor=input.for(binding.ctx)
+        const {draft,phase,attachmentIds,draftRev}=editor.state.getSnapshot()
+        if(phase!=='plain'||!editor.canInsertReferences()||typeof draft!=='string'||!Array.isArray(attachmentIds))throw new Error()
+        if(draft.includes(text))return {status:'existing'}
+        const prior=confirmation
+        confirmation=null
+        const append=action==='append'&&prior?.ref===ref&&prior.id===id&&prior.text===text&&
+          prior.rev===draftRev&&prior.ids.length===attachmentIds.length&&prior.ids.every((item,i)=>item===attachmentIds[i])
+        if(!append&&(draft.length||attachmentIds.length)){
+          confirmation={ref,id,text,rev:draftRev,ids:[...attachmentIds]}
+          return {status:'occupied'}
+        }
+        if(!current())throw new Error()
+        const result=input.requestDraftInitialization(binding,{prompt:text,whenDraftExists:append?'append':'keep'})
+        if(result==='applied')return {status:'applied'}
+        if(result==='preserved')return {status:'occupied'}
+      }catch{}
+      throw new Error('无法写入求助草稿，请核对当前会话输入框。')
+    }finally{busy=false}
+  }
+}
+
+// The original conversation owns the editor, attachments and draft throughout.
 export function studioChatBinding(ctx,api,tabs) {
   let active = null
   const sessionId=api.context().sessionId
   const valid=ref=>!!ref && ref===active && tabs.mounted()===sessionId
+  api.forwardHelp=studioHelpTransport(ctx,api,()=>active,valid)
   api.appendDraft = text => appendStudioDraft(ctx,api,valid(active)?active:null,text)
   api.prepareGraphDraft = options=>{
     const target=active

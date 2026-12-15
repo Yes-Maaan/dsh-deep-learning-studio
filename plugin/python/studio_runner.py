@@ -374,7 +374,9 @@ def run(preview, root, sources, weights, config, quick=None, *, debug=None):
         record['inputDigest'] = tensor_digest((args, kwargs))
         stage = '前向采集'
         record['mode'] = dict(trainingBefore=model.training, evaluation=True, gradEnabled=False)
-        output, evidence = probe.observe(model, args, kwargs, options, root, synthetic=quick is not None, debug=debug)
+        failure_frames = []
+        output, evidence = probe.observe(model, args, kwargs, options, root, synthetic=quick is not None,
+                                         debug=debug, failure_frames=failure_frames)
         record['mode']['trainingAfter'] = model.training
         record['warnings'].extend(evidence['warnings'])
         for key in ('status', 'modules', 'events', 'edges', 'error', 'mode', 'coverage', 'budget'):
@@ -400,15 +402,23 @@ def run(preview, root, sources, weights, config, quick=None, *, debug=None):
                     record['status'] = 'partial'
                     record['warnings'].append('符号图不完整，保留实际调用。')
         sources_complete = collect_sources(root, record, before)
+        if quick is not None and record['status'] == 'failed' and 'failure' in evidence:
+            record['failure'] = evidence['failure']
+            if sources_complete:
+                for frame in reversed(failure_frames):
+                    if frame['file'] in record['source']['files'] and frame['line'] > 0:
+                        record['failure']['source'] = frame
+                        break
         if (quick is not None and not options['trace'] and sources_complete and record['outputDigest']
                 and record['status'] == 'partial' and evidence.get('statsGap') == 'complex'):
             record['statsGap'] = 'complex'
     except ModuleNotFoundError as exc:
-        name = exc.name or ''
+        name = '' if quick is not None else exc.name or ''
         detail = name if len(name) < 80 and all(part.isidentifier() for part in name.split('.')) else '未知模块'
         record.update(status='failed', error=stage + '失败 · 缺少依赖 ' + detail)
     except (Exception, SystemExit) as exc:
-        record.update(status='failed', error=stage + '失败 · ' + str(exc if isinstance(exc, Invalid) else type(exc).__name__))
+        detail = '' if quick is not None else ' · ' + str(exc if isinstance(exc, Invalid) else type(exc).__name__)
+        record.update(status='failed', error=stage + '失败' + detail)
     record['elapsedMs'] = round((time.monotonic() - started) * 1000)
     return record
 

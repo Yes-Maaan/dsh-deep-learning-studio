@@ -38,7 +38,7 @@ export function studioAnalysisRound(phase='choice',mode=null){
 // Keep the editor mounted for correction, but never reuse that correlation.
 export function studioRetryForward(round,requestId){
   if(round.mode!=='ai'||round.phase!=='forward'||requestId!==round.requestId)return round
-  return {...studioAnalysisRound('forward','ai'),editorId:round.editorId||requestId}
+  return {...studioAnalysisRound('forward','ai'),editorId:round.editorId||requestId,...(round.recovered?{recovered:true}:{})}
 }
 
 export function studioAnalysisResume(saved,graph,intent){

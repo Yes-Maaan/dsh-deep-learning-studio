@@ -54,12 +54,16 @@ async function collect(ctx, binding, args, signal, running, trustedSynthetic=fal
       args.includes('--quick') ? '沙箱已无法提供完整的只读保护。请重新预检并核对本次风险。' : limited)
   }
   guard()
-  const handle = ctx.subprocess.spawn({
+  const options = {
     argv: wrapped.argv, cwd: path.dirname(runner), graceMs: 1500, signal,
     stdio: { stdin: debug ? 'pipe' : 'ignore', stdout: debug ? 'pipe' : { maxBytes: running ? LIMIT + 65536 : 2 * 1024 * 1024 }, stderr: { maxBytes: 16384 } },
     env: { CUDA_VISIBLE_DEVICES: '', OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1' },
-  })
-  let outcome, value
+  }
+  let handle, outcome, value
+  try { handle = ctx.subprocess.spawn(options) } catch (error) {
+    if (!args.includes('--quick') || signal?.aborted || error instanceof Notice) throw error
+    throw new Notice(running ? '前向进程启动失败，请检查解释器和运行环境。' : '前向预检进程启动失败，请检查解释器和运行环境。')
+  }
   try {
     if (debug) ({ outcome, value } = await collectDebug(handle, debug, signal))
     else outcome = await handle.done
@@ -77,10 +81,10 @@ async function collect(ctx, binding, args, signal, running, trustedSynthetic=fal
     check(!output.lossy, '采集输出超限，未发布记录。')
     const match = /^DLSTUDIO_V1 ([^\r\n]+)\r?\n?$/.exec(output.text)
     check(match, interrupted)
-    value = JSON.parse(match[1])
+    try { value = JSON.parse(match[1]) } catch { throw new Notice(interrupted) }
   }
   if(args.includes('--quick') && !running && outcome.exitCode!==0 && value?.status==='failed'){
-    const reason=['缺少必需构造参数','入口或预设与源文件不匹配','预设参数与构造函数不匹配','无法解析入口源文件','配置工厂须接受 config','不支持的入口类型','只允许填写必需构造参数','构造输入超过 64 MiB'].find(s=>value.error?.startsWith(s))
+    const reason=['缺少必需构造参数','入口或预设与源文件不匹配','预设参数与构造函数不匹配','无法解析入口源文件','配置工厂须接受 config','不支持的入口类型','只允许填写必需构造参数','构造输入超过 64 MiB'].find(s=>typeof value.error==='string' && value.error.startsWith(s))
     throw new Notice(reason?`前向预检未通过，${reason}。`:'前向预检失败，请核实项目入口、包依赖、解释器和输入。')
   }
   check(value?.schemaVersion === 1 && (outcome.exitCode === 0 ||
@@ -146,8 +150,8 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
         const reason=['断点路径未注册为实际模块，请检查入口与模块路径','调试不支持并行、编译或分布式模块','调试命令无效或与当前停点不匹配'].find(s=>value.error===s)
         if(reason)throw new Notice(`${reason}。`)
       }
-      const stage=['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].find(s=>value.error?.startsWith(s))
-      const message=stage==='加载 PyTorch 与采集模块'?'请检查所选解释器能否加载 PyTorch 及其依赖。':stage==='构建模型'?'请核对构造入口、必需参数及包依赖。':stage==='构建输入'?'请检查真实参数名称、类型与输入形状。':'请检查首个异常调用及其输入形状。'
+      const stage=['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].find(s=>typeof value.error==='string' && value.error.startsWith(s))
+      const message=stage==='加载 PyTorch 与采集模块'?'请检查所选解释器能否加载 PyTorch 及其依赖。':stage==='构建模型'?'请核对构造入口、必需参数及包依赖。':stage==='构建输入'?'请检查真实参数名称、类型与输入形状。':'未采集到调用事件，请核对入口和预检输入。'
       value.failureStage=stage||'前向采集'
       if(!value.events?.length)throw new Notice(`${value.failureStage}失败。${message}`)
     }
