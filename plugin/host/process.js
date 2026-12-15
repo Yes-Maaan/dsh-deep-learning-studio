@@ -4,6 +4,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { check, digest, hash, LIMIT, Notice, readLocal, relative } from './storage.js'
+import { studioInputBytes, studioInputSize } from '../core/input-spec.js'
 import { collectDebug } from './debug-process.js'
 
 const runner = fileURLToPath(new URL('../python/studio_runner.py', import.meta.url))
@@ -85,7 +86,7 @@ async function collect(ctx, binding, args, signal, running, trustedSynthetic=fal
     try { value = JSON.parse(match[1]) } catch { throw new Notice(interrupted) }
   }
   if(args.includes('--quick') && !running && outcome.exitCode!==0 && value?.status==='failed'){
-    const reason=['缺少必需构造参数','入口或预设与源文件不匹配','预设参数与构造函数不匹配','无法解析入口源文件','配置工厂须接受 config','不支持的入口类型','只允许填写必需构造参数','构造输入超过 64 MiB',
+    const reason=['缺少必需构造参数','入口或预设与源文件不匹配','预设参数与构造函数不匹配','无法解析入口源文件','配置工厂须接受 config','不支持的入口类型','只允许填写必需构造参数','无法精确计算合成输入字节数',
       '只允许传入已声明且有默认值的非预设参数','无法核验可选构造参数','实验配置字段非法或涉及受限操作','实验配置过深或过大','实验配置字符串须为简短标识符'].find(s=>typeof value.error==='string' && value.error.startsWith(s))
     throw new Notice(reason?`前向预检未通过，${reason}。`:'前向预检失败，请核实项目入口、包依赖、解释器和输入。')
   }
@@ -153,6 +154,8 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
         if(reason)throw new Notice(`${reason}。`)
       }
       const stage=['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].find(s=>typeof value.error==='string' && value.error.startsWith(s))
+      if(!value.events?.length&&stage&&value.error===`${stage}失败 · 内存不足`)
+        throw new Notice(`${stage}失败。内存不足，请释放内存后重新预检。`)
       const message=stage==='加载 PyTorch 与采集模块'?'请检查所选解释器能否加载 PyTorch 及其依赖。':stage==='构建模型'?'请核对构造入口、必需参数及包依赖。':stage==='构建输入'?'请检查真实参数名称、类型与输入形状。':'未采集到调用事件，请核对入口和预检输入。'
       value.failureStage=stage||'前向采集'
       if(!value.events?.length)throw new Notice(`${value.failureStage}失败。${message}`)
@@ -162,13 +165,15 @@ export async function launchSynthetic(ctx,binding,python,spec,signal,prior,trust
   check(value.status==='ready','未通过前向预检。')
   const partial=enforcement==='partial'
   const blockedReason=allowed?null:'read-only'
+  const bytes=studioInputBytes(spec.inputs)
   const detail=spec.inputs.map(x=>x.kind==='tensor'?`${x.name} [${x.shape.join(', ')}] ${x.dtype} · ${x.fill==='small'?'小随机数 0.01～0.1':x.fill}`:`${x.name} = ${x.value??'None'}`)
   const summary=[
     `${spec.entry.file} · ${spec.entry.name}  L${spec.entry.line}${spec.entry.preset?' · '+spec.entry.preset.name:''}`,
     `解释器 ${program.exe} · ${program.interpreter.slice(0,12)}`,
     ...detail,
     Object.keys(spec.params||{}).length?`构造参数 ${JSON.stringify(spec.params)}`:'',
-    `合成输入 · 随机种子 ${spec.seed} · CPU 单线程 · 120 秒 · 最多 64 MiB 输入`,
+    `合成输入 ${studioInputSize(bytes)}${bytes>=1024?`（${bytes.toLocaleString('zh-CN')} 字节）`:''}，模型参数和中间张量另占内存。`,
+    `随机种子 ${spec.seed} · CPU 单线程 · 120 秒`,
     '仅执行一次前向，不主动加载外部权重或业务样本。记录在当前项目 .dlstudio 中，包含张量形状、统计和可确认的尺寸及开关参数，不保存张量原值。',
     partial?'宿主仅提供部分只读保护。执行项目代码可能读写文件或访问网络，请仅对可信入口确认。':'宿主提供只读文件保护，不能保证网络隔离。仅确认可信入口。',
     allowed?'':'当前会话只读，无法保存前向记录。如需运行，请手动切换到工作区可写，返回后点“重新检查”。',

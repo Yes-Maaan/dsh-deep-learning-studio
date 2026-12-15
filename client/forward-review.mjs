@@ -80,7 +80,7 @@ export function createForwardReview(React,api){
         h('dl',null,pair('项目',project),pair('会话',`${identity?.slice(-8)||'—'} · ${t(modes[preview?.mode]||'待核对')}`),
           pair('入口',`${graph.name} · ${entry.name||''} ${where}`),
           experimentLabel&&pair('实验配置',experimentLabel),settings&&pair('模型设置',settings),
-          ready&&pair('解释器',path),ready&&pair('合成输入',estimate),
+          ready&&pair('解释器',path),ready&&pair('合成输入',`${estimate} · ${t('模型参数和中间张量另占内存')}`),
           ready&&pair('有效至',new Date(preview.expires).toLocaleTimeString())),
         ready&&h(React.Fragment,null,
           effective&&h('details',null,h('summary',null,t('查看本次模型参数')),h('pre',null,effective)),

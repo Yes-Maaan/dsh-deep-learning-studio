@@ -121,7 +121,7 @@ class QuickTest(unittest.TestCase):
                         dict(preset={'name': 'BIG', 'param': 'channels', 'file': 'pkg/presets.py'})]:
             bad.append(token(dict(obj, entry={**obj['entry'], **changes})))
         for changes in [dict(shape=[]), dict(shape=[True]), dict(shape=[0]), dict(shape=[-1]),
-                        dict(shape=[4096,4096]), dict(dtype='complex64'), dict(dtype='bool', fill='randn'),
+                        dict(shape=[2**26, 2**25]), dict(shape=[2**53]), dict(dtype='complex64'), dict(dtype='bool', fill='randn'),
                         dict(fill='load'), dict(value=1), dict(name='mask'), dict(name='class')]:
             other = copy.deepcopy(obj)
             other['inputs'][0].update(changes)
@@ -129,6 +129,24 @@ class QuickTest(unittest.TestCase):
         for text in bad:
             with self.subTest(token=text[:32]), self.assertRaises(runner.Invalid):
                 quick.prepare(self.root, text, runner)
+
+    def test_large_synthetic_preflight_and_total_overflow(self):
+        obj = self.request
+        obj['inputs'][0]['shape'] = [4096, 4096]
+        self.assertEqual(self.cli()['status'], 'ready')  # Plus the second tensor.
+        obj['inputs'][0]['shape'] = [2**27]
+        self.assertEqual(self.cli()['status'], 'ready')  # Former per-axis cap.
+        obj['inputs'][0]['shape'] = [2**51 - 1]
+        self.assertIn('精确计算', self.cli(fail=True)['error'])
+        self.assertFalse((self.root / 'pkg/loaded').exists())
+
+    def test_out_of_memory_before_forward_does_not_disclose_details(self):
+        (self.root / 'pkg/model.py').write_text(MODEL.replace('super().__init__()',
+            "raise MemoryError('private-key')"), encoding='utf-8')
+        failed = self.forward(fail=True)
+        self.assertEqual(failed['error'], '构建模型失败 · 内存不足')
+        self.assertFalse(failed['events'])
+        self.assertNotIn('private-key', json.dumps(failed))
 
     def test_flat_relative_import_and_optional_omission(self):
         (self.root / 'model.py').write_text(MODEL, encoding='utf-8')

@@ -113,7 +113,17 @@ class ProbeTests(unittest.TestCase):
         def operation(x):
             raise error
 
+        for error in (MemoryError('private'), RuntimeError('DefaultCPUAllocator: not enough memory: '
+                      'you tried to allocate 512 bytes.'), RuntimeError("DefaultCPUAllocator: can't allocate memory: "
+                      'you tried to allocate 512 bytes. Error code 12 (Cannot allocate memory)')):
+            _, result = observe(Fail(), (x,), {}, {}, ROOT, synthetic=True)
+            self.assertEqual(result['failure']['code'], 'memory')
+            self.assertEqual(result['error'], '前向采集失败 · 内存不足')
+            self.assertNotIn('private', json.dumps(result).lower())
+
         for error in (PrivateError('private-key'), RuntimeError(x),
+                      RuntimeError('maybe out of memory'),
+                      RuntimeError('DefaultCPUAllocator: not enough memory: you tried to allocate 512 bytes. private'),
                       RuntimeError('mat1 and mat2 shapes cannot be multiplied (2x3 and 4x5)\nprivate-key'),
                       RuntimeError("shape '[2, 3]' is invalid for input of size 1000000000")):
             _, result = observe(Fail(), (x,), {}, {}, ROOT, synthetic=True)

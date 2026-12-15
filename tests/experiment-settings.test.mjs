@@ -159,10 +159,10 @@ test('已知符号、部分尺寸和固定轴独立保留，未知值不采用�
   assert.deepEqual(plan({input_shape:[8,3,128,128]},graph(classifier,[{name:'x',kind:'tensor'}]),'light').axes,[[8,3,128,128]])
 })
 
-test('拒绝错误类型、重复输入、非法填充和无效轴，保留超预算原始尺寸供表单提示',()=>{
+test('拒绝错误类型、重复输入、非法填充和无效轴，合法大输入保留原始尺寸',()=>{
   for(const inputs of [{other:[1]},[{name:'x'},{name:'x'}],{x:false},{x:{dtype:'int64'}},{x:{fill:'run'}},{x:[0,3,4,4]},{x:[1,3,4]},{x:{data:'path'}}])assert.throws(()=>plan({inputs}),Notice)
   const view=graph(), doc={inputs:{x:{shape:[8,3,1024,1024],dtype:'float32',fill:'ones'}}}
   const original=plan(doc,view)
-  assert.throws(()=>validateStudioInputs(view.nodes[0].signature,original.inputs,{}),/64 MiB/)
+  assert.deepEqual(validateStudioInputs(view.nodes[0].signature,original.inputs,{}).inputs[0].shape,[8,3,1024,1024])
   assert.deepEqual(plan(doc,view,'light').axes,[[1,3,32,32]])
 })

@@ -104,7 +104,7 @@ export function studioParameterRows(rows) {
 // Mirrors studio_probe._failure. Neither saved text nor event/definition
 // positions establish the cause or location of the escaping exception.
 const exceptionNames = new Set(`Exception RuntimeError ValueError TypeError IndexError KeyError AttributeError
-  AssertionError NotImplementedError ZeroDivisionError OverflowError MemoryError ImportError ModuleNotFoundError
+  AssertionError NotImplementedError ZeroDivisionError OverflowError MemoryError OutOfMemoryError ImportError ModuleNotFoundError
   FileNotFoundError OSError`.split(/\s+/))
 
 function cleanFailure(record) {
@@ -112,13 +112,14 @@ function cleanFailure(record) {
   if (record?.status !== 'failed' || !Array.isArray(record.events) || !record.events.length ||
       !isObject(failure) || failure.stage !== '前向采集' || !exceptionNames.has(failure.exception)) return null
   const {stage, exception, code, dimensions:d, source} = failure
-  if (!Array.isArray(d) || d.length > 13 || (code !== 'unknown' && exception !== 'RuntimeError')) return null
+  if (!Array.isArray(d) || d.length > 13 || (code !== 'unknown' && code !== 'memory' && exception !== 'RuntimeError')) return null
   for (const n of d) if (!(natural(n) && n <= 999999999) && !(code === 'reshape' && n === -1)) return null
   switch (code) {
     case 'matrix': if (d.length !== 4 || d[1] === d[2]) return null; break
     case 'channels': if (d.length !== 2 || d[0] === d[1]) return null; break
     case 'broadcast': if (d.length !== 3 || d[0] === d[1] || d[2] > 99) return null; break
     case 'reshape': if (d.length < 2 || d.at(-1) < 0 || d.filter(n => n === -1).length > 1) return null; break
+    case 'memory': if (d.length || !['MemoryError','OutOfMemoryError','RuntimeError'].includes(exception)) return null; break
     case 'unknown': if (d.length) return null; break
     default: return null
   }
@@ -138,6 +139,7 @@ export function studioFailureEvidence(record) {
   const {stage, exception, code, dimensions:d, source} = failure
   let reason = '未识别出可核实的尺寸冲突。'
   switch (code) {
+    case 'memory': reason = '内存不足，请释放内存后重新预检。'; break
     case 'matrix': reason = `矩阵乘法维度不匹配，左矩阵为 ${d[0]}×${d[1]}，右矩阵为 ${d[2]}×${d[3]}。`; break
     case 'channels': reason = `输入通道数不匹配，预期 ${d[0]}，实际 ${d[1]}。`; break
     case 'broadcast': reason = `张量在维度 ${d[2]} 上的尺寸不匹配，分别为 ${d[0]} 和 ${d[1]}。`; break
@@ -223,14 +225,18 @@ function verifiedComplexStatsGap(r) {
   return missing
 }
 
+const forwardMemoryError = '前向采集时内存不足，请释放内存后重新预检。'
+const outputMemoryWarning = '前向已返回，校验输出时内存不足。'
 // Both callers validate the record schema first. Only use fixed explanations
 // and numeric call IDs, never raw exceptions, warning text or model labels.
 export function studioMeasurementIssue(r, shapes) {
   const failed = r.events.find(e => e.kind === 'error')
   if (r.status === 'failed' || r.error || failed) {
+    if (cleanFailure(r)?.code === 'memory') return forwardMemoryError
     return failed ? `前向记录中调用 #${failed.callId} 异常结束。请在历史中核对该调用的输入。` :
       '前向执行失败，请核对模型入口和输入。'
   }
+  if (r.status === 'partial' && !r.outputDigest && r.warnings?.includes(outputMemoryWarning)) return outputMemoryWarning
   const root = r.events[0]
   if (root?.kind !== 'enter' || r.modules.find(m => m.id === root.moduleId)?.path !== '')
     return '未采集到模型入口的前向调用，请检查所选入口。'
@@ -282,8 +288,10 @@ export function redactRecord(record, {synthetic = false} = {}) {
     edges:cleanEdges(r.edges), graph:{status:r.graph.status, nodes:r.graph.nodes.map(n=>keep(n,'id op target')),
       edges:cleanEdges(r.graph.edges), ...(r.graph.reason ? {reason:'采集器报告追踪受限，详细原因见本地原始记录。'} : {})},
     warnings:complexGap ? ['前向已返回。复数张量保留实测形状，未计算实数统计量。'] :
+      synthetic && r.status === 'partial' && !r.outputDigest && r.warnings.includes(outputMemoryWarning) ? [outputMemoryWarning] :
       r.warnings.length ? [`采集器报告 ${r.warnings.length} 条限制，完整提示保留在本地原始记录。`] : [],
-    ...(r.error ? {error:['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].includes(r.failureStage)?
+    ...(r.error ? {error:failure?.code === 'memory' ? forwardMemoryError :
+      ['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].includes(r.failureStage)?
       `${r.failureStage}失败。请检查首个异常调用和它收到的输入。`:'本次运行发生错误，原始错误信息未共享。'} : {})
   }
 }

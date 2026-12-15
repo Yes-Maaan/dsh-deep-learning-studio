@@ -108,9 +108,19 @@ export function studioSmallShapes(ports,rows,bindingsText=''){
   return plans.map(plan=>plan?.map(({fixed,key})=>fixed??bound.get(key))??null)
 }
 
+function studioTensorBytes({shape,dtype}){
+  return shape.reduce((size,n)=>size*n,studioDtypes[dtype])
+}
 export function studioInputBytes(inputs){
-  return inputs.reduce((sum,item)=>item.kind==='tensor'?
-    sum+item.shape.reduce((size,n)=>size*n,studioDtypes[item.dtype]):sum,0)
+  const bytes=inputs.reduce((sum,item)=>item.kind==='tensor'?sum+studioTensorBytes(item):sum,0)
+  return Number.isSafeInteger(bytes)?bytes:null
+}
+export function studioInputSize(bytes){
+  if(bytes==null)return ''
+  const units=['字节','KiB','MiB','GiB','TiB','PiB']
+  let i=0
+  while(bytes>=1024&&i<units.length-1){bytes/=1024;i++}
+  return `${bytes.toLocaleString('zh-CN',{maximumFractionDigits:2})} ${units[i]}`
 }
 export function validateStudioInputs(signature,inputs,params){
   const entry=studioEntry(signature?.entry,params)
@@ -143,19 +153,15 @@ export function validateStudioInputs(signature,inputs,params){
     studioRequire(typeof dtype==='string' && Object.hasOwn(studioDtypes,dtype),`${name} 数据类型不支持`)
     studioRequire(!port.dtype || dtype===port.dtype || (!port.dtypeFixed && ((port.dtype==='float32' && dtype.includes('float')) || (port.dtype==='int64' && dtype==='int32'))),`${name} 数据类型与 ${port.dtype} 不符`)
     studioRequire(fill==='ones' || fill==='zeros' || (['randn','small'].includes(fill) && dtype.includes('float')),`${name} 填充方式不适用`)
-    let size=studioDtypes[dtype]
-    shape.forEach((n,j)=>{
-      studioBind(symbols,template?.[j],n,`${name} 第 ${j+1} 轴`)
-      size*=n
-      studioRequire(size+bytes<=64*1024*1024,'合成输入总计超过 64 MiB，请缩小尺寸')
-    })
+    shape.forEach((n,j)=>studioBind(symbols,template?.[j],n,`${name} 第 ${j+1} 轴`))
     for(const [axis,factor] of Object.entries(port.divisible || {})){
       studioRequire(/^(0|[1-9]\d*)$/.test(axis) && studioPositive(factor) && shape[axis]%factor===0,`${name} 第 ${Number(axis)+1} 轴须能被 ${factor} 整除`)
     }
     for(const [axis,bound] of Object.entries(port.minimum || {})){
       studioRequire(/^(0|[1-9]\d*)$/.test(axis) && studioPositive(bound) && shape[axis]>=bound,`${name} 第 ${Number(axis)+1} 轴至少为 ${bound}`)
     }
-    bytes+=size
+    bytes+=studioTensorBytes(item)
+    studioRequire(Number.isSafeInteger(bytes),'无法精确计算合成输入字节数，请核对各轴尺寸')
     return {name,kind,shape:[...shape],dtype,fill}
   })
   studioRequire(bytes>0,'请至少提供一个张量输入')

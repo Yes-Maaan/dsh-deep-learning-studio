@@ -28,6 +28,8 @@ _EXCEPTIONS = (RuntimeError, ValueError, TypeError, IndexError, KeyError, Attrib
 
 
 def _exception_name(exc):
+    if type(exc) is getattr(torch, 'OutOfMemoryError', None):
+        return 'OutOfMemoryError'
     return next((kind.__name__ for kind in _EXCEPTIONS if type(exc) is kind), 'Exception')
 
 
@@ -43,8 +45,21 @@ _CONFLICTS = (
 )
 
 
+def is_memory_error(exc):
+    if type(exc) is MemoryError or type(exc) is getattr(torch, 'OutOfMemoryError', None):
+        return True
+    if type(exc) is not RuntimeError or len(exc.args) != 1 or type(exc.args[0]) is not str or len(exc.args[0]) > 1024:
+        return False
+    return bool(re.search(r"DefaultCPUAllocator: (?:not enough memory|can't allocate memory): "
+                          r"you tried to allocate [0-9]{1,20} bytes\.(?: Error code 12 \(Cannot allocate memory\))?\Z",
+                          exc.args[0]))
+
+
 def _failure(exc):
     result = dict(stage='前向采集', exception=_exception_name(exc), code='unknown', dimensions=[])
+    if is_memory_error(exc):
+        result['code'] = 'memory'
+        return result
     if type(exc) is RuntimeError and len(exc.args) == 1 and type(exc.args[0]) is str and len(exc.args[0]) <= 512:
         for code, pattern in _CONFLICTS:
             match = re.fullmatch(pattern, exc.args[0])
@@ -558,6 +573,8 @@ def observe(model, args, kwargs, options, root, *, synthetic=False, debug=None, 
         name = _exception_name(exc) if synthetic else type(exc).__name__
         data.update(status='failed', error=str(exc) if isinstance(exc, _Limit)
                     else f'模型诊断失败（{name}）')
+        if synthetic and is_memory_error(exc):
+            data['error'] = '前向采集失败 · 内存不足'
         if synthetic and data['events'] and not isinstance(exc, _Limit):
             data['failure'] = _failure(exc)
             if failure_frames is not None:

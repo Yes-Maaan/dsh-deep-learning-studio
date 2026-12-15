@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {realpath} from 'node:fs/promises'
-import {redactRecord, studioFailureEvidence, validateRecord} from '../plugin/core/records.js'
+import {redactRecord, studioFailureEvidence, studioMeasurementIssue, validateRecord} from '../plugin/core/records.js'
 import {launchSynthetic} from '../plugin/host/process.js'
 import {Notice} from '../plugin/host/storage.js'
 
@@ -35,8 +35,23 @@ test('root failure survives synthetic redaction and is reconstructed from codes 
   }
 })
 
+test('内存分配失败保留固定说明，输出校验失败与模型失败分开',()=>{
+  for(const exception of ['MemoryError','OutOfMemoryError','RuntimeError']){
+    const clean=redactRecord(fixture({code:'memory',exception,dimensions:[]}),synthetic)
+    assert.match(studioFailureEvidence(clean).reason,/内存不足/)
+    assert.match(studioMeasurementIssue(clean),/内存不足/)
+    assert.equal(clean.error,studioMeasurementIssue(clean))
+    assert.doesNotMatch(JSON.stringify(clean),/private/)
+  }
+  const warning='前向已返回，校验输出时内存不足。'
+  const record={...fixture(),status:'partial',error:null,warnings:[warning,'private'],events:[]}
+  assert.equal(studioMeasurementIssue(redactRecord(record,synthetic)),warning)
+  assert.doesNotMatch(JSON.stringify(redactRecord(record,synthetic)),/private/)
+})
+
 test('reject invalid failure fields and recheck after serialization', () => {
   for (const changes of [{stage:'private'}, {code:'__proto__'}, {exception:'private'}, {exception:'TypeError'},
+    {code:'memory',dimensions:[1]}, {code:'memory',dimensions:[],exception:'TypeError'},
     {dimensions:[2,3,4,'private']}, {dimensions:[2,3,4,5,6]}, {dimensions:[2,3,4,-1]}, {dimensions:[2,3,4,1e9]},
     {dimensions:[2,3,4,1.5]}, {code:'reshape',dimensions:[-1,-1,5]}, {code:'unknown',dimensions:[1]}]) {
     const record = fixture(changes)
@@ -80,6 +95,8 @@ test('synthetic launch and construction failures with no events give fixed notic
   for (const stage of ['构建模型','构建输入','加载 PyTorch 与采集模块','前向采集']) {
     value = {...preview,status:'failed',events:[],error:`${stage}失败 · private`}
     await assert.rejects(run(prior), e=>e instanceof Notice && e.message.startsWith(stage) && !e.message.includes('private'))
+    value.error=`${stage}失败 · 内存不足`
+    await assert.rejects(run(prior), e=>e instanceof Notice && e.message.startsWith(stage) && e.message.includes('内存不足'))
   }
   value = null
   await assert.rejects(run(prior), e=>e instanceof Notice && e.message.startsWith('前向进程启动失败') && !e.message.includes('private'))

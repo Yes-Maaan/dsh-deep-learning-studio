@@ -65,7 +65,7 @@ test('保留手工及会话输入并向其他端口传播，共享维冲突时�
   assert.equal(resolve(inputs,filled)[0].fill,'ones')
 })
 
-test('未确认的秩、轴、类型与待填参数不能预检，固定轴不因超预算自动缩小',()=>{
+test('未确认的秩、轴、类型与待填参数不能预检，大尺寸固定轴原样保留',()=>{
   assert.throws(()=>resolve([{name:'x',kind:'unknown'}]),/确认/)
   assert.throws(()=>resolve([tensor('x',undefined,{example:[4,12]})]),/确认/)
   const unknownRank=[tensor('x',undefined)]
@@ -74,7 +74,7 @@ test('未确认的秩、轴、类型与待填参数不能预检，固定轴不�
   assert.throws(()=>resolve([tensor('x',['B'],{dtype:undefined,recommendedDtype:'bool'})]),/数据类型建议/)
   assert.throws(()=>resolve([tensor('x',['B']),{kind:'bool',name:'flag'}]),/布尔值/)
   assert.throws(()=>resolve([tensor('x',['B']),{kind:'scalar',name:'count'}]),/count/)
-  assert.throws(()=>resolve([tensor('x',[3,4096,4096])]),/64 MiB/)
+  assert.deepEqual(resolve([tensor('x',[3,4096,4096])])[0].shape,[3,4096,4096])
   assert.throws(()=>resolve([tensor('x',[3,23],{divisible:{1:4}})]),/整除/)
   const inputs=[tensor('x',['B',4])]
   assert.throws(()=>resolveStudioDraft({entry:{...entry,required:['depth']},inputs},studioSmallRows(inputs,studioForwardRows(inputs)),'',{depth:''}),/depth/)

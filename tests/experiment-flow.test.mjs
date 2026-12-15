@@ -6,13 +6,13 @@ import {fileURLToPath} from 'node:url'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {apply} from '../plugin/host/index.js'
-import {hash} from '../plugin/host/storage.js'
+import {hash,load} from '../plugin/host/storage.js'
 import {env,gitExecutable,memoryStorage} from './project-fixture.mjs'
 import {experimentSettings,experimentTarget} from '../plugin/host/experiment-settings.js'
 import {parseExperiment} from '../plugin/host/experiment-parser.js'
 import {checkExperimentForm} from '../plugin/host/experiment-forward.js'
 import {studioExperimentSettings} from '../client/experiment-client.mjs'
-import {resolveStudioDraft} from '../plugin/core/input-spec.js'
+import {resolveStudioDraft,studioInputBytes} from '../plugin/core/input-spec.js'
 
 const python=process.env.DLSTUDIO_DEBUG_PYTHON
 const source=`from torch import nn
@@ -84,7 +84,7 @@ test('自带的两种实验配置与真实静态入口和客户端表单一致�
 
 // Only the temporary repository and its toy model are run. The adapter counts
 // real Python --run launches, including any accidental launch during reuse.
-async function fixture(t,{mapped=false}={}){
+async function fixture(t,{mapped=false,modelSource=source,firstConfig=config(5)}={}){
   const temp=await realpath(tmpdir()),root=await mkdtemp(path.join(temp,'studio-experiment-'))
   let command,dispose,runs=0,beforeRun
   t.after(async()=>{
@@ -100,13 +100,13 @@ async function fixture(t,{mapped=false}={}){
   const local=path.join(root,'.local','诊断')
   const setEnvCount=count=>writeFile(path.join(local,'工作台前向.json'),mapping(count))
   await mkdir(path.join(root,'configs'))
-  await writeFile(path.join(root,'sample.py'),mapped?presetSource:source)
+  await writeFile(path.join(root,'sample.py'),mapped?presetSource:modelSource)
   if(mapped){
     await writeFile(path.join(root,fast),training)
     await mkdir(local,{recursive:true})
     await setEnvCount(7)
   }else{
-    await setWidth(5)
+    await writeFile(path.join(root,a),firstConfig)
     await writeFile(path.join(root,b),config(7))
   }
   git('init','-q','-b','main')
@@ -206,12 +206,68 @@ async function fixture(t,{mapped=false}={}){
       assert.ok((await send('quickArm',{ticket,requestId,trustPartial:false})).armed)
       return {ticket,requestId,mode:'ai-first',displayId:''}
     }
-    return {send,plan,arm,draw,tool,async checkOriginal(){
+    return {send,plan,arm,draw,tool,graph,async checkOriginal(){
       assert.deepEqual((await inspect(original)).nodes[0].signature,signature)
     }}
   }
-  return {client,head,setWidth,setEnvCount,get runs(){return runs},intercept(fn){beforeRun=fn}}
+  return {client,head,root,setWidth,setEnvCount,get runs(){return runs},intercept(fn){beforeRun=fn}}
 }
+
+test('768×768 四路原尺寸实验只运行一次，261 MiB 输入和转置大输出可核验、绘图及跨会话复用',{skip:!python,timeout:120000},async t=>{
+  const modelSource=`from torch import nn, Tensor
+class Weather(nn.Module):
+    def __init__(self, n_env):
+        super().__init__()
+        self.n_env = n_env
+        self.called = False
+    def forward(self, history: Tensor, environment: Tensor, land: Tensor, clock: Tensor, grid=None, auxiliary=None):
+        assert not self.called and grid is None and auxiliary is None
+        self.called = True
+        assert self.n_env == 30 and environment.shape == (1,3,self.n_env,768,768)
+        assert history.shape == (1,3,3,768,768) and land.shape == (1,17,768,768) and clock.shape == (1,4)
+        return environment.transpose(1,2)
+`
+  const shapes={history:[1,3,3,768,768],environment:[1,3,30,768,768],land:[1,17,768,768],clock:[1,4]}
+  const inputs=Object.fromEntries(Object.entries(shapes).map(([name,shape])=>[name,{shape,dtype:'float32',fill:'small'}]))
+  const firstConfig=JSON.stringify({model:{file:'sample.py',class:'Weather',params:{n_env:30}},inputs:{...inputs,grid:null,auxiliary:null}})
+  const repo=await fixture(t,{modelSource,firstConfig})
+  const axes=[...Object.values(shapes),null,null]
+  // Each session has its own graph revision, including when the Git head matches.
+  async function settingsFor({send,graph}){
+    const signature=graph.nodes[0].signature
+    const plan=await send('experimentPlan',{model:graph.id,file:a,head:repo.head,mode:'original'})
+    const form=studioExperimentSettings(signature,plan,python)
+    const spec=resolveStudioDraft(signature,form.rows,form.bindings,form.params)
+    assert.deepEqual(spec.inputs.map(item=>item.shape??null),axes)
+    assert.equal(studioInputBytes(spec.inputs),273678352)
+    return {model:graph.id,revision:graph.revision,experiment:plan.experiment,inputs:spec.inputs,params:spec.params}
+  }
+  const writer=await repo.client('writer','workspace-write')
+  const {send,tool}=writer,settings=await settingsFor(writer)
+  assert.equal((await send('experimentMatch',settings)).row,null)
+  const {ticket,summary}=await send('quickPreview',{...settings,python:await realpath(python)})
+  assert.match(summary,/261 MiB（273,678,352 字节）/)
+  assert.doesNotMatch(summary,/64 MiB/)
+  assert.equal(repo.runs,0)
+  const requestId='6'.repeat(32)
+  const run=await send('quickRun',{ticket,requestId,trustPartial:false})
+  assert.equal(run.status,'completed')
+  assert.equal(run.persistent,true,run.measurementNotice)
+  const {record}=await load({root:repo.root,scope:run.scope,guard(){}},run)
+  for(const digest of [record.inputDigest,record.outputDigest])assert.match(digest,/^[a-f0-9]{64}$/)
+  assert.deepEqual(record.events.map(e=>e.kind),['enter','exit'])
+  const {measurement}=JSON.parse(await tool({action:'inspect',compact:true,measurementId:requestId}))
+  assert.deepEqual(measurement.shapes,axes)
+  assert.deepEqual(measurement.calls[0].outputs,[[1,30,3,768,768]])
+  assert.equal(JSON.parse(await tool({action:'display',requestId,measured:true,shapes:axes})).displayed,true)
+  const reader=await repo.client('reader','read-only')
+  const current=await settingsFor(reader)
+  const {row}=await reader.send('experimentMatch',current)
+  assert.equal(row.runId,run.runId)
+  const used=await reader.send('measurementUse',{...current,runId:row.runId,legacy:false,requestId:'7'.repeat(32)})
+  assert.equal(used.sha256,run.sha256)
+  assert.equal(repo.runs,1)
+})
 
 test('正式配置定位本机派生预设，静态签名、实际前向与复用一致，映射变化使旧依据失效',{skip:!python,timeout:120000},async t=>{
   const repo=await fixture(t,{mapped:true})

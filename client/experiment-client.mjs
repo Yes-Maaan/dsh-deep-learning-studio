@@ -200,7 +200,7 @@ export function createExperimentPicker(React,api){
       item&&(item.experimentId||item.armId||item.profile||item.mapped)&&h('div',{className:'dls-run-evidence'},studioExperimentSource(h,t,item,file)),
       item?.reason&&h('span',{role:'alert'},item.reason),
       h('div',{className:'dls-method-footer'},...['original','light'].map(value=>button(value==='original'?'实验原始尺寸':'轻量验证',()=>{clear();scale(value)},{key:value,'aria-pressed':mode===value})),
-        h('span',null,t('仅压缩允许变化的批量与空间轴。'))),
+        h('span',null,t(mode==='original'?'保持配置指定的输入尺寸。':'仅缩小允许变化的批量与空间轴。'))),
       choices&&h('span',{role:'status'},t('配置未唯一指定模型，请选择本次实验入口。')),
       choices&&h('select',{value:selected,disabled,'aria-label':t('选择本次实验入口'),onChange:e=>choose(e.target.value)},
         h('option',{value:''},t('请选择模型和预设')),

@@ -221,6 +221,30 @@ class RunnerTest(unittest.TestCase):
         error = self.cli(run=True, fail=True)
         self.assertIn('受限加载权重', error['error'])
 
+    def test_chunked_digest_matches_original_bytes_for_logical_views(self):
+        import torch
+        matrix = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
+        views = [matrix, matrix.transpose(0, 3), matrix[:, :, :, ::2], matrix[:1].expand(3, -1, -1, -1),
+                 torch.arange(18, dtype=torch.float32)[::2],  # Last chunk has a single strided element.
+                 matrix.to(torch.bfloat16).transpose(2, 3), matrix.to(torch.complex64).conj(),
+                 torch.tensor(4.), matrix[:0]]
+        if hasattr(matrix, '_neg_view'):
+            views.append(matrix._neg_view())
+        for tensor in views:
+            with self.subTest(shape=tensor.shape, dtype=tensor.dtype), patch.object(runner, 'DIGEST_CHUNK', 32):
+                expected = hashlib.sha256(runner.encode(['tensor', str(tensor.dtype), list(tensor.shape)]))
+                data = tensor.detach().resolve_conj().resolve_neg().contiguous().reshape(-1)
+                if data.numel():
+                    expected.update(data.view(torch.uint8).numpy())
+                self.assertEqual(runner.tensor_digest(tensor, synthetic=True), expected.hexdigest())
+        with patch.object(runner, 'MAX_INPUT', 8):
+            with self.assertRaises(runner.Invalid):
+                runner.tensor_digest(matrix)
+            with self.assertRaises(runner.Invalid):
+                runner.tensor_digest('long-metadata', synthetic=True)
+            self.assertNotEqual(runner.tensor_digest(matrix, synthetic=True),
+                                runner.tensor_digest(matrix.flip(-1), synthetic=True))
+
     def test_optional_state_digest_respects_custom_export_and_size(self):
         import torch
         calls = []

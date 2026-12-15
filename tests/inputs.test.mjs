@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {validateStudioInputs,resolveStudioDraft,studioDtypes} from '../plugin/core/input-spec.js'
+import {validateStudioInputs,resolveStudioDraft,studioDtypes,studioInputBytes,studioInputSize} from '../plugin/core/input-spec.js'
 import {studioForwardRows,studioForwardGate,studioForwardEdit,studioForwardSummary} from '../client/forward.mjs'
 
 const entry={file:'src/model.py',name:'Swin',kind:'class',line:3}
@@ -77,16 +77,26 @@ test('未知输入需用户补全，布尔、标量和可选值拒绝隐式转�
   assert.throws(()=>check([{name:'x',kind:'none',value:null}]),/None/)
 })
 
-test('秩、正整数与按 dtype 汇总的 64 MiB 边界',()=>{
+test('不同 dtype 在旧上限两侧精确计量，整数溢出和非法形状仍拒绝',()=>{
   const signature={entry,inputs:[{name:'x',kind:'tensor'},{name:'y',kind:'tensor'}]}
   const second=tensor('y',[1024,4096],'float64')
   for(const [dtype,width] of Object.entries(studioDtypes)){
     const n=32*1024*1024/width
-    assert.doesNotThrow(()=>check([tensor('x',[n],dtype),second],signature))
-    assert.throws(()=>check([tensor('x',[n+1],dtype),second],signature),/64 MiB/)
+    for(const delta of [-1,0,1]){
+      const spec=check([tensor('x',[n+delta],dtype),second],signature)
+      assert.equal(studioInputBytes(spec.inputs),64*1024*1024+width*delta)
+    }
   }
   for(const shape of [[],Array(17).fill(1),Array(2),[0],[-1],[true],['1'],[1.1],[Infinity],[Number.MAX_SAFE_INTEGER]])
     assert.throws(()=>check([tensor('x',shape),second],signature))
+  for(const values of [[tensor('x',[2**28,2**26]),second],[tensor('x',[Number.MAX_SAFE_INTEGER],'bool'),second]]){
+    assert.throws(()=>check(values,signature),/精确计算/)
+    assert.equal(studioInputBytes(values),null)
+  }
+  assert.equal(studioInputSize(null),'')
+  assert.equal(studioInputSize(16),'16 字节')
+  assert.equal(studioInputSize(273678352),'261 MiB')
+  assert.equal(studioInputSize(3*2**29),'1.5 GiB')
 })
 
 test('部分保护必须有本次授权、明确可信选择与有效票',()=>{

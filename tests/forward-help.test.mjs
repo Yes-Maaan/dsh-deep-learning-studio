@@ -64,6 +64,18 @@ test('已核验的冲突在卡片直接提示算子约束，不把中间层当�
   }
 })
 
+test('内存不足只按已确认的异常证据提示，不把进程中断猜为内存不足',()=>{
+  const record=sample()
+  Object.assign(record.failure,{code:'memory',dimensions:[]})
+  const message='构建输入失败。内存不足，请释放内存后重新预检。'
+  for(const info of [{record},{message}]){
+    const report=studioFailureReport(graph,info)
+    assert.match(report.detail,/内存不足/)
+    assert.doesNotMatch(report.text,/secret|private/)
+  }
+  assert.doesNotMatch(studioFailureReport(graph,{message:'进程中断'}).text,/内存不足/)
+})
+
 test('显式抛错时保留异常行和实测形状，不推测哪个构造参数填错',()=>{
   const record=sample()
   record.events.splice(1,2)

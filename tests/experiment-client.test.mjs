@@ -202,7 +202,11 @@ test('真实表单保留原尺寸、布尔值、数值零及可选分支，按�
   assert.equal(studioExperimentCost(form.rows),studioInputBytes(resolved.inputs))
   const large={...form,rows:studioForwardEdit(signature.inputs,form.rows,0,{shape:'[400,3,256,128]'})}
   assert.ok(studioExperimentCost(large.rows)>64*1024*1024)
-  assert.throws(()=>resolve(large),/冲突|64 MiB/)
+  assert.throws(()=>resolve(large),/共享维/)
+  large.rows=studioForwardEdit(signature.inputs,large.rows,1,{shape:'[400,256,128]'})
+  assert.equal(studioInputBytes(resolve(large).inputs),400*256*128*7)
+  large.rows=studioForwardEdit(signature.inputs,large.rows,0,{shape:'[400,3,1073741824,1073741824]'})
+  assert.equal(studioExperimentCost(large.rows),null)
   assert.equal(form.rows[0].shape,'[4, 3, 256, 128]')
   assert.match(studioExperimentLabel(experiment),/a{10} · configs\/private\/project.yaml · 实验原始尺寸/)
 })

@@ -21,7 +21,9 @@ import uuid
 
 MIB = 1 << 20
 MAX_RECORD = 32 * MIB
-MAX_INPUT = 64 * MIB
+MAX_INPUT = 64 * MIB  # Ordinary config diagnostics, metadata and optional state evidence only.
+MAX_SAFE_INTEGER = 2**53 - 1  # The host exchanges exact JSON numbers.
+DIGEST_CHUNK = 4 * MIB
 MAX_SOURCE = 2 * MIB
 MAX_WEIGHTS = 256 * MIB
 DEFAULTS = dict(maxCalls=10000, maxBytes=MAX_RECORD, maxElements=65536,
@@ -125,12 +127,15 @@ def check_tensors(tensors, *, synthetic=False):
         shape, dtype, fill = item['shape'], item['dtype'], item['fill']
         check(type(shape) is list and len(shape) <= 16, '张量维度超限')
         for size in shape:
-            integer(size, 0, MAX_INPUT, 'shape')
+            integer(size, 1 if synthetic else 0, MAX_SAFE_INTEGER if synthetic else MAX_INPUT, 'shape')
         check(type(dtype) is str and dtype in DTYPES, '不支持的输入类型')
         check(fill in ('zeros', 'ones') or ('float' in dtype and (fill == 'randn' or (synthetic and fill == 'small'))),
               '不支持的填充方式')
         total += math.prod(max(size, 1) for size in shape) * DTYPES[dtype]
-        check(total <= MAX_INPUT, '构造输入超过 64 MiB')
+        if synthetic:
+            check(total <= MAX_SAFE_INTEGER, '无法精确计算合成输入字节数，请核对各轴尺寸')
+        else:
+            check(total <= MAX_INPUT, '构造输入超过 64 MiB')
         if 'name' in item:
             name = item['name']
             check(type(name) is str and name.isidentifier() and name not in names, '命名参数非法或重复')
@@ -187,7 +192,30 @@ def prepare(project, config):
     return preview, root, sources, weights, spec.get('config', {})
 
 
-def tensor_digest(value):
+def _hash_tensor(result, tensor, torch):
+    """Stream logical row-major bytes, bounding copies for strided or lazy views."""
+    if not tensor.numel():
+        return
+    direct = tensor.is_contiguous() and not tensor.is_conj() and not tensor.is_neg()
+    if direct or tensor.numel() * tensor.element_size() <= DIGEST_CHUNK:
+        data = tensor.resolve_conj().resolve_neg().contiguous().reshape(-1)
+        # PyTorch considers a one-element strided tail contiguous, but its
+        # byte reinterpretation still requires unit stride.
+        if data.stride(0) != 1:
+            data = data.reshape(()).reshape(1)
+        result.update(data.view(torch.uint8).numpy())
+        return
+    # Split on the first non-singleton axis. A single row may itself be too
+    # large, so descend into that row before materializing any contiguous data.
+    axis = next(i for i, n in enumerate(tensor.shape) if n > 1)
+    row_bytes = tensor.numel() // tensor.size(axis) * tensor.element_size()
+    rows = max(1, DIGEST_CHUNK // row_bytes)
+    for start in range(0, tensor.size(axis), rows):
+        block = tensor.narrow(axis, start, min(rows, tensor.size(axis) - start))
+        _hash_tensor(result, block, torch)
+
+
+def tensor_digest(value, *, synthetic=False):
     """Hash typed nested content in iteration order before any in-place updates."""
     import torch
     result = hashlib.sha256()
@@ -200,12 +228,11 @@ def tensor_digest(value):
         if isinstance(obj, torch.Tensor):
             check(obj.device.type == 'cpu' and obj.layout == torch.strided and not obj.is_quantized,
                   '摘要仅支持 CPU 稠密非量化张量')
-            remaining -= obj.numel() * obj.element_size()
-            check(remaining >= 0, '输入输出张量超过 64 MiB')
+            if not synthetic:
+                remaining -= obj.numel() * obj.element_size()
+                check(remaining >= 0, '输入输出张量超过 64 MiB')
             result.update(encode(['tensor', str(obj.dtype), list(obj.shape)]))
-            data = obj.detach().resolve_conj().resolve_neg().contiguous().reshape(-1)
-            if data.numel():
-                result.update(data.view(torch.uint8).numpy())
+            _hash_tensor(result, obj.detach(), torch)
         elif isinstance(obj, (tuple, list, dict)):
             result.update(encode([type(obj).__name__, len(obj)]))
             for key in obj:
@@ -308,6 +335,7 @@ def run(preview, root, sources, weights, config, quick=None, *, debug=None):
                   graph=dict(status='skipped', nodes=[], edges=[]), warnings=list(preview['warnings']),
                   environment=dict(python=sys.version.split()[0], platform=sys.platform, device='cpu'))
     stage = '加载 PyTorch 与采集模块'
+    probe = None
     record['source']['stateDigest'] = None
     try:
         library = Path(sys.prefix) / 'Library' / 'bin'
@@ -371,7 +399,7 @@ def run(preview, root, sources, weights, config, quick=None, *, debug=None):
             args, kwargs = quick.inputs(torch, model, preview['input']['inputs'], check)
         else:
             args, kwargs = build_input(torch, preview['input'], factory)
-        record['inputDigest'] = tensor_digest((args, kwargs))
+        record['inputDigest'] = tensor_digest((args, kwargs), synthetic=quick is not None)
         stage = '前向采集'
         record['mode'] = dict(trainingBefore=model.training, evaluation=True, gradEnabled=False)
         failure_frames = []
@@ -384,10 +412,15 @@ def run(preview, root, sources, weights, config, quick=None, *, debug=None):
                 record[key] = evidence[key]
         if record['status'] != 'failed':
             try:
-                record['outputDigest'] = tensor_digest(output)
-            except (Invalid, ValueError, RuntimeError):
+                record['outputDigest'] = tensor_digest(output, synthetic=quick is not None)
+            except (ValueError, RuntimeError, MemoryError) as exc:
                 record['status'] = 'partial'
-                record['warnings'].append('输出类型或大小不支持完整校验。')
+                if quick is not None and probe.is_memory_error(exc):
+                    record['warnings'].append('前向已返回，校验输出时内存不足。')
+                else:
+                    if isinstance(exc, MemoryError):
+                        raise
+                    record['warnings'].append('输出类型或大小不支持完整校验。')
             if options['trace']:
                 try:
                     reset_seed()
@@ -418,6 +451,9 @@ def run(preview, root, sources, weights, config, quick=None, *, debug=None):
         record.update(status='failed', error=stage + '失败 · 缺少依赖 ' + detail)
     except (Exception, SystemExit) as exc:
         detail = '' if quick is not None else ' · ' + str(exc if isinstance(exc, Invalid) else type(exc).__name__)
+        if quick is not None and (type(exc) is MemoryError or
+                                  (hasattr(probe, 'is_memory_error') and probe.is_memory_error(exc))):
+            detail = ' · 内存不足'
         record.update(status='failed', error=stage + '失败' + detail)
     record['elapsedMs'] = round((time.monotonic() - started) * 1000)
     return record

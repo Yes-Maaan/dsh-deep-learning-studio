@@ -1,4 +1,4 @@
-import { studioDtypes, studioPortKind, studioPortShape, resolveStudioDraft, studioSmallShapes, studioInputBytes } from '../plugin/core/input-spec.js'
+import { studioDtypes, studioPortKind, studioPortShape, resolveStudioDraft, studioSmallShapes, studioInputBytes, studioInputSize } from '../plugin/core/input-spec.js'
 import { studioStepAvailability, studioDebugActions } from './debug.mjs'
 import { studioComplexGap, studioMeasuredRound } from './analysis.mjs'
 import { studioExperimentContext, studioExperimentLabel, studioExperimentCost, studioExperimentHold, useStudioExperimentMatch } from './experiment-client.mjs'
@@ -695,7 +695,7 @@ export function createForward(React,api){
     const summary=rows.map((row,i)=>h('code',{key:row.name},row.kind==='none'?`${row.name} = None`:
       studioForwardSummary(ports[i],row,resolved.inputs?.[i]?.shape,t),row.kind==='tensor' && ` · ${{small:'0.01～0.1',randn:'标准正态',zeros:'全零',ones:'全一'}[row.fill]}`))
     const cost=inputShapes?studioInputBytes(resolved.inputs):experiment?studioExperimentCost(rows):null
-    const estimate=cost==null?'':`${cost.toLocaleString()} ${t('字节')}`
+    const estimate=studioInputSize(cost)
     const missing=launch.message&&t(launch.message)
     const step=studioForwardStatus({preview,missing,field:launch.field,pending,error,permit,debugging,early,locked:debug?.locked})
     const required=[],options=[]
@@ -769,8 +769,7 @@ export function createForward(React,api){
           match.error&&button('重新匹配',match.retry,{disabled:repairBusy}),
           match.row&&button('主动重测',match.retest,{disabled:repairBusy}),
           match.row&&button('复用并准备草稿',()=>onExperimentUse(match.row),{disabled:repairBusy,className:'dls-primary'}))),
-       !checking&&!hold&&!(ai&&experiment&&cost>64*1024*1024)&&decision,
-       cost>64*1024*1024&&h('p',{role:'alert',className:'dls-field-error'},t(ai&&experiment?.mode==='original'?'合成输入超过 64 MiB，无法运行。请在上方切换到轻量验证，保留当前入口与预设。':'合成输入超过 64 MiB，无法运行。请核对配置或减小输入尺寸。')),
+       !checking&&!hold&&decision,
       h('div',{className:'dls-forward-body'},
         debugging&&h('div',{className:'dls-forward-setup'},
           h('strong',null,t(debug.stopOnEntry?'从入口单步':'运行到断点')),
@@ -792,7 +791,7 @@ export function createForward(React,api){
             !small && !experiment && button('建议小尺寸输入',()=>{adopt(false);change(setSmall,true)}),
             small&&h('p',null,t('批次优先取 1，序列参考 8，空间轴参考 32。请核对固定轴、整除要求和掩码。')),
             small&&!ai&&!checking&&!adopted&&!resolved.error&&button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)}))),
-        note(t('CPU 单线程 · 种子 17 · 仅合成输入限 64 MiB，不含模型内存')))),
+        note(t('CPU 单线程 · 种子 17 · 估算仅含输入，模型参数和中间张量另占内存。')))),
       review&&!step.manual&&visible&&modelPane&&h(ForwardReview,{state:step,preview,project:workspace,graph,entry,path:path.trim(),summary,estimate,
         early,ai,debugging,experimentLabel:experiment&&studioExperimentLabel(experiment),settings:plan?.summary,effective:plan?.effective,
         debugHint:executionHint,onDismiss:dismissReview,onRecheck:recheck,onApprove:approve,onSourceOnly:sourceOnly}))

@@ -37,6 +37,7 @@ function failureWithoutRecord(phase,message,blocked){
   if(blocked==='blocked')return ['未取得运行许可','模型尚未执行，请核对当前会话、工作台版本和入口。']
   if(/^前向(?:预检)?进程启动失败/.test(message))return ['进程未启动','请检查解释器和运行环境。']
   const stage=['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].find(s=>message?.startsWith(`${s}失败`))
+  if(stage&&message===`${stage}失败。内存不足，请释放内存后重新预检。`)return [`${stage}失败`,'内存不足，请释放内存后重新预检。']
   if(stage)return [`${stage}失败`,'未获得可核验的调用记录，请核对本阶段依赖和输入。']
   if(/只读沙箱|完整的只读保护|权限已变化|当前会话只读/.test(message))return ['执行条件受限','请核对当前会话权限和宿主沙箱。']
   if(/源码.*变化|入口或预设与源文件不匹配|模型已变化/.test(message))return ['源码版本已变化','请重新加载原入口并核对输入。']
