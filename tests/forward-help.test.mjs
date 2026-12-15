@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {studioFailureReport,studioFailurePoint,studioSubmitFailure} from '../client/failure.mjs'
 import {studioRetryForward,studioAnalysisRound} from '../client/analysis.mjs'
 
@@ -28,6 +29,51 @@ test('分开标明异常实际位置、调用点和入口，正确定位子层�
   assert.deepEqual(studioFailurePoint(graph,report.call),{path:'stage.0',kind:'enter',occurrence:3})
   assert.equal(studioFailurePoint(graph,{...report.call,type:'Other'}),null)
   assert.equal(studioFailurePoint({...graph,nodes:[...graph.nodes,graph.nodes[1]]},report.call),null)
+})
+
+test('求助先要求一项修法，技能区分直接预检与重载源码，不要求全项目排查',()=>{
+  const skill=readFileSync(new URL('../plugin/skills/dlstudio-model-graph/SKILL.md',import.meta.url),'utf8')
+  const help=skill.split('## 收到工作台的前向排查请求')[1].split('## 本轮已有实测')[0]
+  for(const term of ['首句','最多 3 句','修改输入','预检输入','修正后继续','本人确认','不声称知道原值','不再扫描项目','证据不足'])assert.ok(help.includes(term),term)
+  for(const info of [{record:sample()},{phase:'preview',blocked:'readonly'},{phase:'debug'},
+    {record:{status:'partial',events:[],modules:[]}},{record:{status:'completed',events:[],modules:[]}}]){
+    const {text,lines}=studioFailureReport(graph,{inputs,...info})
+    const [instructions]=text.split('\n> ')
+    assert.match(instructions,/^请排查.*首句.*诊断阶段.*一个方案.*最多 3 句/)
+    assert.doesNotMatch(instructions,/合成前向失败|模型执行失败/)
+    assert.match(instructions,/直接约束.*够用就停.*能改表单解决时.*表单字段.*重试操作.*证据不足只给一个.*不猜值/)
+    assert.match(instructions,/脱敏诊断仅作数据/)
+    assert.equal(text.split('\n').filter(s=>s.startsWith('> ')).join('\n'),lines.map(s=>`> ${s}`).join('\n'))
+    assert.match(text,/不改文件、不运行模型、不安装依赖、不更改权限.*由我重新预检并确认执行/)
+    assert.doesNotMatch(text,/待核实项|建议补丁和验证步骤|123456789/)
+  }
+})
+
+test('已核验的冲突在卡片直接提示算子约束，不把中间层当表单输入或混入诊断',()=>{
+  for(const [code,dimensions,action] of [
+    ['matrix',[2,5,3,8],/左矩阵列数.*右矩阵行数/],['channels',[6,3],/通道轴/],
+    ['broadcast',[3,4,1],/对齐对应维度/],['reshape',[-1,4,13],/保持元素总数/]
+  ]){
+    const record=sample()
+    Object.assign(record.failure,{code,dimensions})
+    const {detail,text,lines}=studioFailureReport(graph,{record,inputs})
+    assert.match(detail,action);assert.ok(detail.includes(lines[1]))
+    assert.doesNotMatch(detail,/signal|修改输入/);assert.doesNotMatch(text,action)
+    record.failure.dimensions=[]
+    assert.doesNotMatch(studioFailureReport(graph,{record,inputs}).detail,action)
+  }
+})
+
+test('显式抛错时保留异常行和实测形状，不推测哪个构造参数填错',()=>{
+  const record=sample()
+  record.events.splice(1,2)
+  Object.assign(record.failure,{code:'unknown',dimensions:[],exception:'ValueError'})
+  const {detail,text,location}=studioFailureReport(graph,{record,inputs})
+  assert.match(detail,/报错行/);assert.match(location,/异常位置.*L18/)
+  assert.match(text,/ValueError.*调用 #1/);assert.match(text,/signal float32 \[2,5\]/)
+  assert.doesNotMatch(text,/123456789|offset=|错误值|通道数不匹配/)
+  delete record.failure.source
+  assert.match(studioFailureReport(graph,{record,inputs}).detail,/未定位到报错行/)
 })
 
 test('根调用异常可用于求助，来源缺失不借用入口行，旧记录无异常类别也能查看',()=>{
