@@ -2,7 +2,7 @@ import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {randomBytes} from 'node:crypto'
 import {check,hash,digest,locateSource,Notice,publishDiagram,readLocal,relative,runId} from './storage.js'
-import {studioDisplayFlow,studioShapeFlow,studioRoutedNode} from '../core/shape-flow.js'
+import {studioDisplayFlow,studioShapeFlow,studioRoutedNode,studioArgumentKind} from '../core/shape-flow.js'
 import {studioParameterRows} from '../core/records.js'
 
 const file = new URL('../skills/dlstudio-model-graph/SKILL.md',import.meta.url)
@@ -316,7 +316,7 @@ export function graphSection(graph,revision,moduleId,offset=0,shapes=[],compact=
       for(const p of ports){if(names.has(p.name))ambiguous.add(p.name);names.add(p.name)}
       for(const [index,p] of ports.entries()){
         const kind=field==='inputs'&&node.signature?.inputs?.[index]?.kind
-        if(p.isNone||p.control||kind==='bool'||kind==='scalar'||ambiguous.has(p.name)||
+        if(studioArgumentKind(p)||kind==='bool'||kind==='scalar'||ambiguous.has(p.name)||
            (p.shape&&!p.shape.includes('…')&&!p.shape.includes('?')))continue
         if(missingPorts.length>=48){truncated=true;break}
         missingPorts.push({moduleId:node.id,field,index,name:p.name})
@@ -334,7 +334,11 @@ export function graphSection(graph,revision,moduleId,offset=0,shapes=[],compact=
   const describe=node=>{
     const row=flow.nodes[node.id],indexed=ports=>ports.map((port,index)=>({...port,index}))
     if(compact){
-      const io=items=>items.slice(0,32).map(p=>[p.name,p.isNone?'None':p.value??p.control??p.shape,p.evidence,...(p.whenEnabled?[{whenEnabled:p.whenEnabled,otherwise:null}]:[])])
+      const io=items=>items.slice(0,32).map(p=>{
+        const argument=studioArgumentKind(p)
+        const hint=argument?{argument}:p.whenEnabled?{whenEnabled:p.whenEnabled,otherwise:null}:null
+        return [p.name,p.isNone?'None':p.value??p.control??p.shape,p.evidence,...(hint?[hint]:[])]
+      })
       const {id,path,type,layers,source,site,conditional,operator}=node
       return {id,path,type,layers,source,site,conditional,operator,inputs:io(row.inputs),outputs:io(row.outputs)}
     }
@@ -347,7 +351,7 @@ export function graphSection(graph,revision,moduleId,offset=0,shapes=[],compact=
     return {model:graph.id,name:graph.name,revision,static:true,nodeCount:graph.nodes.length,edgeCount:graph.edges.length,
       signature,module:describe(root),children:nodes.map(describe),childCount:children.length,
       offset,nextOffset:offset+nodes.length<children.length?offset+nodes.length:null,
-      format:'端口按顺序为 [名称,形状或参数,来源]。连接为 [来源模块,输出序号,接收模块,输入序号,变换,条件]。序号从 0 开始，所属模块编号代表边界。',
+      format:'端口为 [名称,形状或参数,来源,可选说明]。argument 为 scalar、bool 或 none 时不画张量列。连接为 [来源模块,输出序号,接收模块,输入序号,变换,条件]。使用从 0 开始的原序号，所属模块编号代表边界。',
       portEdges:routes.slice(0,48).map(e=>[e.from,e.fromPort,e.to,e.toPort,e.transforms|| (e.modified?'中间变换':null),e.when||!!e.conditional]),
       edges:edges.slice(0,48).map(e=>[e.from,e.to,!!e.conditional]),...hints,
       limited:clipped||edges.length>48||routes.length>48||[root,...nodes].some(n=>['inputs','outputs'].some(k=>flow.nodes[n.id][k].length>32)),warnings:graph.warnings}

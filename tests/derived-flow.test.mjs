@@ -12,13 +12,53 @@ import {renderStudioAtlas} from '../plugin/host/atlas.js'
 
 // Use the analyzer on a local, deliberately non-importable Python fixture. The
 // same IR goes through the browser layout and offline exporter without a model.
-function fixture(){
+function fixture(source){
   const root=fileURLToPath(new URL('..',import.meta.url))
   const program=`import runpy,json
 f=runpy.run_path('tests/test_derived_ports.py')
-print(json.dumps(f['graph'](f['SOURCE']),ensure_ascii=True))`
+print(json.dumps(f['graph'](${source===undefined?"f['SOURCE']":JSON.stringify(source)}),ensure_ascii=True))`
   return JSON.parse(execFileSync('python',['-I','-B','-S','-c',program],{cwd:root,encoding:'utf8',timeout:15000}))
 }
+
+test('不同项目自定义实参名和调用顺序，静态扫描、技能、平台、离线图按证据区分张量与参数',()=>{
+  for(const [type,fields,args,indices,types,shapes] of [
+    ['SignalJoin','sequence, radix, fast, lookup, noise, *, trace_mode=True, map_ref=None',
+      'data, 7134917, emit, reference, 0.125',[0,3], [null,'scalar','bool',null,'scalar','bool','none'],[[2,8,5],[2,4],null]],
+    ['TableRank','gate, patch_size, extra, height, limit, *, flag=False',
+      'emit, data, None, reference, 7134917',[1,3], ['bool',null,'none',null,'scalar','bool'],[[4,16],[4,1],null]]
+  ]){
+    const graph=fixture(`from torch import nn
+raise RuntimeError('never import')
+class ${type}(nn.Module):
+    def forward(self, ${fields}):
+        return ${fields.split(', ')[indices[0]]}
+class Net(nn.Module):
+    def __init__(self): self.mix = ${type}()
+    def forward(self, data, reference, emit: bool=False):
+        return self.mix(${args})
+`)
+    const {ix,record}=studioSourceIndex(graph),id=graph.nodes.find(n=>n.path==='mix').id
+    const compact=graphSection(graph,'test',undefined,0,shapes,true),normal=graphSection(graph,'test',undefined,0,shapes)
+    const ports=compact.children[0].inputs
+    assert.deepEqual(ports.map(p=>p[3]?.argument??null),types)
+    assert.deepEqual(normal.children[0].shapeFlow.inputs.map(p=>p.isNone?'none':p.control??null),types)
+    assert.deepEqual(ports.filter((_,i)=>indices.includes(i)).map(p=>p[1]),shapes.slice(0,2))
+    assert.equal(compact.module.inputs[2][3].argument,'bool')
+    assert.equal(compact.missingPorts.some(p=>p.moduleId===id&&p.field==='inputs'&&types[p.index]),false)
+    const flow=studioDisplayFlow(graph,shapes),scene=architectureLayout(record,ix,new Set(),undefined,null,{flow})
+    const card=scene.positions.get(id).node
+    assert.deepEqual(card.slots.inputs.data,indices)
+    assert.deepEqual(card.slots.inputs.pins,[types.indexOf('bool')])
+    assert.deepEqual(scene.links.filter(e=>e.a.field==='inputs').map(e=>[e.a.port,e.input]).sort(),
+      [[0,indices[0]],[1,indices[1]],[2,types.indexOf('bool')]])
+    const html=renderStudioAtlas([graph],{shapes})
+    const [atlas]=JSON.parse(html.match(/const graphs=(.+);\n/)[1])
+    const page=atlas.pages[graph.nodes[0].id].html
+    for(const e of scene.links)assert.ok(page.includes(`d="${e.path}"`))
+    assert.doesNotMatch(JSON.stringify([graph,compact,normal,atlas]),/7134917|0\.125/)
+    assert.equal((page.match(/<text class="port"/g)||[]).length,3)
+  }
+})
 
 test('不同批量、非方网格和可选上下文随输入独立重算，折叠双输出不丢失端口',()=>{
   const g=fixture(),before=structuredClone(g),{ix,record}=studioSourceIndex(g)

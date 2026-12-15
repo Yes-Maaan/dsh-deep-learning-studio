@@ -40,6 +40,8 @@ test('随包技能提供完整可移植的步骤，不需要独立用户安装�
   for(const field of ['projectId','inputName','outputName','recommendedShape','exported=false','详细数据流','同源','分叉'])
     assert.ok(graphSkill.content.includes(field),field)
   for(const word of ['一维信号','图网络','交叉','多任务输出','portEdges'])assert.ok(patterns.includes(word),word)
+  for(const word of ['argument','零维张量','原始索引','自动整理','同一调用'])assert.ok(graphSkill.content.includes(word),word)
+  for(const word of ['argument=scalar','argument=none','argument=bool','原始位置 3'])assert.ok(patterns.includes(word),word)
   assert.doesNotMatch(graphSkill.content+patterns,/[A-Z]:[\\/]|houly_prcp|swin_t|Nowcast|StackedTransformer|PixDiT|\b[a-f0-9]{16,}\b/i)
 })
 

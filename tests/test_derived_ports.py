@@ -200,6 +200,42 @@ class Pair''').replace('self.ref = nn.Linear(block*block*2, width)', 'self.ref =
         tail = analyze(SOURCE.replace('self.k, None)', 'self.k, 49)'))['tail']
         self.assertNotIn('value', tail['inputs'][5])
 
+    def test_omitted_and_unknown_arguments_are_distinct(self):
+        source = '''
+from torch import nn
+class Combine(nn.Module):
+    def forward(self, features, extra=None, *, logging=False, passes=93721): return features
+class Net(nn.Module):
+    def __init__(self): self.mix = Combine()
+    def forward(self, x):
+        return self.mix(x)
+'''
+        defaults = analyze(source)['mix']['inputs']
+        self.assertTrue(defaults[1]['isNone'])
+        self.assertEqual(defaults[2]['control'], 'bool')
+        self.assertEqual(defaults[3]['control'], 'scalar')
+        self.assertNotIn('93721', json.dumps(defaults))
+        explicit = analyze(source.replace('self.mix(x)', 'self.mix(x, unknown(x), logging=x)'))['mix']['inputs']
+        self.assertNotIn('isNone', explicit[1])
+        self.assertNotIn('control', explicit[2])
+
+    def test_shared_argument_changes_role(self):
+        source = '''
+from torch import nn
+class Pair(nn.Module):
+    def forward(self, first, gate, mask=None, *, scale=1): return first
+class Net(nn.Module):
+    def __init__(self): self.combine = Pair()
+    def forward(self, x):
+        y = self.combine(x, True, None)
+        return self.combine(y, x, x)
+'''
+        args = analyze(source)['combine']['inputs']
+        self.assertNotIn('control', args[1])
+        self.assertNotIn('isNone', args[2])
+        self.assertNotIn('value', args[2])
+        self.assertEqual(args[3]['control'], 'scalar')
+
     def test_direct_axes_and_explicit_controls(self):
         node = analyze('''
 from torch import nn

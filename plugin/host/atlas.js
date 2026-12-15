@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto'
-import {architectureLayout,studioSourceIndex,studioCounts} from '../core/atlas-layout.js'
+import {architectureLayout,archPort,studioSourceIndex,studioCounts} from '../core/atlas-layout.js'
 import {studioOverview,studioOverviewSvg} from '../core/overview.js'
-import {studioRoutedNode} from '../core/shape-flow.js'
+import {studioRoutedNode,studioArgumentKind} from '../core/shape-flow.js'
 import {esc,positive,label,location,metadata,evidence,sections,topicTitle} from './atlas-sections.js'
 function modelName(name,fallback){
   // Scanner variants use “Model [config] (parameter · file.py)”.
@@ -95,9 +95,16 @@ function renderPage(scene,count,covered,supplemental){
     const txt=(pos,s,c)=>`<text x="${x}" y="${pos}" class="${c}" text-anchor="middle">${esc(s)}</text>`
     const facts=port?[]:[...n.badges.map(([v,n])=>[v,n].filter(Boolean).join(' ')),...n.details]
     const attrs=`role="button" tabindex="0" ${port?`data-${n.field==='inputs'?'port':'output'}="${n.port}"`:`data-id="${n.id}"`} data-key="${esc(n.id)}" aria-label="${esc(port?n.name+' · '+desc:n.name)}"`
-    const ports=(values,pos)=>port?'':values.map((s,i)=>`<text class="port" x="${15+(n.width-30)*(i+.5)/values.length}" y="${pos}" text-anchor="middle">${esc(portName(s))}</text>`).join('')
+    const ports=(field,pos)=>{
+      if(port)return ''
+      const {data,pins}=n.slots[field],out=field==='outputs'
+      const at=i=>archPort(n,out,i)-n.x
+      return data.map(i=>`<text class="port" x="${at(i)}" y="${pos}" text-anchor="middle">${esc(portName(n[field][i]))}</text>`).join('')+
+        pins.map(i=>`<rect x="${at(i)-3}" y="${(out?0:n.height)-3}" width="6" height="6" rx="1" style="fill:#536c82;stroke:#fff"><title>${esc(n[field][i])}</title></rect>`).join('')
+    }
     const tone=!port&&supplemental?(/注意力|窗口|移窗|Swin|调制/.test(label)?'gold':/归一|平均|相加|残差|采样/.test(label)?'mint':/投影|解码|卷积|分类|回归|前馈/.test(label)?'peach':/门控|激活|监督/.test(label)?'lilac':n.tone):n.tone
-    return `<g ${attrs} class="node ${tone}" transform="translate(${n.x} ${n.y})"><title>${esc(n.name)}</title><rect width="${n.width}" height="${n.height}" rx="${port?22:12}"/>${ports(n.outputs,14)}${txt(y-(port?4:6)-facts.length*7,label,'type')}${txt(y+(port?12:13)-facts.length*7,desc,'caption')}${facts.map((s,k)=>txt(y+30-facts.length*7+15*k,s,'facts')).join('')}${ports(n.inputs,n.height-6)}${group?`<text x="${n.width-20}" y="${y}" class="plus">＋</text>`:''}</g>`
+    const tooltip=port?(n.argument?n.full:n.name):[n.name,...n.parameters].join('\n')
+    return `<g ${attrs} class="node ${tone}" transform="translate(${n.x} ${n.y})"><title>${esc(tooltip)}</title><rect width="${n.width}" height="${n.height}" rx="${port?22:12}"/>${ports('outputs',14)}${txt(y-(port?4:6)-facts.length*7,label,'type')}${txt(y+(port?12:13)-facts.length*7,desc,'caption')}${facts.map((s,k)=>txt(y+30-facts.length*7+15*k,s,'facts')).join('')}${ports('inputs',n.height-6)}${group?`<text x="${n.width-20}" y="${y}" class="plus">＋</text>`:''}</g>`
   })
   const extra=supplemental?28:0
   const source=supplemental?'<text x="0" y="-21" font-size="13" fill="#634b88">对话技能补充 · 非实测</text>':''
@@ -124,6 +131,7 @@ export function renderStudioAtlas(graphs,options={}){
   const diagrams=models.map(({revisions,outputRefs,routes,...data})=>data)
   const js=`const graphs=${JSON.stringify(diagrams).replaceAll('<','\\u003c').replaceAll('>','\\u003e')};
 const initialTopic=${initialTopic};
+${studioArgumentKind.toString().replace(/\r\n?/g,'\n')}
 ${studioOverview.toString().replace(/\r\n?/g,'\n')}
 ${studioOverviewSvg.toString().replace(/\r\n?/g,'\n')}
 const el=id=>document.getElementById(id), nav=el('nav'), stage=el('stage'), selector=el('models'), choose=el('choose');
@@ -158,7 +166,7 @@ function go(id,port,output){
   if(detailed)selectDetail(port!=null?'inputs'+port:output!=null?'outputs'+output:String(id));
   el('mode').setAttribute('aria-pressed',String(detailed));el('mode').textContent=detailed?'返回简图':'详细端口图';
   el('legend').hidden=!detailed;
-  el('hint').textContent=detailed?'自下向上阅读 · 点击带 ＋ 的模块进入下一层':'点击分组逐层展开，选择模块查看形状和源码依据';
+  el('hint').textContent=detailed?'自下向上阅读 · 方点表示参数连接 · 选择模块查看参数 · ＋ 展开':'点击分组逐层展开，选择模块查看形状和源码依据';
   choose.value=node.id;el('up').disabled=page===model.rootId;
   el('where').textContent=node.path||model.name;el('kind').textContent=node.type;
   nav.replaceChildren();let pointer=node;const chain=[];
@@ -187,8 +195,9 @@ function go(id,port,output){
   const row=model.flow.nodes[id];
   const sources={given:'给定',declared:'声明',inferred:'推导',recommended:'推荐',topic:'专题',ai:'AI 补充'};
   for(const [key,title] of [['inputs','输入'],['outputs','输出']]){
-    const ports=row?.[key]||[];
-    pair(title,ports.map(p=>p.name+(p.isNone?' 可选 None':p.whenEnabled&&p.shape?' '+p.whenEnabled+' 开启时 ['+p.shape.join(', ')+']，否则 None':p.shape?' ['+p.shape.join(', ')+'] '+(sources[p.evidence]||''):p.upstream?' 上游 ['+p.upstream.join(', ')+']':p.value!=null?' 参数 '+p.value+' '+(sources[p.evidence]||''):p.control==='bool'?' 布尔开关':p.control?' 标量':' 未知')).join('\\n'))
+    const all=row?.[key]||[],params=all.filter(studioArgumentKind),ports=all.filter(p=>!studioArgumentKind(p));
+    pair(title,ports.map(p=>p.name+(p.whenEnabled&&p.shape?' '+p.whenEnabled+' 开启时 ['+p.shape.join(', ')+']，否则 None':p.shape?' ['+p.shape.join(', ')+'] '+(sources[p.evidence]||''):p.upstream?' 上游 ['+p.upstream.join(', ')+']':' 未知')).join('\\n'))
+    pair(title+'参数',params.map(p=>p.name+' · '+(p.isNone?'None':p.value??(p.control==='bool'?'布尔开关':'标量'))+' '+(sources[p.evidence]||'')).join('\\n'))
   }
   for(const call of model.calls)if(call.moduleId===id){const show=list=>list.map(v=>v?'['+v.join(', ')+']':'').join(' · ');pair('实测 #'+call.callId,show(call.inputs)+' → '+show(call.outputs));if(call.parameters)pair('实测参数 #'+call.callId,call.parameters.map(p=>p.name+' = '+(p.value??'None')).join(' · '))}
   const children=model.nodes.filter(n=>n.parent===node.id);if(children.length)pair('直接子模块',children.length);

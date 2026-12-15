@@ -5,6 +5,7 @@ import {pathToFileURL} from 'node:url'
 export async function buildAtlas({check=false}={}) {
   const target=new URL('../plugin/core/atlas-layout.js',import.meta.url)
   const pieces=['// 由 scripts/build-atlas.mjs 从画布源码生成，请修改对应源码后重新生成。']
+  pieces.push("import {studioArgumentKind} from './shape-flow.js'")
   for(const [name,end] of [
     ['source-index'],['repetition'],['attention','export function drawStudioAttention('],
     ['architecture','// atlas-layout-end']
@@ -22,7 +23,7 @@ export async function buildAtlas({check=false}={}) {
     if(/^(import|export)\s|\b(?:React|document|window\.|drawStudioAttention)\b/m.test(text))throw Error(`${name} 包含未处理的画布依赖`)
     pieces.push(text.trim())
   }
-  pieces.push('export {studioSourceIndex, studioCounts, architectureLayout}\n')
+  pieces.push('export {studioSourceIndex, studioCounts, architectureLayout, archPort}\n')
   const output=pieces.join('\n\n')
   if(check){
     if((await readFile(target,'utf8')).replaceAll('\r\n','\n')!==output)throw Error('图册布局已过期，请重新构建。')

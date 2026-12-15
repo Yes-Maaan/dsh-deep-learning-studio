@@ -98,6 +98,7 @@
 .dls-arch .arch-svg .arch-shape { font:600 13px var(--dls-mono); }
 .dls-arch .arch-svg .arch-fn { font:italic 700 20px Georgia,serif; }
 .dls-arch .arch-ports circle { fill:white; stroke:var(--rim); stroke-width:1.5; }
+.dls-arch .arch-ports .arch-arg-pin {fill:var(--rim);stroke:var(--paper);stroke-width:1;}
 .dls-arch .arch-toggle rect { fill:#ffffffc9; stroke:var(--rim); stroke-width:1.2; }
 .dls-arch .arch-toggle path { fill:none; stroke:#192940; stroke-width:2; stroke-linecap:round; }
 /* A semantic fill replaces each category colour. Scope to the immediate

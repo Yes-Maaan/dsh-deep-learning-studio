@@ -89,7 +89,9 @@ test('未知返回只显示有依据的上游提示，可选 None 和开关不�
   const s=architectureLayout(record,ix,new Set(),undefined,1,{flow})
   assert.equal(flow.nodes[1].outputs[0].shape,null)
   assert.match(s.nodes.at(-1).shape,/上游 …×5/)
-  assert.match(s.nodes[1].shape,/None/);assert.match(s.nodes[2].shape,/布尔开关/)
+  assert.equal(flow.nodes[1].inputs[1].isNone,true)
+  assert.equal(flow.nodes[1].inputs[2].control,'bool')
+  assert.deepEqual(s.nodes.filter(n=>n.field==='inputs').map(n=>n.port),[0])
 })
 
 test('同一输入经过置换时，接收端按源码变换，不能直抄简图上一块的形状',()=>{

@@ -32,7 +32,10 @@ export function useStudioArrangement(React,{base,record,graph,scopeId,opened,act
   const initial=useMemo(()=>{
     let points=readStudioLayout(storage,key)
     let scene=studioArrangeScene(base,points,port)
-    if(scene.collision||[...points.keys()].some(k=>!scene.entries.has(k))){
+    // A formerly visible control may have moved to the parameter list.
+    // Keep independent edits to the tensor cards that still exist.
+    for(const id of points.keys())if(!scene.entries.has(id))points.delete(id)
+    if(scene.collision){
       points=new Map();scene=studioArrangeScene(base,points,port)
     }
     return {base,scene,history:{points,past:[],future:[]},keys:[],message:''}

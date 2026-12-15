@@ -69,7 +69,7 @@ export function studioGraphPrompt(graph,requestId) {
     !/(?:password|api_?key|secret|credential|access_?token|bearer|[a-f0-9]{32})/i.test(name)?`「${name}」`:''
   return [
     `/dlstudio-model-graph 请直接用 dlstudio_graph inspect 检查当前入口${label}（model=${id}，compact=true），沿用本轮 revision。`,
-    '按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。详细数据流仅用 portShapes 补有依据的缺口。只做静态分析，无需代运行。',
+    '按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。区分张量与控制参数，详细数据流按原序号用 portShapes 补有依据的缺口。只做静态分析，无需代运行。',
     `入口和版本一致时，先用一次 dlstudio_graph display 在会话画布交付简图和必要的局部专题，顶层原样回传 requestId=${requestId}。默认简短确认，不逐层复述。`
   ].join('\n')
 }

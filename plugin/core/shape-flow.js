@@ -4,6 +4,13 @@ const index = n => Number.isSafeInteger(n) && n >= 0
 const positive = n => index(n) && n > 0
 const fact = (shape, evidence) => ({shape:shape ?? null, evidence:shape ? evidence : 'unknown'})
 const measured = t => fact(Array.isArray(t?.shape) ? t.shape : null, 'measured')
+// A tensor of rank zero has a shape. Keep unknown slots visible unless
+// the signature or the call provides positive evidence of an argument.
+export function studioArgumentKind(port){
+  if(Array.isArray(port?.shape))return null
+  if(port?.isNone)return 'none'
+  return port?.control==='bool'||port?.control==='scalar'?port.control:null
+}
 const axis = (v,i) => Array.isArray(v) ? v[i] : v
 const spatial = /^(ConvTranspose|Conv|(?:Adaptive)?(?:Max|Avg)Pool)([123])d$/
 const preserves = /^(Identity|ReLU6?|LeakyReLU|PReLU|GELU|ELU|SELU|SiLU|Sigmoid|Tanh|Softmax|LogSoftmax|Dropout[123]?d?|LayerNorm|RMSNorm|(?:Instance|Batch)Norm[123]d|GroupNorm)$/
@@ -316,14 +323,15 @@ function studioDerivedPorts(graph,seeds){
         }else if(Array.isArray(entry.shape)&&entry.shape.length<=16){
           const dims=entry.shape.map(d=>size(d,ctx))
           if(dims.every(d=>positive(d)||typeof d==='string'))Object.assign(p,fact(dims,ctx.weak?'recommended':'inferred'))
-        }
+        }else if(entry.isNone===true)Object.assign(p,{isNone:true,evidence:'declared'})
+        else if(['bool','scalar'].includes(entry.control))p.control=entry.control
         if(field==='outputs'&&index(entry.residualInput))p.residualInput=entry.residualInput
         if(field==='outputs'&&index(entry.whenEnabled)&&n.signature?.inputs?.[entry.whenEnabled]?.kind==='bool'){
           p.whenEnabled=n.signature.inputs[entry.whenEnabled].name
         }
         // A container has no forward of its own. Optional parameters of a
         // child are not additional incoming tensors on the collapsed card.
-        if(field==='inputs'&&n.type==='ModuleList'&&i>=(n.inputs?.length||0)&&!p.control&&!p.shape)continue
+        if(field==='inputs'&&n.type==='ModuleList'&&i>=(n.inputs?.length||0)&&!p.control&&!p.shape&&!p.isNone)continue
         row[field].set(i,p)
       }
     }
@@ -397,6 +405,10 @@ export function studioShapeFlow(graph,shapes=[]) {
   }
   flow.gaps=studioFlowTrace({static:true},{calls},root.id,null,null,null,{seeds,save,derived}).gaps
   for(const call of calls.values())if(!nodes[call.id])save(call,new Map(),new Map(),call.conditional)
+  for(const [i,field] of signature.entries()){
+    const p=nodes[root.id].inputs[i]
+    if(p&&!p.shape&&!p.isNone&&['bool','scalar'].includes(field.kind))p.control=field.kind
+  }
   const bindings=new Map()
   for(const [i,port] of signature.entries())if(Array.isArray(shapes?.[i])){
     port.shape?.forEach((axis,j)=>{if(typeof axis==='string'&&axis!=='?'&&index(shapes[i][j]))bindings.set(axis,shapes[i][j])})
@@ -461,10 +473,6 @@ export function studioDisplayFlow(graph,shapes=[],topics,portShapes,base){
   }
   const byId=new Map(graph.nodes.map(n=>[n.id,n])),root=graph.nodes[0]
   if(!root)return flow
-  for(const [i,field] of (root.signature?.inputs||[]).entries()){
-    const p=flow.nodes[root.id].inputs[i]
-    if(p&&!p.shape&&!p.isNone&&['bool','scalar'].includes(field.kind))p.control=field.kind
-  }
   if(topics?.length||portShapes?.length){
     const candidates=new Map(),reused=new Set(),next=new Map(),incoming=new Map(),queue=[]
     const inputSlots=new Map()

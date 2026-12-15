@@ -1,5 +1,7 @@
 // 由 scripts/build-atlas.mjs 从画布源码生成，请修改对应源码后重新生成。
 
+import {studioArgumentKind} from './shape-flow.js'
+
 // The shared views look up modules by path and locations by node ID. Keep the
 // cyclic view index separate from the serializable, event-free source record.
 function studioSourceIndex(graph) {
@@ -297,14 +299,26 @@ function archPorts(call, field, flow, boundary=false) {
   }
   return list?.length ? list.map(archShape) : [list ? '无张量' : '未采集']
 }
-function archSpan(labels) {
-  return labels.length * Math.max(...labels.map(s => archExtent(s) + 18)) + 30
+// Preserve signature indices for tracing and live args[i]. Only tensor-like
+// slots need label columns. A scalar tensor (shape []) is still a tensor.
+function archSlots(labels,known) {
+  const data=[],args=[],pins=[]
+  labels.forEach((_,i)=>(studioArgumentKind(known?.[i])?args:data).push(i))
+  return {data,args,pins}
+}
+const pinGap=14
+function archSpan(labels,slots) {
+  return slots.data.length * Math.max(0,...slots.data.map(i=>archExtent(labels[i])+18)) + 30 + slots.pins.length*pinGap
 }
 function archCard(call, children, inside, counts, fused, flow) {
   const type = String(call.m?.type || '未登记模块').split('.').pop()
   const path = call.m?.path || type, repeated = !call.static && call.m?.instances?.length > 1
   const name = path + (repeated ? ` 第 ${call.occurrence} 次` : '')
   const inputs = archPorts(call,'inputs',flow), outputs = archPorts(call,'outputs',flow)
+  const known=call.static && flow?.nodes[call.id]
+  const slots={inputs:archSlots(inputs,known?.inputs),outputs:archSlots(outputs,known?.outputs)}
+  const parameters=call.static ? [...slots.inputs.args.map(i=>inputs[i]),...slots.outputs.args.map(i=>outputs[i])] :
+    archParameters(call).map(label=>`实测参数 · ${label}`)
   const short = path.length > 24 ? '…' + path.slice(-23) : path
   const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
   const badges=[], details=[]
@@ -313,7 +327,6 @@ function archCard(call, children, inside, counts, fused, flow) {
     const name=flow?.nodes[call.id]?.inputs?.[item.index]?.name || call.inputs[item.index]
     details.push(`${name} · ${item.count} 路${item.operation==='add'?'相加':'逐元素运算'}${item.reordered?'后换轴':''}`)
   }
-  if(!call.static)for(const label of archParameters(call))details.push(`实测参数 · ${label}`)
   const windowLabel=call.static && windowAttentionLabel(call.m.operator)
   if(windowLabel)details.push(windowLabel)
   if(call.static && call.m.external){
@@ -331,18 +344,21 @@ function archCard(call, children, inside, counts, fused, flow) {
   else if(fused || windowLabel)badges.push([null,'头数未知'])
   const badgeWidth=badges.length?Math.max(...badges.map(([number,key])=>archExtent((number?`${number}× `:'')+key)))+20:0
   const title = call.m?.layerNumber ? `${type}  ${call.m.layerNumber}` : type
-  const width = Math.max(216, ...details.map(s=>archExtent(s)+90+badgeWidth), archExtent(title) + 92+badgeWidth, archExtent(caption) + 90+badgeWidth, archSpan(inputs), archSpan(outputs), (inside?.width || 0) + 36)
+  const width = Math.max(216, ...details.map(s=>archExtent(s)+90+badgeWidth), archExtent(title) + 92+badgeWidth, archExtent(caption) + 90+badgeWidth, (inside?.width || 0) + 36)
   const header=Math.max(50+details.length*18,10+badges.length*25)
   const height=inside ? inside.height+header+16 : Math.max(94,header+40)
-  return { id:call.id, call, name, type, caption, details, inputs, outputs, children, inside, width, height, header, badges,badgeWidth,fused, tone:archTone(call) }
+  return { id:call.id, call, name, type, caption, details, inputs, outputs, slots, parameters, children, inside, width, height, header, badges,badgeWidth,fused, tone:archTone(call) }
 }
 function archEnds(parent, field, flow) {
   const input = field === 'inputs', label = input ? '输入' : '输出'
-  return archPorts(parent,field,flow,true).map((shape, i, all) => ({
-    id:field + i, field, port:i, call:parent, shape, name:label + (all.length > 1 ? ` ${i + 1}` : ''),
-    path:parent[field]?.[i]?.path, width:Math.max(136, archExtent(shape) + 36), height:46,
-    inputs:[''], outputs:[''], tone:input ? 'sky' : 'mint'
-  }))
+  return archPorts(parent,field,flow,true).map((full,i,all)=>{
+    const p=parent.static && flow?.nodes[parent.id]?.[field]?.[i]
+    const argument=studioArgumentKind(p),shape=argument?p.name||label:full
+    return {id:field+i,field,port:i,call:parent,shape,argument,full:argument?`${label} ${i+1} · ${full}`:full,
+      name:argument?'参数':label+(all.length>1?` ${i+1}`:''),path:parent[field]?.[i]?.path,
+      width:Math.max(argument?88:136,archExtent(shape)+36),height:46,
+      inputs:[''],outputs:[''],tone:input?'sky':'mint'}
+  })
 }
 
 // Group port evidence by lifetime. Two producers (including a passed-through
@@ -379,8 +395,14 @@ function archLinks(parent, nodes, inputs, outputs, explicit) {
 }
 function archPort(node, output, index) {
   if (index == null) return node.x + node.width / 2
-  const count = (output ? node.outputs : node.inputs).length
-  return node.x + 15 + (node.width - 30) * (index + .5) / count
+  const field=output?'outputs':'inputs',slots=node.slots?.[field]
+  const column=slots?slots.data.indexOf(index):index
+  if(column<0){
+    const pin=slots.pins.indexOf(index)
+    return node.x+(pin<0?node.width/2:node.width-12-pinGap*pin)
+  }
+  const count=slots?slots.data.length:node[field].length
+  return node.x+15+(node.width-30-(slots?.pins.length||0)*pinGap)*(column+.5)/count
 }
 // Two streams that meet at a single cross-link can stand side by side. The
 // bridge bends through the gap between them, preserving its exact target port.
@@ -782,6 +804,29 @@ function archSelectRoute(nodes,rows,links){
 }
 
 function archArrange(inputs, cards, outputs, links) {
+  // Resolve links before filtering boundary boxes. A connected non-tensor
+  // keeps its own small anchor, never a new column or a neighbouring tensor's slot.
+  const connected=new Set()
+  function attach(node,field,index){
+    if(node.field){connected.add(node);return}
+    const slots=node.slots[field]
+    if(slots.args.includes(index)&&!slots.pins.includes(index))slots.pins.push(index)
+  }
+  for(const e of links){attach(e.a,'outputs',e.output);attach(e.b,'inputs',e.input)}
+  for(const card of cards){
+    for(const field of ['inputs','outputs']){
+      const row=card.slots[field]
+      row.pins.sort((a,b)=>b-a)
+      card.width=Math.max(card.width,archSpan(card[field],row))
+    }
+  }
+  function visible(list){
+    const shown=list.filter(n=>!n.argument||connected.has(n))
+    const first=shown.find(n=>!n.argument)||shown[0]
+    if(first)first.firstBoundary=true
+    return shown
+  }
+  inputs=visible(inputs);outputs=visible(outputs)
   const nodes = [...inputs,...cards,...outputs], rows = [], preceding = new Map()
   for (const link of links) {
     if (link.feedback) continue
@@ -1000,4 +1045,4 @@ function architectureAncestors(ix,selected,root) {
   return new Set(parents.reverse())
 }
 
-export {studioSourceIndex, studioCounts, architectureLayout}
+export {studioSourceIndex, studioCounts, architectureLayout, archPort}

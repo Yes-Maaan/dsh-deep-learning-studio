@@ -55,14 +55,26 @@ function archPorts(call, field, flow, boundary=false) {
   }
   return list?.length ? list.map(archShape) : [list ? '无张量' : '未采集']
 }
-function archSpan(labels) {
-  return labels.length * Math.max(...labels.map(s => archExtent(s) + 18)) + 30
+// Preserve signature indices for tracing and live args[i]. Only tensor-like
+// slots need label columns. A scalar tensor (shape []) is still a tensor.
+function archSlots(labels,known) {
+  const data=[],args=[],pins=[]
+  labels.forEach((_,i)=>(studioArgumentKind(known?.[i])?args:data).push(i))
+  return {data,args,pins}
+}
+const pinGap=14
+function archSpan(labels,slots) {
+  return slots.data.length * Math.max(0,...slots.data.map(i=>archExtent(labels[i])+18)) + 30 + slots.pins.length*pinGap
 }
 function archCard(call, children, inside, counts, fused, flow) {
   const type = String(call.m?.type || '未登记模块').split('.').pop()
   const path = call.m?.path || type, repeated = !call.static && call.m?.instances?.length > 1
   const name = path + (repeated ? ` 第 ${call.occurrence} 次` : '')
   const inputs = archPorts(call,'inputs',flow), outputs = archPorts(call,'outputs',flow)
+  const known=call.static && flow?.nodes[call.id]
+  const slots={inputs:archSlots(inputs,known?.inputs),outputs:archSlots(outputs,known?.outputs)}
+  const parameters=call.static ? [...slots.inputs.args.map(i=>inputs[i]),...slots.outputs.args.map(i=>outputs[i])] :
+    archParameters(call).map(label=>`实测参数 · ${label}`)
   const short = path.length > 24 ? '…' + path.slice(-23) : path
   const caption = call.static ? short : `${short}  ·  #${call.id}` + (repeated ? `  (${call.occurrence}/${call.m.instances.length})` : '')
   const badges=[], details=[]
@@ -71,7 +83,6 @@ function archCard(call, children, inside, counts, fused, flow) {
     const name=flow?.nodes[call.id]?.inputs?.[item.index]?.name || call.inputs[item.index]
     details.push(`${name} · ${item.count} 路${item.operation==='add'?'相加':'逐元素运算'}${item.reordered?'后换轴':''}`)
   }
-  if(!call.static)for(const label of archParameters(call))details.push(`实测参数 · ${label}`)
   const windowLabel=call.static && windowAttentionLabel(call.m.operator)
   if(windowLabel)details.push(windowLabel)
   if(call.static && call.m.external){
@@ -89,18 +100,21 @@ function archCard(call, children, inside, counts, fused, flow) {
   else if(fused || windowLabel)badges.push([null,'头数未知'])
   const badgeWidth=badges.length?Math.max(...badges.map(([number,key])=>archExtent((number?`${number}× `:'')+key)))+20:0
   const title = call.m?.layerNumber ? `${type}  ${call.m.layerNumber}` : type
-  const width = Math.max(216, ...details.map(s=>archExtent(s)+90+badgeWidth), archExtent(title) + 92+badgeWidth, archExtent(caption) + 90+badgeWidth, archSpan(inputs), archSpan(outputs), (inside?.width || 0) + 36)
+  const width = Math.max(216, ...details.map(s=>archExtent(s)+90+badgeWidth), archExtent(title) + 92+badgeWidth, archExtent(caption) + 90+badgeWidth, (inside?.width || 0) + 36)
   const header=Math.max(50+details.length*18,10+badges.length*25)
   const height=inside ? inside.height+header+16 : Math.max(94,header+40)
-  return { id:call.id, call, name, type, caption, details, inputs, outputs, children, inside, width, height, header, badges,badgeWidth,fused, tone:archTone(call) }
+  return { id:call.id, call, name, type, caption, details, inputs, outputs, slots, parameters, children, inside, width, height, header, badges,badgeWidth,fused, tone:archTone(call) }
 }
 function archEnds(parent, field, flow) {
   const input = field === 'inputs', label = input ? '输入' : '输出'
-  return archPorts(parent,field,flow,true).map((shape, i, all) => ({
-    id:field + i, field, port:i, call:parent, shape, name:label + (all.length > 1 ? ` ${i + 1}` : ''),
-    path:parent[field]?.[i]?.path, width:Math.max(136, archExtent(shape) + 36), height:46,
-    inputs:[''], outputs:[''], tone:input ? 'sky' : 'mint'
-  }))
+  return archPorts(parent,field,flow,true).map((full,i,all)=>{
+    const p=parent.static && flow?.nodes[parent.id]?.[field]?.[i]
+    const argument=studioArgumentKind(p),shape=argument?p.name||label:full
+    return {id:field+i,field,port:i,call:parent,shape,argument,full:argument?`${label} ${i+1} · ${full}`:full,
+      name:argument?'参数':label+(all.length>1?` ${i+1}`:''),path:parent[field]?.[i]?.path,
+      width:Math.max(argument?88:136,archExtent(shape)+36),height:46,
+      inputs:[''],outputs:[''],tone:input?'sky':'mint'}
+  })
 }
 
 // Group port evidence by lifetime. Two producers (including a passed-through
@@ -137,8 +151,14 @@ function archLinks(parent, nodes, inputs, outputs, explicit) {
 }
 export function archPort(node, output, index) {
   if (index == null) return node.x + node.width / 2
-  const count = (output ? node.outputs : node.inputs).length
-  return node.x + 15 + (node.width - 30) * (index + .5) / count
+  const field=output?'outputs':'inputs',slots=node.slots?.[field]
+  const column=slots?slots.data.indexOf(index):index
+  if(column<0){
+    const pin=slots.pins.indexOf(index)
+    return node.x+(pin<0?node.width/2:node.width-12-pinGap*pin)
+  }
+  const count=slots?slots.data.length:node[field].length
+  return node.x+15+(node.width-30-(slots?.pins.length||0)*pinGap)*(column+.5)/count
 }
 // Two streams that meet at a single cross-link can stand side by side. The
 // bridge bends through the gap between them, preserving its exact target port.
@@ -540,6 +560,29 @@ function archSelectRoute(nodes,rows,links){
 }
 
 function archArrange(inputs, cards, outputs, links) {
+  // Resolve links before filtering boundary boxes. A connected non-tensor
+  // keeps its own small anchor, never a new column or a neighbouring tensor's slot.
+  const connected=new Set()
+  function attach(node,field,index){
+    if(node.field){connected.add(node);return}
+    const slots=node.slots[field]
+    if(slots.args.includes(index)&&!slots.pins.includes(index))slots.pins.push(index)
+  }
+  for(const e of links){attach(e.a,'outputs',e.output);attach(e.b,'inputs',e.input)}
+  for(const card of cards){
+    for(const field of ['inputs','outputs']){
+      const row=card.slots[field]
+      row.pins.sort((a,b)=>b-a)
+      card.width=Math.max(card.width,archSpan(card[field],row))
+    }
+  }
+  function visible(list){
+    const shown=list.filter(n=>!n.argument||connected.has(n))
+    const first=shown.find(n=>!n.argument)||shown[0]
+    if(first)first.firstBoundary=true
+    return shown
+  }
+  inputs=visible(inputs);outputs=visible(outputs)
   const nodes = [...inputs,...cards,...outputs], rows = [], preceding = new Map()
   for (const link of links) {
     if (link.feedback) continue
@@ -760,7 +803,7 @@ export function architectureAncestors(ix,selected,root) {
 // atlas-layout-end
 
 import { traceStudioInput } from './trace.mjs'
-import { studioDisplayFlow, studioTopicFlow } from '../plugin/core/shape-flow.js'
+import { studioDisplayFlow, studioTopicFlow, studioArgumentKind } from '../plugin/core/shape-flow.js'
 import { studioNodeKey } from './arrangement.mjs'
 import { useStudioArrangement } from './diagram-editor.mjs'
 
@@ -976,7 +1019,7 @@ export function architecturePausePoint(scene,id,kind,observed,flow){
   const ends=group.nodes.filter(n=>n.field===field)
   if(!ends.length)return point||null
   const live=architectureLivePorts(ends[0].call,field,observed,flow)
-  const node=ends.find(n=>live?.[n.port]?.state==='current')||ends[0]
+  const node=ends.find(n=>live?.[n.port]?.state==='current')||ends.find(n=>n.firstBoundary)||ends[0]
   return {x:left+node.x+node.width/2,y:top+node.y+node.height/2,node}
 }
 
@@ -1035,6 +1078,13 @@ export function createArchitecture(React, api, Formula) {
     const {scene}=editor
     const scope=ix.calls.get(scopeId), chosen=ix.calls.get(selected)
     const tableRows=useMemo(()=>table ? [...ix.calls.values()].filter(c=>!scope || c===scope || architectureAncestors(ix,c.id,null).has(scopeId)) : [],[ix,scope,scopeId,table])
+    const tableSize=80,tableVisible=table&&active&&(!debug||showTools||!!input)
+    useLayoutEffect(()=>{
+      if(tableVisible)setPage(Math.floor(Math.max(0,tableRows.findIndex(c=>c.id===selected))/tableSize))
+    },[tableVisible,selected,tableRows])
+    useLayoutEffect(()=>{
+      if(tableVisible)flowPanel.current?.querySelector('.arch-table tr[data-selected=true]')?.scrollIntoView({block:'nearest'})
+    },[tableVisible,selected,page])
     const candidates=useMemo(()=>{
       const roots=new Set([base.boundary?.id,input?.scopeId])
       if(!base.boundary) for(const n of base.nodes)roots.add(n.id)
@@ -1293,13 +1343,13 @@ export function createArchitecture(React, api, Formula) {
     }
     function ends(n,colour) {
       const observed=architectureObservation(debug,n.call.m?.path)
-      const live=livePorts(n.call,n.field,observed)?.[n.port]
-      const withMarker=debug && n.port===0 && n.call===scene.root
+      const live=n.argument?null:livePorts(n.call,n.field,observed)?.[n.port]
+      const withMarker=debug && n.firstBoundary && n.call===scene.root
       const width=n.width-(withMarker?32:16),x=n.width/2+(withMarker?8:0)
       const name=live?archLiveFit(live.name,width):debug && (debug.active||debug.id)?`${n.name} · ${t('静态')}`:n.name
       const measured=live?.state==='current'||live?.state==='paired'
       const value=live?archLiveFit(measured && archExtent(`${t('实测')} ${live.value}`)<=width?`${t('实测')} ${live.value}`:live.value,width):n.shape
-      const label=live?`${n.name} · ${live.title}`:`${name} ${n.shape}`
+      const label=live?`${n.name} · ${live.title}`:n.argument?n.full:`${name} ${n.shape}`
       const canTrace=n.field==='inputs' && (n.port<n.call.inputs?.length ||
         (record.static && !!traceStudioInput(record,ix,n.call.id,null,undefined,flow).inputs[n.port]))
       const pressed=colour==='selected'
@@ -1312,7 +1362,7 @@ export function createArchitecture(React, api, Formula) {
           pickInput(null);show(null)
           markPort({scopeId:n.call.id,index:n.port,field:n.field,atSelection:n.call.id});select(n.call.id)
         },{'aria-pressed':pressed})},
-        h('title',null,live?label:`${name} · ${portTitle(n.call,n.field,n.port,n.shape)}`),
+        h('title',null,live||n.argument?label:`${name} · ${portTitle(n.call,n.field,n.port,n.shape)}`),
         h('rect',{width:n.width,height:n.height,rx:20}),text(x,18,name,'arch-port-title'),text(x,35,value,'arch-shape'))
       if(!withMarker)return end
       return h('g',{key:n.id},end,h('g',{transform:at(n.x,n.y)},marker(n,n.field==='inputs'?'enter':'exit',observed)))
@@ -1320,9 +1370,13 @@ export function createArchitecture(React, api, Formula) {
     function ports(n,out,observed) {
       const y = out ? 16 : n.height-8
       const field=out?'outputs':'inputs'
-      const live=livePorts(n.call,field,observed),width=(n.width-30)/n[field].length-10
-      return h('g',{className:'arch-ports'},!debug && text(14,y,out?t('出'):t('入'),'arch-port-title'),
-        n[field].map((s,i)=>{
+      const {data,pins}=n.slots[field]
+      const live=livePorts(n.call,field,observed),width=(n.width-30-pinGap*pins.length)/Math.max(1,data.length)-10
+      return h('g',{className:'arch-ports'},!debug && data.length>0 && text(14,y,out?t('出'):t('入'),'arch-port-title'),
+        pins.map(i=>h('rect',{key:`arg-${i}`,className:'arch-arg-pin',x:archPort(n,out,i)-n.x-3,y:(out?0:n.height)-3,width:6,height:6,rx:1},
+          h('title',null,n[field][i]))),
+        data.map(i=>{
+          const s=n[field][i]
           const x = archPort(n,out,i)-n.x
           const port=live?.[i]
           if(port){
@@ -1357,7 +1411,8 @@ export function createArchitecture(React, api, Formula) {
         h('g',{className:'arch-pick','data-arrange':studioNodeKey(n),...action(`${t('选择')} ${n.name}`,pick,{'aria-pressed':colour==='selected','data-containing':!activePort&&n.id===ancestor,'data-alert':!!n.call.alert})},
           h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,
             observed && `${t('实测')} · ${condition(observed.call)} · ${architectureMeasuredLabel(observed.enter,Infinity,t)} → ${observed.hit?.kind==='enter'?t('待计算'):architectureMeasuredLabel(observed.exit,Infinity,t)}`,
-            `${debug?t('静态端口')+' · ':''}${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
+            `${debug?t('静态端口')+' · ':''}${n.slots.inputs.data.map(i=>n.inputs[i]).join('  ')} → ${n.slots.outputs.data.map(i=>n.outputs[i]).join('  ')}`,
+            ...n.parameters].filter(Boolean).join('\n')),
           h('rect',{className:'arch-body',width:n.width,height:header,rx:12}),
           !n.inside && ports(n,true,observed),
           n.badges.map(([num,kind],i)=>h('g',{key:kind,transform:at(9,header/2+(i-(n.badges.length-1)/2)*25)},
@@ -1418,16 +1473,20 @@ export function createArchitecture(React, api, Formula) {
       return flow && id===ix.graph.nodes[0]?.id && Array.isArray(shapes?.[i]) ? 'given' : evidence
     }
     function shapeTable() {
-      const size=80, pages=Math.ceil(tableRows.length/size), currentPage=Math.min(page,Math.max(0,pages-1))
+      const size=tableSize, pages=Math.ceil(tableRows.length/size), currentPage=Math.min(page,Math.max(0,pages-1))
       const rows=tableRows.slice(currentPage*size,(currentPage+1)*size)
       function cell(call,field) {
         const ports=record.static ? flow?.nodes[call.id]?.[field] : call[field]
-        const parameters=!record.static && field==='inputs' && archParameters(call)
-        return h('td',null,ports?.length ? ports.map((p,i)=>h('div',{key:i},
-          h('span',null,record.static ? p.name : p.path),' ',h('code',null,record.static ? architectureShapeLabel(
-            field==='inputs' ? {...p,evidence:inputEvidence(call.id,i,p.evidence)} : p,t) : shapeLabel(p.shape,'measured')))) :
-          t(record.static ? '未知' : ports ? '无张量' : '未采集'),
-          parameters?.length>0 && h('div',{className:'arch-parameters'},h('strong',null,t('实测参数')),
+        const parameters=!record.static && field==='inputs'?archParameters(call):[]
+        const tensors=[]
+        for(const [i,p] of (ports||[]).entries()){
+          if(record.static&&studioArgumentKind(p)){parameters.push(`${p.name} · ${architectureShapeLabel(p,t)}`);continue}
+          tensors.push(h('div',{key:i},h('span',null,record.static?p.name:p.path),' ',h('code',null,record.static?architectureShapeLabel(
+            field==='inputs'?{...p,evidence:inputEvidence(call.id,i,p.evidence)}:p,t):shapeLabel(p.shape,'measured'))))
+        }
+        const empty=record.static?(ports?.length?'无张量':'未知'):(ports?'无张量':'未采集')
+        return h('td',null,tensors.length?tensors:t(empty),
+          parameters.length>0 && h('div',{className:'arch-parameters'},h('strong',null,t(record.static?'参数':'实测参数')),
             parameters.map((label,i)=>h('code',{key:i},label))))
       }
       return h('div',{className:'arch-table'},
@@ -1536,6 +1595,7 @@ export function createArchitecture(React, api, Formula) {
           h(Formula,{key:`${selected}/${formula.leaf?.id||''}`,module:formula.leaf?.module||current.m,call:current,concept:!!formula.leaf,onClose:()=>show(null)}))),
       h('div',{className:'arch-key'},h('span',{title:editor.hint},t('拖动排布 · Shift 多选 · Alt 取消吸附')),h('span',{className:'arch-swatch','data-flow':'selected'},t('当前选中')),
         h('span',{className:'arch-swatch','data-flow':'linked'},t('关联节点')),
+        scene.nodes.some(n=>n.parameters?.length||n.argument)&&h('span',null,t(record.static?'方点 · 参数连接，悬停或看形状表查参数':'实测参数见悬停提示或形状表')),
         h('span',null,t(record.static?'↑ 源码依赖':'↑ 实际传递')),record.static && h('span',null,t('点线箭头 · 条件依赖')),h('span',null,t('┄ 包含子层')),h('span',null,t('虚线箭头 · 数学示意')),h('span',null,t('ƒ 基本算子公式')),h('span',null,t(record.static?'端口按声明和填写值推导 · ? 表示未知维度':'形状来自实测 · 缺少传递证据时留空'))))
   }
 }

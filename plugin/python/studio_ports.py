@@ -14,6 +14,12 @@ _NONE = object()
 
 
 @dataclass(frozen=True)
+class Control:
+    """A typed, non-tensor argument whose value is unknown or private."""
+    kind: str
+
+
+@dataclass(frozen=True)
 class Tensor:
     shape: tuple = ()
     root: int = None
@@ -189,6 +195,8 @@ def port(i, name, value, dimension=False):
     result = dict(index=i)
     if name and len(name) <= 128:
         result['name'] = name
+    # The type of a known argument is useful even when its value is private.
+    # Python None here denotes missing evidence; only _NONE proves a literal None.
     if isinstance(value, Tensor) and value.shape:
         result['shape'] = list(value.shape)
     elif isinstance(value, list) or ((dimension or name.lower() in _SIZES) and positive(value)):
@@ -197,7 +205,34 @@ def port(i, name, value, dimension=False):
         result['value'] = value
     elif value is _NONE and name.lower() in _MASKS | _FLAGS:
         result['value'] = None
+    elif type(value) in (int, float, bool):
+        result['control'] = 'bool' if type(value) is bool else 'scalar'
+    elif isinstance(value, Control):
+        result['control'] = value.kind
+    elif value is _NONE:
+        result['isNone'] = True
     return result
+
+
+def argument_ports(fn, params, supplied, dimensions):
+    defaults = {}
+    if fn:
+        positional = (*fn.args.posonlyargs, *fn.args.args)
+        defaults.update((a.arg, v) for a, v in zip(reversed(positional), reversed(fn.args.defaults)))
+        defaults.update((a.arg, v) for a, v in zip(fn.args.kwonlyargs, fn.args.kw_defaults))
+    rows = []
+    for i, (name, value) in enumerate(params.items()):
+        row = port(i, name, value, name in dimensions)
+        default = defaults.get(name)
+        # Use the type of an omitted literal only. An unresolved explicit
+        # argument might be a tensor even if the default was None or zero.
+        if name not in supplied and isinstance(default, ast.Constant):
+            if default.value is None:
+                row['isNone'] = True
+            elif type(default.value) in (int, float, bool):
+                row['control'] = 'bool' if type(default.value) is bool else 'scalar'
+        rows.append(row)
+    return rows
 
 
 class Limit(Exception):
@@ -343,7 +378,8 @@ class Reader:
             for prior, new in zip(self.records[key], (inputs, outputs)):
                 for old, current in zip(prior, new):
                     for field in list(old):
-                        if old[field] != current.get(field):
+                        if (field not in current or type(old[field]) is not type(current[field])
+                                or old[field] != current[field]):
                             del old[field]
                 del prior[len(new):]
         else:
@@ -385,7 +421,8 @@ class Reader:
             elif kind not in ('Identity', 'LayerNorm', 'RMSNorm', 'SiLU', 'GELU', 'ReLU', 'Dropout'):
                 return None, [], []
             outputs = [port(0, '', value)]
-        inputs = [port(i, name, v, name in dimensions) for i, (name, v) in enumerate(params.items())]
+        supplied = set(list(params)[:len(args)]) | set(kwargs)
+        inputs = argument_ports(fn if chain else None, params, supplied, dimensions)
         self.record(node, inputs, outputs)
         return value, inputs, outputs
 
@@ -410,7 +447,7 @@ class Reader:
         shared, params = {}, {}
         for i, f in enumerate(fields):
             if f['kind'] not in ('unknown', 'tensor'):
-                params[f['name']] = None
+                params[f['name']] = Control(f['kind']) if f['kind'] in ('bool', 'scalar') else None
                 continue
             dims = []
             for j, label in enumerate(f.get('shape', ())):
@@ -437,11 +474,11 @@ class Reader:
             inputs = [p for p in inputs if len(p) > 1]
             outputs = [p for p in outputs if len(p) > 1]
             returns = self.returns.get(key)
-            if returns or any('shape' in p or 'value' in p or 'residualInput' in p for p in inputs + outputs):
+            if returns or any(p.keys() & {'shape', 'value', 'control', 'isNone', 'residualInput'} for p in inputs + outputs):
                 node = self.g.nodes[key-1]
                 evidence = node.setdefault('derivedPorts', {})
                 evidence.update(inputs=inputs, outputs=outputs)
-                if self.calls[key] > 1 and any('shape' in p for p in inputs + outputs):
+                if self.calls[key] > 1 and any(p.keys() & {'shape', 'value', 'control', 'isNone'} for p in inputs + outputs):
                     evidence['commonCalls'] = self.calls[key]
                 if returns:
                     evidence['returns'] = returns
@@ -547,7 +584,7 @@ class Frame:
         if isinstance(expr, ast.Call):
             return self.call(expr)
         value = self.env.get(dotted(expr))
-        return value if isinstance(value, (tuple, list, Tensor, bool)) or positive(value) or value is _NONE else None
+        return value if isinstance(value, (tuple, list, Tensor, Control, bool)) or positive(value) or value is _NONE else None
 
     @staticmethod
     def axis(value, index):
