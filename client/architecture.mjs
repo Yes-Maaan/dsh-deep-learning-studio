@@ -135,7 +135,7 @@ function archLinks(parent, nodes, inputs, outputs, explicit) {
   }
   return links
 }
-function archPort(node, output, index) {
+export function archPort(node, output, index) {
   if (index == null) return node.x + node.width / 2
   const count = (output ? node.outputs : node.inputs).length
   return node.x + 15 + (node.width - 30) * (index + .5) / count
@@ -466,7 +466,7 @@ function archRouteCost(scene,rows){
 
 // Sort coordinates, never the calls or their ports. Account for both ends
 // of each wire so a multi-output producer can guide the next row as well.
-function archSweep(rows,links,forward){
+function archSweep(rows,links,forward,guides){
   const adjacent=new Map()
   for(const e of links)if(!e.feedback){
     const n=forward?e.b:e.a
@@ -475,17 +475,24 @@ function archSweep(rows,links,forward){
   }
   for(const row of forward?rows:[...rows].reverse()){
     if(row.items.length<2)continue
+    let middle
     const ranked=row.items.map(n=>{
       let sum=0,total=0
       for(const e of adjacent.get(n)||[]){
-        const shift=archPort(e.a,true,e.output)-archPort(e.b,false,e.input)
+        const shift=archPort(e.a,true,e.output)-(guides?.get(e)??archPort(e.b,false,e.input))
         const weight=1/(e.b.rank-e.a.rank)
         sum+=shift*weight;total+=weight
+      }
+      // An unconnected boundary (e.g. a boolean switch) need not push the
+      // first or last wired input off its preferred column.
+      if(guides&&!total&&n.field==='inputs'){
+        middle??=(Math.min(...row.items.map(x=>x.x))+Math.max(...row.items.map(x=>x.x+x.width)))/2
+        return {n,aim:middle}
       }
       return {n,aim:n.x+n.width/2+(total?(forward?sum:-sum)/total:0)}
     })
     ranked.sort((a,b)=>a.aim-b.aim||a.n.x-b.n.x)
-    if(row.items.every(n=>n.field)){archPack(ranked);continue}
+    if(guides||row.items.every(n=>n.field)){archPack(ranked);continue}
     let x=Math.min(...row.items.map(n=>n.x))
     for(const {n} of ranked){
       n.x=x;x+=n.width+26
@@ -497,14 +504,14 @@ function archSelectRoute(nodes,rows,links){
   // Bound the pairwise crossing check and reserve the fast path for chains.
   if(links.length>120||nodes.length>96||!rows.some(row=>row.items.length>1&&row.items.some(n=>!n.field)))return archRoute(nodes,rows,links)
   let best,score,initial
-  function consider(local){
+  function consider(local,limit=initial){
     const copies=new Map(nodes.map(n=>[n,{...n}]))
     const trialRows=rows.map(row=>({...row,items:row.items.map(n=>copies.get(n))}))
     const trialLinks=links.map(e=>({...e,a:copies.get(e.a),b:copies.get(e.b)}))
     const trial=archRoute([...copies.values()],trialRows,trialLinks,local)
     const cost=archRouteCost(trial,trialRows)
     initial??=cost
-    if(cost.length<=initial.length && (!score || cost.crossings<score.crossings ||
+    if((!limit||cost.length<=limit.length) && (!score || cost.crossings<score.crossings ||
       cost.crossings===score.crossings&&cost.length<score.length)){
       best=trial;score=cost
     }
@@ -517,6 +524,17 @@ function archSelectRoute(nodes,rows,links){
   for(const forward of [true,false]){
     archSweep(rows,links,forward)
     consider(true)
+  }
+  // The final receiver may sit behind another card. Order bypasses by their
+  // actual vertical lanes so late boundary inputs can sit between them.
+  if(score.crossings){
+    const guides=new Map()
+    best.links.forEach((e,i)=>{if(e.lane!=null&&!e.feedback)guides.set(links[i],e.lane)})
+    if(guides.size){
+      best.nodes.forEach((n,i)=>{nodes[i].x=n.x})
+      archSweep(rows,links,false,guides)
+      consider(true,score)
+    }
   }
   return best
 }
@@ -743,6 +761,8 @@ export function architectureAncestors(ix,selected,root) {
 
 import { traceStudioInput } from './trace.mjs'
 import { studioDisplayFlow, studioTopicFlow } from '../plugin/core/shape-flow.js'
+import { studioNodeKey } from './arrangement.mjs'
+import { useStudioArrangement } from './diagram-editor.mjs'
 
 export function architectureShapeLabel(port,t=text=>text){
   if(port.control || port.isNone || port.whenEnabled || port.uncovered || !Array.isArray(port.shape))return archPortShape(port)
@@ -947,7 +967,7 @@ export function architecturePausePoint(scene,id,kind,observed,flow){
   const point=scene.positions.get(id)
   const group=point?.node.inside || (scene.root?.id===id?scene:null)
   if(!group)return point||null
-  const left=point?point.x-group.width/2:0,top=point?point.y+point.node.header/2+4:0
+  const left=point?point.x-group.width/2-(group.left||0):0,top=point?point.y+point.node.header/2+4-(group.top||0):0
   if(group.attention){
     const port=group.attention.nodes.find(n=>n.id===(kind==='enter'?'K':'out'))
     return port?{x:left+port.x,y:top+port.y,node:{width:port.w,height:port.h}}:point
@@ -1000,7 +1020,7 @@ export function createArchitecture(React, api, Formula) {
     const [page,setPage]=useState(0)
     const [formula,show] = useState(null)
     const [view,move] = useState({x:0,y:0,z:1})
-    const canvas = useRef(null), drag = useRef(null), focus = useRef(null), run = useRef(record)
+    const canvas = useRef(null), focus = useRef(null), run = useRef(record)
     const located=useRef(null), restore=useRef(null), previousSelection=useRef(selected), previousScene=useRef(null)
     const arrow = 'arch-'+React.useId().replace(/[^\w-]/g,'')
     const counts = useMemo(() => studioCounts(record,ix),[record,ix])
@@ -1009,14 +1029,17 @@ export function createArchitecture(React, api, Formula) {
     const diagram=drawing&&drawing.model===ix.graph.id&&drawing.revision===ix.graph.revision&&drawing.topics?.[topic-1]
     const topicRows=useMemo(()=>diagram?architectureTopicRows(diagram):[],[diagram])
     const [stepChoice,chooseStep]=useState(topicStep)
-    const scene = useMemo(() => architectureLayout(record,ix,opened,counts,scopeId,{flow}),[record,ix,opened,counts,scopeId,flow])
+    const base = useMemo(() => architectureLayout(record,ix,opened,counts,scopeId,{flow}),[record,ix,opened,counts,scopeId,flow])
+    const editor=useStudioArrangement(React,{base,record,graph:ix.graph,scopeId,opened,active,view,move,fit,
+      clear:()=>show(null),port:archPort,t,pauseId:pause?.seq})
+    const {scene}=editor
     const scope=ix.calls.get(scopeId), chosen=ix.calls.get(selected)
     const tableRows=useMemo(()=>table ? [...ix.calls.values()].filter(c=>!scope || c===scope || architectureAncestors(ix,c.id,null).has(scopeId)) : [],[ix,scope,scopeId,table])
     const candidates=useMemo(()=>{
-      const roots=new Set([scene.boundary?.id,input?.scopeId])
-      if(!scene.boundary) for(const n of scene.nodes)roots.add(n.id)
+      const roots=new Set([base.boundary?.id,input?.scopeId])
+      if(!base.boundary) for(const n of base.nodes)roots.add(n.id)
       return [...roots].filter(id=>ix.calls.has(id)).map(id=>({id,inputs:traceStudioInput(record,ix,id,null,undefined,flow).inputs}))
-    },[scene,record,ix,input?.scopeId,flow])
+    },[base,record,ix,input?.scopeId,flow])
     const seed=useMemo(()=>record.static && input ? studioShapeHint(input.hint||'') : undefined,[record,input])
     const trace=useMemo(()=>input && ix.calls.has(input.scopeId) ? traceStudioInput(record,ix,input.scopeId,input.index,seed??undefined,flow) : null,[record,ix,input,seed,flow])
     const related=useMemo(()=>{
@@ -1029,11 +1052,11 @@ export function createArchitecture(React, api, Formula) {
     const lastGroup=scene.positions.get(lastOpen)?.node
     useLayoutEffect(()=>{ if(formula && (formula.callId!==selected || !active)) show(null) },[selected,formula,active])
     const box = () => ({w:canvas.current.clientWidth,h:canvas.current.clientHeight})
-    function fit(all) {
+    function fit(all,layout=scene) {
       const {w,h} = box()
       if (!w || !h) return
-      const z = Math.max(all ? .00001 : .79,Math.min(1.18,(w-32)/(scene.width||1),(h-30)/(scene.height||1)))
-      move({x:(w-scene.width*z)/2,y:Math.min((h-scene.height*z)/2,h-16-scene.height*z),z})
+      const z = Math.max(all ? .00001 : .79,Math.min(1.18,(w-32)/(layout.width||1),(h-30)/(layout.height||1)))
+      move({x:(w-layout.width*z)/2-(layout.left||0)*z,y:Math.min((h-layout.height*z)/2,h-16-layout.height*z)-(layout.top||0)*z,z})
     }
     function center(point) {
       if (!point) return
@@ -1158,8 +1181,8 @@ export function createArchitecture(React, api, Formula) {
       }
       if(restore.current) {
         move(restore.current);restore.current=null
-      } else if(previous.w && previous.h && previousScene.current!==scene)position(previous)
-      previousScene.current=scene
+      } else if(previous.w && previous.h && previousScene.current!==base)position(previous)
+      previousScene.current=base
       const resize = new ResizeObserver(() => {
         const {w,h} = box()
         if (!w || !h) return
@@ -1172,9 +1195,10 @@ export function createArchitecture(React, api, Formula) {
           // An input trail can consume another row. Keep a previously fitted
           // model in view, without overriding a manually panned or zoomed view.
           const oldWidth=scene.width*v.z,oldHeight=scene.height*v.z
-          if(v.x>=0&&v.y>=0&&v.x+oldWidth<=w-dw+1&&v.y+oldHeight<=h-dh+1){
+          const left=v.x+(scene.left||0)*v.z,top=v.y+(scene.top||0)*v.z
+          if(left>=0&&top>=0&&left+oldWidth<=w-dw+1&&top+oldHeight<=h-dh+1){
             const z=Math.min(v.z,Math.max(.00001,(w-32)/(scene.width||1)),Math.max(.00001,(h-32)/(scene.height||1)))
-            return {x:(w-scene.width*z)/2,y:(h-scene.height*z)/2,z}
+            return {x:(w-scene.width*z)/2-(scene.left||0)*z,y:(h-scene.height*z)/2-(scene.top||0)*z,z}
           }
           return {...v,x:v.x+dw/2,y:v.y+dh/2}
         })
@@ -1183,12 +1207,13 @@ export function createArchitecture(React, api, Formula) {
       resize.observe(el)
       function wheel(e) {
         e.preventDefault()
+        if(editor.gesture.current)return
         const b = el.getBoundingClientRect()
         zoom(e.deltaY>0 ? .88 : 1/.88,e.clientX-b.left,e.clientY-b.top)
       }
       el.addEventListener('wheel',wheel,{passive:false})
       return () => { resize.disconnect(); el.removeEventListener('wheel',wheel) }
-    },[scene,active])
+    },[base,scene,active])
     useLayoutEffect(()=>{
       if(!active || !ix.calls.has(selected))return
       if(record.static ? !locateToken || located.current===locateToken : previousSelection.current===selected)return
@@ -1279,6 +1304,7 @@ export function createArchitecture(React, api, Formula) {
         (record.static && !!traceStudioInput(record,ix,n.call.id,null,undefined,flow).inputs[n.port]))
       const pressed=colour==='selected'
       const end=h('g',{key:n.id,className:'arch-end',transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,
+        'data-arrange':studioNodeKey(n),
         'data-pause':live?.state==='current'||undefined,'data-live':live?.state,
         ...action(`${t(canTrace?'追踪':'选择')}${label}`,()=>{
           if(pressed)return chooseInput(null,null)
@@ -1328,7 +1354,7 @@ export function createArchitecture(React, api, Formula) {
       const textX=n.width/2+(n.badgeWidth-(control?32:desc?24:0))/2
       return h('g',{key:n.id,transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,'data-related':trace?!!colour:undefined,className:'arch-card','data-pause':observed?.hit?.kind},
         n.inside && h('rect',{className:'arch-frame',width:n.width,height:n.height,rx:16}),
-        h('g',{className:'arch-pick',...action(`${t('选择')} ${n.name}`,pick,{'aria-pressed':colour==='selected','data-containing':!activePort&&n.id===ancestor,'data-alert':!!n.call.alert})},
+        h('g',{className:'arch-pick','data-arrange':studioNodeKey(n),...action(`${t('选择')} ${n.name}`,pick,{'aria-pressed':colour==='selected','data-containing':!activePort&&n.id===ancestor,'data-alert':!!n.call.alert})},
           h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,
             observed && `${t('实测')} · ${condition(observed.call)} · ${architectureMeasuredLabel(observed.enter,Infinity,t)} → ${observed.hit?.kind==='enter'?t('待计算'):architectureMeasuredLabel(observed.exit,Infinity,t)}`,
             `${debug?t('静态端口')+' · ':''}${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
@@ -1344,7 +1370,7 @@ export function createArchitecture(React, api, Formula) {
           !control && desc && text(n.width-18,y+9,'ƒ','arch-fn')),
         control && h('g',{className:'arch-toggle',transform:at(n.width-33,y-12),...action(label,open,{'aria-expanded':expanded})},
           h('title',null,label),h('rect',{width:27,height:27,rx:8}),h('path',{d:expanded?'M7 13.5h13':'M7 13.5h13M13.5 7v13'})),
-        n.inside && h('g',{transform:at((n.width-n.inside.width)/2,n.header+4)},draw(n.inside)),
+        n.inside && h('g',{transform:at((n.width-n.inside.width)/2-(n.inside.left||0),n.header+4-(n.inside.top||0))},draw(n.inside)),
         debug && marker(n,'enter',observed),debug && marker(n,'exit',observed))
     }
     function wireTitle(edge) {
@@ -1467,10 +1493,12 @@ export function createArchitecture(React, api, Formula) {
         table && shapeTable())
     }
     const current = formula && formula.callId===selected && scene.positions.has(selected) ? ix.calls.get(selected) : null
-    return h('div',{className:'dls-arch',onKeyDown:e=>{if (e.key==='Escape') show(null)}},
+    return h('div',{className:'dls-arch',onKeyDown:e=>{if (e.key==='Escape') show(null)},
+      onKeyDownCapture:e=>{if(e.target.closest('.arch-svg,.arch-tools')&&!e.target.isContentEditable)editor.handleKey(e)}},
       h('div',{className:'arch-tools'},
         btn('缩小结构图','−',()=>zoom(.8)),h('span',null,`${Math.round(view.z*100)}%`),btn('放大结构图','＋',()=>zoom(1.25)),
         btn('适应全部结构',scope?'适应':'全图',()=>fit(true)),btn('居中结构图','居中',()=>fit(false)),
+        editor.tools,
         btn(record.static?'定位选中模块':'定位选中调用',ancestor?'展开并定位':'定位',()=>locate(),!chosen||selected===scene.root?.id),
         btn('收起一级','收起一级',()=>toggle(lastOpen,opened.has(`dot:${lastOpen}`)),!lastGroup),
         btn('收起全部模块','收起全部',()=>{show(null);setOpened(new Set())},!lastGroup&&!current),
@@ -1488,14 +1516,7 @@ export function createArchitecture(React, api, Formula) {
       (!debug||showTools||trace) && tracePanel(),
       h('div',{className:'arch-area'},
         h('svg',{className:'arch-svg',ref:canvas,width:'100%',height:'100%',tabIndex:0,'aria-label':t('模型结构图，方向键平移，加减键缩放'),
-          onPointerDown:e=>{
-            if (e.button!==0 || e.target.closest('[role=button]')) return
-            show(null)
-            e.currentTarget.setPointerCapture(e.pointerId)
-            drag.current = [e.clientX-view.x,e.clientY-view.y]
-          },
-          onPointerMove:e=>{if (drag.current) move({...view,x:e.clientX-drag.current[0],y:e.clientY-drag.current[1]})},
-          onLostPointerCapture:()=>{drag.current=null},
+          ...editor.props,
           onKeyDown:e=>{
             const delta = {ArrowLeft:[48,0],ArrowRight:[-48,0],ArrowUp:[0,48],ArrowDown:[0,-48]}[e.key]
             if (delta) move(v=>({...v,x:v.x+delta[0],y:v.y+delta[1]}))
@@ -1508,11 +1529,12 @@ export function createArchitecture(React, api, Formula) {
           h('defs',null,[false,true].map(hot=>h('marker',{key:String(hot),id:arrow+(hot?'-lit':''),
             markerWidth:hot?13:8,markerHeight:hot?12:8,refX:hot?12:7,refY:hot?6:4,orient:'auto',markerUnits:'userSpaceOnUse'},
             h('path',{d:hot?'M0 0L13 6L0 12Z':'M0 0L8 4L0 8Z',className:'arch-head','data-lit':hot})))),
-          h('g',{transform:`${at(view.x,view.y)} scale(${view.z})`},draw(scene))),
+          h('g',{transform:`${at(view.x,view.y)} scale(${view.z})`},draw(scene),editor.overlay)),
+        editor.feedback&&h('div',{className:'arch-layout-status',role:'status'},editor.feedback),
         !scene.nodes.length && h('div',{className:'arch-none'},t(record.static?'未识别到模块':'未采集到模块调用')),
         current && h('div',{className:'arch-formula',role:'region','aria-label':t('数学定义')},
           h(Formula,{key:`${selected}/${formula.leaf?.id||''}`,module:formula.leaf?.module||current.m,call:current,concept:!!formula.leaf,onClose:()=>show(null)}))),
-      h('div',{className:'arch-key'},h('span',{className:'arch-swatch','data-flow':'selected'},t('当前选中')),
+      h('div',{className:'arch-key'},h('span',{title:editor.hint},t('拖动排布 · Shift 多选 · Alt 取消吸附')),h('span',{className:'arch-swatch','data-flow':'selected'},t('当前选中')),
         h('span',{className:'arch-swatch','data-flow':'linked'},t('关联节点')),
         h('span',null,t(record.static?'↑ 源码依赖':'↑ 实际传递')),record.static && h('span',null,t('点线箭头 · 条件依赖')),h('span',null,t('┄ 包含子层')),h('span',null,t('虚线箭头 · 数学示意')),h('span',null,t('ƒ 基本算子公式')),h('span',null,t(record.static?'端口按声明和填写值推导 · ? 表示未知维度':'形状来自实测 · 缺少传递证据时留空'))))
   }

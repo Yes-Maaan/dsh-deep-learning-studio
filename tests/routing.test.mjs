@@ -98,6 +98,44 @@ function checkImprovement(t,routes,before){
   assert.ok(routes.ink<before.ink*.75)
 }
 
+test('六路入口与三路相加，同一行的两路外部输入就近接入双端口嵌入层',t=>{
+  const root={id:1,path:'',type:'Forecast',inputs:['history','environment','land','grid','clock','auxiliary'],
+    outputs:['product','class'],inRefs:[[0,2],[1,5],[2,3],[3,5],[4,4]],outRefs:[[0,9],[1,10]],portEdges:[]}
+  const graph={nodes:[root],edges:[],warnings:[]}
+  for(const [path,type,inputs] of [
+    ['local','Conv2d'],['static','Conv2d'],['time','Sequential'],['env','CubeEmbed',['coarse','grid']],
+    ['blocks','ModuleList',['x','condition']],['norm','RMSNorm'],['decode','Sequential'],['predict','Conv2d'],['classify','Conv2d']
+  ])graph.nodes.push({id:graph.nodes.length+1,parent:1,path,type,inputs:inputs||['input'],outputs:['output']})
+  graph.nodes[5].layers=2
+  graph.nodes[5].derivedPorts={routing:{merges:[{index:0,count:3,operation:'add'}]}}
+  for(const [from,to,fromPort=0,toPort=0] of [[1,2],[1,5,1],[1,3,2],[1,5,3,1],[1,4,4],
+    [2,6],[3,6],[4,6,0,1],[5,6],[6,7],[7,8],[8,9],[8,10],[9,1],[10,1,0,1]]){
+    root.portEdges.push({from,to,fromPort,toPort})
+    if(from!==1&&to!==1)graph.edges.push({from,to})
+  }
+  const shapes=[[1,3,3,32,32],[1,3,70,8,8],[1,32,32],[1,32,32,2],[1,4]]
+  const features=[1,32,32,32],inputs=[shapes,[[1,9,32,32]],[[1,1,32,32]],[[1,4]],[shapes[1],shapes[3]],[features,[1,32]]]
+  const flow={nodes:Object.fromEntries(graph.nodes.map(n=>[n.id,{
+    inputs:n.inputs.map((name,i)=>n===root&&i===5?{name,control:'bool'}:{name,shape:inputs[n.id-1]?.[i]||features}),
+    outputs:n.outputs.map(name=>({name,shape:n.id===4?[1,32]:features}))
+  }]))}
+  const {record,ix}=studioSourceIndex(graph)
+  // Baselines from 0.12.0 for specific dimensions, names only and inferred ports.
+  for(const [variant,crossings,ink,width] of [[flow,3,2995,1311.5],[undefined,1,2574,1066.5],[studioShapeFlow(graph),1,2606,1176.5]]){
+    const s=architectureLayout(record,ix,new Set(),undefined,null,{flow:variant})
+    const routes=inspectRoutes(s)
+    t.diagnostic(`${routes.edges} 条边，交叉 ${crossings} → ${routes.crossings}，总线长 ${ink} → ${routes.ink}，宽度 ${width} → ${routes.width}`)
+    assert.equal(routes.edges,15)
+    assert.equal(routes.crossings,0)
+    assert.ok(routes.ink<ink && routes.width<=width)
+    assert.equal(s.links.some(e=>e.a.id==='inputs5'),false)
+    assert.deepEqual(s.links.filter(e=>e.b.id===5).map(e=>[e.a.port,e.input]),[[1,0],[3,1]])
+    assert.ok(s.positions.get(6).node.details.some(text=>text.includes('3 路相加')))
+    assert.deepEqual(s.links.filter(e=>e.b.id===6&&e.input===0).map(e=>e.a.id).sort(),[2,3,5])
+    assert.deepEqual(s.links.filter(e=>e.b.id===6&&e.input===1).map(e=>e.a.id),[4])
+  }
+})
+
 test('图像主干、时间和条件嵌入逐层注入，保留双输出端口及长分支',t=>{
   const routes=branching(['image','step','mask','context'],[
     ['time_embed',['step']],['context_embed',['context']],['patch_embed',['image']],

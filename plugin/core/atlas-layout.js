@@ -708,7 +708,7 @@ function archRouteCost(scene,rows){
 
 // Sort coordinates, never the calls or their ports. Account for both ends
 // of each wire so a multi-output producer can guide the next row as well.
-function archSweep(rows,links,forward){
+function archSweep(rows,links,forward,guides){
   const adjacent=new Map()
   for(const e of links)if(!e.feedback){
     const n=forward?e.b:e.a
@@ -717,17 +717,24 @@ function archSweep(rows,links,forward){
   }
   for(const row of forward?rows:[...rows].reverse()){
     if(row.items.length<2)continue
+    let middle
     const ranked=row.items.map(n=>{
       let sum=0,total=0
       for(const e of adjacent.get(n)||[]){
-        const shift=archPort(e.a,true,e.output)-archPort(e.b,false,e.input)
+        const shift=archPort(e.a,true,e.output)-(guides?.get(e)??archPort(e.b,false,e.input))
         const weight=1/(e.b.rank-e.a.rank)
         sum+=shift*weight;total+=weight
+      }
+      // An unconnected boundary (e.g. a boolean switch) need not push the
+      // first or last wired input off its preferred column.
+      if(guides&&!total&&n.field==='inputs'){
+        middle??=(Math.min(...row.items.map(x=>x.x))+Math.max(...row.items.map(x=>x.x+x.width)))/2
+        return {n,aim:middle}
       }
       return {n,aim:n.x+n.width/2+(total?(forward?sum:-sum)/total:0)}
     })
     ranked.sort((a,b)=>a.aim-b.aim||a.n.x-b.n.x)
-    if(row.items.every(n=>n.field)){archPack(ranked);continue}
+    if(guides||row.items.every(n=>n.field)){archPack(ranked);continue}
     let x=Math.min(...row.items.map(n=>n.x))
     for(const {n} of ranked){
       n.x=x;x+=n.width+26
@@ -739,14 +746,14 @@ function archSelectRoute(nodes,rows,links){
   // Bound the pairwise crossing check and reserve the fast path for chains.
   if(links.length>120||nodes.length>96||!rows.some(row=>row.items.length>1&&row.items.some(n=>!n.field)))return archRoute(nodes,rows,links)
   let best,score,initial
-  function consider(local){
+  function consider(local,limit=initial){
     const copies=new Map(nodes.map(n=>[n,{...n}]))
     const trialRows=rows.map(row=>({...row,items:row.items.map(n=>copies.get(n))}))
     const trialLinks=links.map(e=>({...e,a:copies.get(e.a),b:copies.get(e.b)}))
     const trial=archRoute([...copies.values()],trialRows,trialLinks,local)
     const cost=archRouteCost(trial,trialRows)
     initial??=cost
-    if(cost.length<=initial.length && (!score || cost.crossings<score.crossings ||
+    if((!limit||cost.length<=limit.length) && (!score || cost.crossings<score.crossings ||
       cost.crossings===score.crossings&&cost.length<score.length)){
       best=trial;score=cost
     }
@@ -759,6 +766,17 @@ function archSelectRoute(nodes,rows,links){
   for(const forward of [true,false]){
     archSweep(rows,links,forward)
     consider(true)
+  }
+  // The final receiver may sit behind another card. Order bypasses by their
+  // actual vertical lanes so late boundary inputs can sit between them.
+  if(score.crossings){
+    const guides=new Map()
+    best.links.forEach((e,i)=>{if(e.lane!=null&&!e.feedback)guides.set(links[i],e.lane)})
+    if(guides.size){
+      best.nodes.forEach((n,i)=>{nodes[i].x=n.x})
+      archSweep(rows,links,false,guides)
+      consider(true,score)
+    }
   }
   return best
 }

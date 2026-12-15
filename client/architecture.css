@@ -73,6 +73,16 @@
 .dls-arch .arch-head[data-lit=true] { fill:var(--arch-route); }
 .dls-arch .arch-frame { fill:color-mix(in srgb,var(--paper) 9%,var(--dls-surface)); stroke:var(--rim); stroke-dasharray:5 4; stroke-width:1.7; }
 .dls-arch .arch-svg [role=button] { cursor:pointer; outline:none; }
+.dls-arch .arch-svg [data-arrange] {cursor:grab;}
+.dls-arch .arch-svg[data-dragging=true] [data-arrange] {cursor:grabbing;}
+.dls-root .dls-arch .arch-tools .arch-align {width:auto;max-width:110px;min-height:27px;padding:3px 5px;font-size:12px;}
+.dls-arch .arch-align:disabled {opacity:.65;}
+.dls-arch .arch-tools .arch-multi[aria-pressed=true] {color:var(--dls-brand);background:var(--dls-accent);border-color:var(--dls-brand);}
+.dls-arch .arch-arrangement :is(rect,line) {vector-effect:non-scaling-stroke;fill:none;stroke:var(--dls-brand);stroke-width:1.6;}
+.dls-arch .arch-arrangement line {stroke-width:1.3;stroke-dasharray:6 3;}
+.dls-arch .arch-arrangement[data-conflict=true] rect {stroke:var(--dls-error);stroke-width:2.5;}
+.dls-arch .arch-layout-status {position:absolute;bottom:10px;left:50%;transform:translateX(-50%);pointer-events:none;
+  max-width:94%;padding:4px 10px;font-size:12px;border-radius:6px;background:var(--dls-surface);border:1px solid var(--dls-stroke);}
 .dls-arch .arch-body, .dls-arch .arch-end rect { fill:var(--paper); stroke:var(--rim); stroke-width:1.5; }
 .dls-arch .arch-pick[data-alert=true] .arch-body { stroke:var(--dls-error); stroke-width:3; }
 .dls-arch .arch-pick[data-containing=true] .arch-body { stroke:var(--dls-brand); stroke-width:3; stroke-dasharray:7 3; }
