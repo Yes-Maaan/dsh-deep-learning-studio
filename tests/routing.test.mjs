@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {archPort,architectureLayout,architectureLivePorts,architectureTraceLink} from '../client/architecture.mjs'
-import {studioArrangeScene} from '../client/arrangement.mjs'
+import {studioArrangeScene,studioLayoutConflicts} from '../client/arrangement.mjs'
 import {studioSourceIndex} from '../client/source-index.mjs'
 import {studioShapeFlow} from '../plugin/core/shape-flow.js'
 import {traceStudioInput} from '../client/trace.mjs'
@@ -213,6 +213,54 @@ test('六路入口与三路相加，同一行的两路外部输入就近接入�
     assert.deepEqual(s.links.filter(e=>e.b.id===6&&e.input===0).map(e=>e.a.id).sort(),[2,3,5])
     assert.deepEqual(s.links.filter(e=>e.b.id===6&&e.input===1).map(e=>e.a.id),[4])
   }
+})
+
+test('共享入口的五个独立分支并排，宽卡汇合和控制旁路不交叉',()=>{
+  for(const order of ['AEBCDFGH','DCBEAHGF'])for(const joined of [true,false])for(const shared of [true,false]){
+    const id=name=>order.indexOf(name)+2
+    const root={id:1,path:'',type:'Net',inputs:['x','step','site','aux','enabled'],outputs:['result'],inRefs:[],outRefs:[[0,id('H')]],portEdges:[]}
+    const graph={nodes:[root],edges:[],warnings:[]},flow={nodes:{}}
+    for(const name of order)graph.nodes.push({id:id(name),parent:1,path:order[0]==='A'?name:`module_${id(name)}_renamed`,type:'Stage',
+      inputs:name==='F'?['main','features','time_embedding','site','extra']:name==='G'?['value','skip','time','enabled']:['x'],
+      outputs:name==='F'?['value','state']:['output']})
+    for(const n of graph.nodes)flow.nodes[n.id]={inputs:n.inputs.map(name=>name==='enabled'?{name,control:'bool'}:{name,shape:[2,32,64,64]})}
+    for(const [port,name,toPort=0] of [[0,'A'],[0,'B'],[1,'C'],[2,'D'],[3,'E'],[4,'G',3]]){
+      root.inRefs.push([port,id(name)])
+      root.portEdges.push({from:1,fromPort:port,to:id(name),toPort})
+    }
+    for(const [src,dst,toPort] of [['A','F',0],['E','F',1],['C','F',2],['D','F',shared?2:3],['C','G',2],['B','G',1],['G','H',0]]){
+      const from=id(src),to=id(dst)
+      graph.edges.push({from,to});root.portEdges.push({from,to,fromPort:0,toPort})
+    }
+    if(joined){
+      graph.edges.push({from:id('F'),to:id('G')})
+      root.portEdges.push({from:id('F'),fromPort:1,to:id('G'),toPort:0})
+    }
+    root.portEdges.push({from:id('H'),fromPort:0,to:1,toPort:0})
+    const {record,ix}=studioSourceIndex(graph)
+    const expected=root.portEdges.map(e=>[e.from===1?`inputs${e.fromPort}`:e.from,e.from===1?0:e.fromPort,
+      e.to===1?'outputs0':e.to,e.toPort]).sort()
+    for(const variant of [flow,undefined]){
+      const scene=architectureLayout(record,ix,new Set(),undefined,null,{flow:variant})
+      const label=`${order}, joined=${joined}, shared=${shared}, shapes=${!!variant}`
+      assert.equal(inspectRoutes(scene).crossings,0,label)
+      assert.deepEqual(studioLayoutConflicts(scene),{crossings:0,contacts:0},label)
+      assert.deepEqual([...'ABCDE'].map(k=>scene.positions.get(id(k)).node.rank),[1,1,1,1,1],label)
+      assert.ok(scene.links.every(e=>e.a.y>e.b.y+e.b.height),label)
+      assert.deepEqual(scene.links.map(e=>[e.a.id,e.output,e.b.id,e.input]).sort(),expected)
+      assert.deepEqual(scene.positions.get(id('F')).node.details,[])
+      if(variant)assert.deepEqual(scene.positions.get(id('G')).node.slots.inputs.pins,[3])
+    }
+  }
+})
+
+test('三对三全连接的非平面图保留所有依赖和不可避免的交叉',()=>{
+  const routes=branching(['x','y','z'],[
+    ['a',['x']],['b',['y']],['c',['z']],
+    ['p',['a','b','c']],['q',['a','b','c']],['r',['a','b','c']]
+  ],['p','q','r'])
+  assert.equal(routes.edges,15)
+  assert.ok(routes.crossings>0)
 })
 
 test('图像主干、时间和条件嵌入逐层注入，保留双输出端口及长分支',t=>{

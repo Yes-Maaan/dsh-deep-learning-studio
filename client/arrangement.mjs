@@ -115,6 +115,60 @@ export function studioArrangeScene(base,points,port){
   return {...scene,positions,entries,collision}
 }
 
+// Manual paths have no ranks or channel numbers. Compare the final ink in
+// each frame, ignoring joins on a shared port. Run only on explicit tidy.
+export function studioLayoutConflicts(scene){
+  let crossings=0,contacts=0,budget=1_000_000
+  function frame(group){
+    if(group.attention)return
+    const lines=[],cuts=new Set(),touches=new Set()
+    for(const e of group.links){
+      let x=e.x1,y=e.a.y
+      for(const [,axis,value] of e.path.matchAll(/([HV])(-?[\d.]+(?:e[+-]?\d+)?)/gi)){
+        const u=axis==='H'?+value:x,v=axis==='V'?+value:y
+        if(x===u&&y===v)continue
+        // A zero-length turn in SVG can split a straight crossing in two.
+        const last=lines.at(-1)
+        if(last?.e===e&&last.axis===axis){
+          last.x0=Math.min(last.x0,u);last.x1=Math.max(last.x1,u)
+          last.y0=Math.min(last.y0,v);last.y1=Math.max(last.y1,v)
+        }else lines.push({e,axis,x0:Math.min(x,u),x1:Math.max(x,u),y0:Math.min(y,v),y1:Math.max(y,v)})
+        x=u;y=v
+      }
+    }
+    lines.sort((a,b)=>a.x0-b.x0)
+    for(let i=0;i<lines.length;i++){
+      const a=lines[i],e=a.e
+      for(let j=i+1;j<lines.length&&lines[j].x0<=a.x1;j++){
+        if(--budget<0)return
+        const b=lines[j],f=b.e
+        if(e===f||b.y0>a.y1||b.y1<a.y0)continue
+        if(e.a===f.a&&e.output===f.output&&(e.output!=null||e.a.outputs?.length===1))continue
+        const x=b.x0,y=Math.max(a.y0,b.y0)
+        if(e.b===f.b&&e.input===f.input&&x===e.x2&&x===f.x2)continue
+        const h=a.axis==='H'?a:b,v=h===a?b:a
+        const proper=a.axis!==b.axis&&x>h.x0&&x<h.x1&&y>v.y0&&y<v.y1
+        const conflicts=proper?cuts:touches
+        conflicts.add(`${x}/${y}`)
+      }
+    }
+    crossings+=cuts.size;contacts+=touches.size
+    for(const n of group.nodes)if(n.inside&&budget>=0)frame(n.inside)
+  }
+  frame(scene)
+  return budget<0?null:{crossings,contacts}
+}
+
+export function studioPreferManual(current,base){
+  if(current.collision)return false
+  const auto=studioLayoutConflicts(base)
+  if(!auto)return null
+  if(!auto.crossings&&!auto.contacts)return false
+  const manual=studioLayoutConflicts(current)
+  if(!manual)return null
+  return manual.crossings<auto.crossings || manual.crossings===auto.crossings&&manual.contacts<auto.contacts
+}
+
 function layoutShift(result,node,dx,dy){
   const key=studioNodeKey(node),[x,y]=result.get(key)||[0,0]
   const offset=[x+dx,y+dy]

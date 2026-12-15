@@ -678,7 +678,7 @@ function archTracks(row) {
 // Keep a skip connection in a free vertical corridor across just the rows
 // it spans. A connection spanning several rows needs the *same* gap in all
 // of them. Distinct trunks with overlapping lifetimes need separate lanes.
-function archCorridor(route,nodes,links,lanes,fallback){
+function archCorridor(route,nodes,links,lanes,fallback,alternate){
   if(route.feedback)return fallback
   const blocked=[]
   for(const n of nodes)if(n.rank>route.lo&&n.rank<route.hi)blocked.push([n.x-12,n.x+n.width+12])
@@ -702,10 +702,10 @@ function archCorridor(route,nodes,links,lanes,fallback){
   }
   const cost=x=>points.reduce((total,p)=>total+Math.abs(x-p),0)
   const delta=cost(low)-cost(high)
-  return delta<0||delta===0&&route.side==='left'?low:high
+  return (delta<0||delta===0&&route.side==='left')!==alternate?low:high
 }
 
-function archRoute(nodes,rows,links,local=false){
+function archRoute(nodes,rows,links,local=false,detour){
   const sides={left:[],right:[]}
   let left=Infinity,right=-Infinity
   for(const n of nodes){left=Math.min(left,n.x);right=Math.max(right,n.x+n.width)}
@@ -736,7 +736,7 @@ function archRoute(nodes,rows,links,local=false){
     if(i<0)i=lanes.length
     lanes[i]=route.hi
     const outer=route.side==='left'?left-22-i*15:right+22+i*15
-    const x=local?archCorridor(route,nodes,links,occupied,outer):outer
+    const x=local?archCorridor(route,nodes,links,occupied,outer,route.edges.includes(detour)):outer
     if(local)occupied.push({x,lo:route.lo,hi:route.hi})
     for(const e of route.edges)e.lane=x
   }
@@ -785,7 +785,7 @@ function archRoute(nodes,rows,links,local=false){
 // Evaluate the routed geometry, not just inversions of card centres. Shared
 // fan-outs cost no crossing, and crossings at a common position count once.
 function archRouteCost(scene,rows){
-  const horizontal=[],vertical=[],crossings=new Set()
+  const horizontal=[],vertical=[],crossings=new Set(),contacts=new Set()
   let length=0
   function bar(x,z,y,i){
     if(x!==z)horizontal.push([Math.min(x,z),Math.max(x,z),y,i])
@@ -809,10 +809,17 @@ function archRouteCost(scene,rows){
     if(x<l||x>r||y<t||y>b||i===j)continue
     const a=scene.links[i],other=scene.links[j]
     if(a.a===other.a && a.output===other.output && (a.output!=null||a.a.outputs.length===1) && !!a.conditional===!!other.conditional)continue
-    if(a.b===other.b&&a.input===other.input&&x===a.x2)continue
-    crossings.add(`${x}/${y}`)
+    if(a.b===other.b&&a.input===other.input&&(a.input!=null||a.b.inputs.length===1)&&x===a.x2)continue
+    const points=x>l&&x<r&&y>t&&y<b?crossings:contacts
+    points.add(`${x}/${y}`)
   }
-  return {crossings:crossings.size,length}
+  return [crossings.size,contacts.size,length,scene.width+scene.height]
+}
+
+function archBetter(cost,score){
+  if(!score)return true
+  const i=cost.findIndex((v,i)=>v!==score[i])
+  return i>=0&&cost[i]<score[i]
 }
 
 // Sort coordinates, never the calls or their ports. Account for both ends
@@ -851,31 +858,31 @@ function archSweep(rows,links,forward,guides){
   }
 }
 
-function archSelectRoute(nodes,rows,links,columns){
+function archSelectRoute(nodes,rows,links,columns,search){
   // Bound the pairwise crossing check and reserve the fast path for chains.
   const sweep=!columns&&rows.some(row=>row.items.length>1&&row.items.some(n=>!n.field))
   const multi=nodes.some(n=>n.slots&&(n.slots.inputs.data.length>1||n.slots.outputs.data.length>1))
-  if(links.length>120||nodes.length>96||!sweep&&!multi){
+  if(links.length>120||nodes.length>96||!sweep&&!multi&&!search.best){
     if(multi){archOrderPorts(links,false);archOrderPorts(links,true)}
     return archRoute(nodes,rows,links)
   }
-  let best,score,initial
-  function consider(local,limit=initial){
+  let best,score
+  function consider(local,detour){
     const copies=new Map(nodes.map(n=>[n,{...n}]))
     const trialRows=rows.map(row=>({...row,items:row.items.map(n=>copies.get(n))}))
     const trialLinks=links.map(e=>({...e,a:copies.get(e.a),b:copies.get(e.b)}))
-    const trial=archRoute([...copies.values()],trialRows,trialLinks,local)
+    const trial=archRoute([...copies.values()],trialRows,trialLinks,local,detour==null?null:trialLinks[detour])
     const cost=archRouteCost(trial,trialRows)
-    initial??=cost
-    if((!limit||cost.length<=limit.length) && (!score || cost.crossings<score.crossings ||
-      cost.crossings===score.crossings&&cost.length<score.length)){
+    if(archBetter(cost,score)){
       best=trial;score=cost
+      if(archBetter(cost,search.score)){search.best=trial;search.score=cost}
     }
   }
+  const conflicts=()=>score[0]||score[1]
   consider(false)
   // A straight residual chain with one delayed input can already have a
   // single aligned rail and zero crossings. Keep that rail continuous.
-  if(!initial.crossings&&(!sweep||!rows.some(row=>row.items.filter(n=>!n.field).length>1)))return best
+  if(!conflicts()&&(!sweep||!rows.some(row=>row.items.filter(n=>!n.field).length>1)))return best
   if(sweep){
     consider(true)
     for(const forward of [true,false]){
@@ -885,28 +892,73 @@ function archSelectRoute(nodes,rows,links,columns){
   }
   // The final receiver may sit behind another card. Order bypasses by their
   // actual vertical lanes so late boundary inputs can sit between them.
-  if(sweep&&score.crossings){
+  if(sweep&&conflicts()){
     const guides=new Map()
     best.links.forEach((e,i)=>{if(e.lane!=null&&!e.feedback)guides.set(links[i],e.lane)})
     if(guides.size){
       best.nodes.forEach((n,i)=>{nodes[i].x=n.x})
       archSweep(rows,links,false,guides)
-      consider(true,score)
+      consider(true)
     }
   }
   // Keep the best existing card placement. Compare a bounded set of port
   // sweeps on the actual paths, including frames with one card per rank.
-  if(multi&&score.crossings){
+  if(multi&&conflicts()){
     const base=best
     for(const first of [false,true]){
-      if(!score.crossings)break
+      if(!conflicts())break
       base.nodes.forEach((n,i)=>{nodes[i].x=n.x;nodes[i].slots=n.slots})
       for(const output of [first,!first]){
         if(!archOrderPorts(links,output,base.links))continue
-        consider(false,null)
-        if(score.crossings)consider(true,null)
-        if(!score.crossings)break
+        consider(false)
+        if(conflicts())consider(true)
+        if(!conflicts())break
       }
+    }
+  }
+  if(search.small&&sweep&&conflicts()){
+    // Try both orientations of shared-source groups, with the longest
+    // bypasses outside. Each adjacent swap starts from the best trial so far.
+    const restore=()=>best.nodes.forEach((n,i)=>{nodes[i].x=n.x;nodes[i].slots=n.slots})
+    const source=new Map(),reach=new Map()
+    for(const {a,b,output} of links){
+      const key=output==null?null:`${a.id}/${output}`
+      source.set(b,source.has(b)&&source.get(b)!==key?null:key)
+      reach.set(a,Math.max(reach.get(a)||0,b.rank))
+    }
+    const span=n=>reach.get(n)??n.rank
+    for(const row of rows){
+      if(row.items.length<2||!row.items.some(n=>!n.field))continue
+      restore()
+      const ordered=[...row.items].sort((a,b)=>a.x-b.x),groups=new Map()
+      for(const n of ordered){
+        const key=source.get(n)??n
+        if(!groups.has(key))groups.set(key,[])
+        groups.get(key).push(n)
+      }
+      const spread=[...groups.values()].sort((a,b)=>b.length-a.length||Math.max(...a.map(span))-Math.max(...b.map(span)))
+      const grouped=spread.flatMap(g=>g.sort((a,b)=>span(b)-span(a)))
+      const left=ordered[0].x
+      function tryOrder(group){
+        restore()
+        let x=left
+        for(const n of group){n.x=x;x+=n.width+26}
+        archOrderPorts(links,false);archOrderPorts(links,true)
+        if(rows[0].items.every(n=>n.field))archSweep([rows[0]],links,false)
+        consider(true)
+        if(conflicts())consider(false)
+      }
+      tryOrder([...grouped].reverse());tryOrder(grouped)
+      for(let i=1;i<row.items.length&&conflicts();i++){
+        restore()
+        const swapped=[...row.items].sort((a,b)=>a.x-b.x)
+        swapped.splice(i-1,2,swapped[i],swapped[i-1])
+        tryOrder(swapped)
+      }
+    }
+    // Move one trunk at a time to the other free side of its obstacle.
+    for(let i=0;i<links.length&&conflicts();i++)if(best.links[i].lane!=null){
+      restore();consider(true,i)
     }
   }
   return best
@@ -936,12 +988,42 @@ function archArrange(inputs, cards, outputs, links) {
     return shown
   }
   inputs=visible(inputs);outputs=visible(outputs)
-  const nodes = [...inputs,...cards,...outputs], rows = [], preceding = new Map()
+  const nodes = [...inputs,...cards,...outputs], preceding = new Map()
   for (const link of links) {
     if (link.feedback) continue
     if (!preceding.has(link.b)) preceding.set(link.b, [])
     preceding.get(link.b).push(link.a)
   }
+  // Keep the compact three-card layout as a candidate. Only small DAGs
+  // compare it with uncapped longest-path ranks and a reverse consumer pass.
+  const search={small:nodes.length<=32&&links.length<=40&&!links.some(e=>e.feedback)}
+  const slots=search.small&&cards.map(n=>n.slots)
+  function arrange(ranks){
+    if(ranks)cards.forEach((n,i)=>{n.slots=slots[i]})
+    return archLayer(inputs,cards,outputs,links,nodes,preceding,search,ranks)
+  }
+  const baseline=arrange()
+  if(!search.small||!search.best)return baseline
+  const ranks=new Map(inputs.map(p=>[p,0])),next=new Map()
+  for(const e of links)if(!e.b.field){
+    if(!next.has(e.a))next.set(e.a,[])
+    next.get(e.a).push(e.b)
+  }
+  for(const n of cards)ranks.set(n,Math.max(inputs.length?1:0,...(preceding.get(n)||[]).map(a=>ranks.get(a)+1)))
+  if(cards.some(n=>ranks.get(n)!==n.rank))arrange(ranks)
+  if(!search.score[0]&&!search.score[1])return search.best
+  // A terminal branch can share a predecessor with a continuing branch.
+  // Give the latter an extra channel without inferring a link between them.
+  const sinks=new Set(cards.filter(n=>!links.some(e=>e.a===n)).map(n=>ranks.get(n)))
+  if(sinks.size)arrange(new Map(cards.map(n=>[n,ranks.get(n)+(sinks.has(ranks.get(n))&&next.has(n)?1:0)])))
+  const latest=new Map(ranks)
+  for(const n of [...cards].reverse())if(next.has(n))latest.set(n,Math.min(...next.get(n).map(b=>latest.get(b)-1)))
+  if(cards.some(n=>latest.get(n)!==ranks.get(n)))arrange(latest)
+  return search.best
+}
+
+function archLayer(inputs,cards,outputs,links,nodes,preceding,search,ranks){
+  const rows=[],limit=ranks?Infinity:3
   function place(node, rank) {
     node.rank = rank
     const row = rows[rank] ||= { items:[], width:0, height:0, tracks:0 }
@@ -952,11 +1034,11 @@ function archArrange(inputs, cards, outputs, links) {
   for (const p of inputs) place(p,0)
   let floor = inputs.length ? 1 : 0
   for (const n of cards) {
-    let rank = floor
+    let rank = ranks?.get(n)??floor
     for (const a of preceding.get(n) || []) rank = Math.max(rank,a.rank+1)
-    while (rows[rank]?.items.length >= 3) rank++
+    while (rows[rank]?.items.length >= limit) rank++
     place(n,rank)
-    while (rows[floor]?.items.length >= 3) floor++
+    while (rows[floor]?.items.length >= limit) floor++
   }
   const last = rows.length
   for (const p of outputs) place(p,last)
@@ -990,7 +1072,7 @@ function archArrange(inputs, cards, outputs, links) {
     }
   }
   archPlaceInputs(rows,inputs,outputs,links)
-  return archSelectRoute(nodes,rows,links,columns)
+  return archSelectRoute(nodes,rows,links,columns,search)
 }
 
 // Collapse parallel evidence at frame boundaries. Multiple descendants may

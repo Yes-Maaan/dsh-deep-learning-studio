@@ -1459,7 +1459,7 @@ function studioOverview(graph,scopeId,flow,options={}) {
     if(!children.has(p))children.set(p,[])
     children.get(p).push(n)
   }
-  const raw=byId.get(scopeId??all[0]?.id),root=raw?.derivedPorts?.routing?{...raw,...raw.derivedPorts.routing}:raw
+  const raw=byId.get(scopeId??all[0]?.id),root=!measured&&raw?.derivedPorts?.routing?{...raw,...raw.derivedPorts.routing}:raw
   const local=root && root.parent!=null && root.parent!==0
   const items=children.get(root?.id??0) || (root?[root]:[])
   const leaf=items[0]===root, nodes=[], owner=new Map(), edges=[], pairs=new Map()
@@ -1581,6 +1581,101 @@ function studioOverview(graph,scopeId,flow,options={}) {
     for(const n of inputNodes)link(n,card,n.conditional)
     for(const n of outputNodes)link(card,n,n.conditional)
   }
+  // Walk the original calls, not the collapsed cards. A precise port route
+  // supersedes the same pair's coarse summary. Never walk a join backwards.
+  const start=inputNodes[options.selectedPort]
+  if(start && root){
+    const work=[], seen=new Map(), routes=new Map()
+    function visit(card,possible){
+      if(!card)return
+      card.possible=card.active?card.possible&&possible:possible
+      card.active=true
+    }
+    function follow(a,b,possible){
+      const edge=pairs.get(`${a?.id}/${b?.id}`)
+      if(edge){
+        possible||=edge.conditional
+        edge.possible=edge.active?edge.possible&&possible:possible
+        edge.active=true
+      }
+      visit(b,possible)
+      return possible
+    }
+    visit(start,start.conditional)
+    if(topic){
+      const next=new Map()
+      for(const e of edges){if(!next.has(e.from))next.set(e.from,[]);next.get(e.from).push(e)}
+      const cards=new Map(nodes.map(n=>[n.id,n])), pending=[start]
+      for(const a of pending)for(const e of next.get(a.id)||[]){
+        const b=cards.get(e.to), before=b.possible
+        follow(a,b,a.possible||b.conditional)
+        if(before!==b.possible)pending.push(b)
+      }
+    }else if(leaf){
+      const card=owner.get(root.id)
+      if(!measured||flow?.nodes?.[root.id]?.inputs?.[start.port]?.evidence==='measured')follow(start,card,start.conditional)
+      if(!measured && outputNodes.length===1)follow(card,outputNodes[0],card.possible)
+    }else{
+      const localEdges=new Map()
+      if(!measured)for(const e of graph.edges||[]){
+        const parent=byId.get(e.from)?.parent
+        if(parent!==byId.get(e.to)?.parent)continue
+        if(!localEdges.has(parent))localEdges.set(parent,[])
+        localEdges.get(parent).push(e)
+      }
+      function boundary(node){
+        if(routes.has(node.id))return routes.get(node.id)
+        const r=measured?node:{...node,...node.derivedPorts?.routing}
+        const links=new Map(), exact=new Set(), multi=new Set()
+        const key=e=>`${e.from}/${e.to}/${e.from===r.id?e.fromPort:''}/${e.to===r.id?e.toPort:''}`
+        function add(e){
+          if(!links.has(e.from))links.set(e.from,[])
+          links.get(e.from).push(e)
+          if(e.fromPort>0)multi.add(e.from)
+        }
+        for(const e of [...(r.portEdges||[]),...(measured?[]:r.derivedPorts?.edges||[])]){add(e);exact.add(key(e))}
+        if(!measured){
+          const fallback=e=>{if(!exact.has(key(e)))add(e)}
+          for(const [fromPort,to] of r.inRefs||[])fallback({from:r.id,fromPort,to,conditional:r.conditionalInRefs?.some(([p,id])=>p===fromPort&&id===to)})
+          for(const [toPort,from] of r.outRefs||[])fallback({from,to:r.id,toPort,conditional:r.conditionalOutRefs?.some(([p,id])=>p===toPort&&id===from)})
+          for(const e of localEdges.get(r.id)||[])fallback(e)
+        }
+        const result={links,multi,returns:[...links.values()].some(list=>list.some(e=>e.to===r.id))}
+        routes.set(node.id,result);return result
+      }
+      work.push({scope:root,id:root.id,port:start.port,call:0,possible:start.conditional})
+      let budget=250000
+      for(const {scope,id,port,call,possible,outer} of work){
+        if(budget<=0)break
+        const key=`${outer?.key||''}/${scope.id}/${id}/${port}/${call}`
+        if(seen.has(key)&&(!seen.get(key)||possible))continue
+        seen.set(key,possible)
+        const {links,multi}=boundary(scope)
+        for(const e of links.get(id)||[]){
+          if(--budget<0)break
+          if((e.fromCall??0)!==call || (port!=null && (e.fromPort??(multi.has(id)?null:0))!==port))continue
+          const returning=e.to===scope.id, target=byId.get(e.to)
+          if(!target||(!returning&&target.parent!==scope.id))continue
+          let maybe=possible||!!e.conditional||!!target.conditional
+          if(scope===root)maybe=follow(id===scope.id?start:owner.get(id),returning?outputNodes[e.toPort]:owner.get(e.to),maybe)
+          if(returning){
+            if(outer)work.push({...outer,port:e.toPort,possible:maybe})
+            continue
+          }
+          const next={scope,id:e.to,call:e.toCall??0,possible:maybe,outer}
+          const nested=children.has(e.to)&&boundary(target)
+          if(nested && (measured||nested.links.has(e.to))){
+            const input=e.toPort??(nested.multi.has(e.to)?null:0)
+            if(input!=null&&(outer?.depth||0)<64)work.push({scope:target,id:e.to,port:input,call:0,possible:maybe,outer:{...next,depth:(outer?.depth||0)+1,key:`${outer?.key||''}/${e.to}.${next.call}`}})
+            if(!measured&&!nested.returns&&!multi.has(e.to)&&Math.max(target.outputs?.length||0,flow?.nodes?.[e.to]?.outputs?.length||0)<=1)
+              work.push({...next,possible:true})
+          }else if(!multi.has(e.to)&&Math.max(target.outputs?.length||0,flow?.nodes?.[e.to]?.outputs?.length||0)<=1){
+            work.push(next)
+          }
+        }
+      }
+    }
+  }
   const lookup=new Map(nodes.map(n=>[n.id,n])), incoming=new Map(), outgoing=new Map()
   for(const n of nodes){incoming.set(n,[]); outgoing.set(n,[]); n.rank=n.kind==='input'||!inputNodes.length?0:1}
   for(const e of edges){
@@ -1599,15 +1694,13 @@ function studioOverview(graph,scopeId,flow,options={}) {
   // leaves their producers unknown. Missing evidence never creates a wire.
   const lastBand=nodes.reduce((r,n)=>n.kind==='module'?Math.max(r,n.rank):r,0)+1
   for(const n of outputNodes)n.rank=lastBand
+  const earliest=nodes.map(n=>n.rank)
   // Place a short independent branch beside the stage that consumes it.
   for(let i=queue.length-1;i>=0;i--){
     const n=queue[i], next=outgoing.get(n)
     if(n.kind==='input'||!next.length||next.some(m=>pending.get(m)))continue
     n.rank=next.reduce((rank,m)=>Math.min(rank,m.rank-1),Infinity)
   }
-  const ranks=[]
-  for(const n of nodes)(ranks[n.rank]??=[]).push(n)
-  const levels=ranks.filter(Boolean)
   // Order branches by neighbouring positions in both directions to align
   // matching input lanes, fan-in and fan-out without modifying any edges.
   function align(rows,adj){
@@ -1620,70 +1713,190 @@ function studioOverview(graph,scopeId,flow,options={}) {
       row.forEach((n,i)=>n.order=(i+.5)/row.length)
     }
   }
-  for(const row of levels)row.forEach((n,i)=>n.order=(i+.5)/row.length)
-  align(levels,incoming);align([...levels].reverse(),outgoing);align(levels,incoming)
   const available=Math.min(1440,Math.max(320,Number(options.width)||1120))
-  const capacity=Math.max(1,Math.floor((available-36)/200)), across=levels.length<=capacity && levels.length>1
-  const folded=!across && capacity>=2 && levels.length>=4 && levels.slice(1).every(row=>row.length===1) && levels[0].length<=capacity
-  const rows=[]
-  if(folded){
-    const skip=levels[0].length>1?1:0
-    if(skip)rows.push(levels[0])
-    const perRow=Math.max(levels[0].length,Math.ceil((levels.length-skip)/Math.ceil((levels.length-skip)/capacity)))
-    for(let i=skip;i<levels.length;i+=perRow)rows.push(levels.slice(i,i+perRow).flat())
-  }else for(const row of levels){
-    const size=across?row.length:capacity
-    for(let i=0;i<row.length;i+=size)rows.push(row.slice(i,i+size))
+  const capacity=Math.max(1,Math.floor((available-36)/200)), small=nodes.length<=48&&edges.length<=72
+  // Record the viewport's original adjacent edges before trying another
+  // ranking. Even if one becomes a long edge, it must remain visible.
+  const required=new Set()
+  function arrange(ranking,expand){
+    const ranks=[]
+    nodes.forEach((n,i)=>{n.rank=ranking[i];(ranks[n.rank]??=[]).push(n)})
+    const levels=ranks.filter(Boolean)
+    for(const row of levels)row.forEach((n,i)=>n.order=(i+.5)/row.length)
+    align(levels,incoming);align([...levels].reverse(),outgoing);align(levels,incoming)
+    const across=levels.length<=capacity && levels.length>1
+    const folded=!across && capacity>=2 && levels.length>=4 && levels.slice(1).every(row=>row.length===1) && levels[0].length<=capacity
+    const rows=[]
+    if(folded){
+      const skip=levels[0].length>1?1:0
+      if(skip)rows.push(levels[0])
+      const perRow=Math.max(levels[0].length,Math.ceil((levels.length-skip)/Math.ceil((levels.length-skip)/capacity)))
+      for(let i=skip;i<levels.length;i+=perRow)rows.push(levels.slice(i,i+perRow).flat())
+    }else for(const row of levels){
+      const size=across||expand?row.length:capacity
+      for(let i=0;i<row.length;i+=size)rows.push(row.slice(i,i+size))
+    }
+    const cols=across?rows.length:Math.max(1,...rows.map(row=>row.length))
+    const card=Math.max(cols>2?158:110,Math.min(272,Math.floor((available-36)/cols)-32)), heightCard=88
+    const width=Math.max(Math.min(available,480),cols*(card+32)+36), maxRows=Math.max(1,...rows.map(row=>row.length))
+    const height=40+(across?maxRows*104+76:Math.max(1,rows.length)*146+24)
+    return {rows,across,folded,cols,card,heightCard,width,height,ranking}
   }
-  const cols=across?rows.length:Math.max(1,...rows.map(row=>row.length))
-  const card=Math.min(272,Math.floor((available-36)/cols)-32), heightCard=88
-  const width=Math.max(Math.min(available,480),cols*(card+32)+36), maxRows=Math.max(1,...rows.map(row=>row.length))
-  const height=40+(across?maxRows*104+76:Math.max(1,rows.length)*146+24)
-  const bands=[]
-  let serial=0
-  rows.forEach((row,r)=>{
-    const first=row[0], inputs=first.kind==='input', output=row.every(n=>n.kind==='output')
-    const fusion=row.some(n=>incoming.get(n).length>1), repeated=row.some(n=>n.count>1)
-    const title=folded&&!row.every(n=>n.kind==='input')?`步骤 ${serial+1}～${serial+row.length}`:inputs?'输入数据':output?'输出数据':repeated?'重复层组':fusion?'多路汇合':topic?'处理步骤':local?'模块内部':r===(inputNodes.length?1:0)?'特征处理':'中间特征'
-    const x=across?26+r*(card+32):20, y=across?50:50+r*146
-    bands.push({x,y,width:across?card+12:width-40,height:across?height-60:128,title})
-    row.forEach((n,i)=>{
-      n.serial=++serial;n.row=r;n.width=card;n.height=heightCard
-      n.x=across?x+6:Math.round(width/2+(i-(row.length-1)/2)*(card+24)-card/2)
-      if(folded)n.x=Math.round(width/2+((r%2?cols-1-i:i)-(cols-1)/2)*(card+24)-card/2)
-      n.y=across?Math.round(86+(i+.5)*maxRows*104/row.length-heightCard/2):y+31
-      n.fusion=incoming.get(n).length>1;n.references=[]
+  // Score the same polylines the SVG draws. Include contacts and overlapping
+  // spans, except for a shared departure at a fork.
+  function collisions(p,q,same){
+    let count=0
+    const turn=([x,y],[u,v],[a,b])=>(u-x)*(b-y)-(v-y)*(a-x)
+    for(let i=1;i<p.length;i++)for(let j=1;j<q.length;j++){
+      if(same&&i<=2&&j<=2)continue
+      const a=p[i-1],b=p[i],c=q[j-1],d=q[j]
+      if([0,1].some(k=>Math.max(a[k],b[k])<Math.min(c[k],d[k])||Math.max(c[k],d[k])<Math.min(a[k],b[k])))continue
+      if(turn(a,b,c)*turn(a,b,d)<=0&&turn(c,d,a)*turn(c,d,b)<=0)count++
+    }
+    return count
+  }
+  function place(layout,baseline=false){
+    const {rows,across,folded,cols,card,heightCard,width,height,ranking}=layout
+    const maxRows=Math.max(1,...rows.map(row=>row.length))
+    nodes.forEach((n,i)=>n.rank=ranking[i])
+    const bands=[]
+    let serial=0
+    rows.forEach((row,r)=>{
+      const first=row[0], inputs=first.kind==='input', output=row.every(n=>n.kind==='output')
+      const fusion=row.some(n=>incoming.get(n).length>1), repeated=row.some(n=>n.count>1)
+      const title=folded&&!row.every(n=>n.kind==='input')?`步骤 ${serial+1}～${serial+row.length}`:inputs?'输入数据':output?'输出数据':repeated?'重复层组':fusion?'多路汇合':topic?'处理步骤':local?'模块内部':r===(inputNodes.length?1:0)?'特征处理':'中间特征'
+      const x=across?26+r*(card+32):20, y=across?50:50+r*146
+      bands.push({x,y,width:across?card+12:width-40,height:across?height-60:128,title})
+      row.forEach((n,i)=>{
+        n.serial=++serial;n.row=r;n.width=card;n.height=heightCard
+        n.x=across?x+6:Math.round(width/2+(i-(row.length-1)/2)*(card+24)-card/2)
+        if(folded)n.x=Math.round(width/2+((r%2?cols-1-i:i)-(cols-1)/2)*(card+24)-card/2)
+        n.y=across?Math.round(86+(i+.5)*maxRows*104/row.length-heightCard/2):y+31
+        n.fusion=incoming.get(n).length>1;n.references=[]
+      })
     })
-  })
-  const offsets=new Map()
-  for(const [node,peers] of incoming){
-    const sources=peers.filter(p=>p.row===node.row-1).sort((a,b)=>a.serial-b.serial)
-    sources.forEach((p,i)=>offsets.set(pairs.get(`${p.id}/${node.id}`),Math.round((i-(sources.length-1)/2)*Math.min(16,54/sources.length))))
-  }
-  for(const e of edges){
-    const a=lookup.get(e.from), b=lookup.get(e.to), active=a.selected||b.selected
-    e.active=active
-    // Secondary dependencies are indexed at the receiving card. Selection
-    // exposes the original link via the outside margin, never through cards.
-    const adjacent=folded?b.rank===a.rank+1:b.row===a.row+1, offset=offsets.get(e)||0
-    if(!adjacent && !active){b.references.push(a.serial);e.hidden=true;continue}
-    if(folded&&adjacent&&a.row===b.row){
-      const right=a.x<b.x
-      e.direction=right?'right':'left'
-      e.points=[[right?a.x+card:a.x,a.y+44],[right?b.x:b.x+card,b.y+44]]
-      continue
+    const offsets=new Map(), routes=[], jumps=[]
+    for(const [node,peers] of incoming){
+      const sources=peers.filter(p=>p.row===node.row-1).sort((a,b)=>a.serial-b.serial)
+      sources.forEach((p,i)=>offsets.set(pairs.get(`${p.id}/${node.id}`),Math.round((i-(sources.length-1)/2)*Math.min(16,54/sources.length))))
     }
-    if(across){
-      const x=a.x+card,y=a.y+44,u=b.x,v=b.y+44+offset
-      e.points=adjacent?[[x,y],[x+13,y],[u-14,v],[u-7,v],[u,v]]:
-        [[x,y],[x+12,y],[x+12,height-5],[u-12,height-5],[u-12,v],[u,v]]
-    }else{
-      const x=a.x+card/2,y=a.y+heightCard,u=Math.max(120,b.x+card/2+offset),v=b.y
-      e.points=adjacent?[[x,y],[x,y+18],[u,y+6],[u,y+26],[u,v]]:
-        [[x,y],[x,y+15],[9,y+15],[9,v-36],[u,v-36],[u,v]]
+    let visibleCost=0, expandedCost=0, length=0
+    function cost(points,e,visible){
+      let hits=0
+      if(small)for(const r of routes)if(!visible||r.visible)hits+=collisions(points,r.points,e.from===r.e.from)
+      return hits
+    }
+    const distance=p=>p.slice(1).reduce((s,[x,y],i)=>s+Math.hypot(x-p[i][0],y-p[i][1]),0)
+    for(const e of edges){
+      const a=lookup.get(e.from), b=lookup.get(e.to)
+      const adjacent=folded?b.rank===a.rank+1:b.row===a.row+1, offset=offsets.get(e)||0
+      if(baseline&&adjacent)required.add(e)
+      const visible=adjacent||required.has(e)
+      if(!adjacent){jumps.push({a,b,e,visible});continue}
+      let points,direction
+      if(folded&&a.row===b.row){
+        const right=a.x<b.x
+        direction=right?'right':'left'
+        points=[[right?a.x+card:a.x,a.y+44],[right?b.x:b.x+card,b.y+44]]
+      }else if(across){
+        const x=a.x+card,y=a.y+44,u=b.x,v=b.y+44+offset
+        points=[[x,y],[x+8,y],[u-9,v],[u,v]]
+      }else{
+        const x=a.x+card/2,y=a.y+heightCard,u=b.x+card/2+offset,v=b.y
+        points=[[x,y],[x,y+8],[u,y+28],[u,v]]
+      }
+      visibleCost+=cost(points,e,true);length+=distance(points)
+      routes.push({e,points,direction,visible})
+    }
+    // Work in (transverse, forward) coordinates for both reading directions.
+    // Try the two margins and clear internal slots between intervening cards.
+    const center=n=>across?n.y+44:n.x+card/2, depth=n=>across?n.x:n.y
+    const extent=across?height:width, half=across?44:card/2
+    jumps.sort((a,b)=>Number(b.visible)-Number(a.visible)||a.a.row-b.a.row)
+    for(const [index,{a,b,e,visible}] of jumps.entries()){
+      if(!small&&!visible&&!e.active&&!a.selected&&!b.selected){routes.push({e,visible});continue}
+      const x=center(a),u=center(b),y=depth(a)+(across?card:88),v=depth(b)
+      const lanes=new Set([across?72:10,extent-10])
+      if(small){
+        const blocks=nodes.filter(n=>a.row<b.row?n.row>a.row&&n.row<b.row:n.row>=b.row&&n.row<=a.row)
+        for(const lane of [x,u,...blocks.flatMap(n=>[center(n)-half-8,center(n)+half+8])]){
+          if(lane>=8&&lane<=extent-8&&blocks.every(n=>Math.abs(center(n)-lane)>=half+6))lanes.add(lane)
+        }
+      }
+      const depthIndex=small?jumps.filter(j=>j.b===b&&j.a.row<a.row).length%3:index%3
+      let best
+      for(const lane of lanes){
+        const side=Math.sign(lane-u)||1
+        const tip=u+side*Math.min(half-6,36-5*depthIndex)
+        const exit=y+4+index%3*1.5, entry=v-(across?4:10)-depthIndex*(across?1.5:5)
+        const path=[[x,y],...(lane===x?[]:[[x,exit],[lane,exit]]),[lane,entry],[tip,entry],[tip,v]]
+        const points=across?path.map(([x,y])=>[y,x]):path
+        const hits=cost(points,e,false), direct=visible?cost(points,e,true):0, len=distance(points)
+        const score=direct*1e8+hits*1e5+len
+        if(!best||score<best.score)best={e,points,score,hits,direct,len,visible}
+      }
+      visibleCost+=best.direct;expandedCost+=best.hits;length+=best.len
+      routes.push(best)
+    }
+    return {bands,routes,visibleCost,expandedCost,length}
+  }
+  const latest=nodes.map(n=>n.rank), base=arrange(latest,false)
+  let chosen=base, result=place(base,true)
+  function improve(layout){
+    const trial=place(layout)
+    const delta=trial.visibleCost-result.visibleCost||trial.expandedCost-result.expandedCost||trial.length-result.length
+    if(delta>=0)return false
+    chosen=layout;result=trial;return true
+  }
+  if(small){
+    const rankings=latest.some((rank,i)=>rank!==earliest[i])?[latest,earliest]:[latest]
+    for(const ranking of rankings){
+      const layout=arrange(ranking,true)
+      // Wrapped rows can appear cheaper solely because they hide more edges.
+      // Compare alternatives with room for all parallel branches instead.
+      if(ranking===latest&&!layout.across&&!layout.folded&&layout.cols>capacity){
+        chosen=layout;result=place(layout)
+      }else if(ranking!==latest)improve(layout)
+      // A branch with a skip connection needs a clear side of the join.
+      // Move its predecessors together, so an intermediate swap need not
+      // introduce a crossing before upstream cards can follow it.
+      if(!layout.folded && (result.visibleCost||result.expandedCost)){
+        for(const mirror of [false,true]){
+          const rows=layout.rows.map(row=>row.slice())
+          for(const row of rows.slice().reverse()){
+            align([row],outgoing)
+            const skips=row.filter(n=>outgoing.get(n).some(m=>m.rank>n.rank+1))
+            if(mirror)skips.reverse()
+            if(skips.length){
+              const middle=row.filter(n=>!skips.includes(n))
+              row.splice(0,row.length,...skips.slice(0,1),...middle,...skips.slice(1))
+              row.forEach((n,i)=>n.order=(i+.5)/row.length)
+            }
+          }
+          improve({...layout,rows})
+        }
+      }
+    }
+    let budget=edges.length>40?8:32
+    if(!chosen.folded)for(let pass=0;pass<3&&budget&&(result.visibleCost||result.expandedCost);pass++){
+      let changed=false
+      for(const row of chosen.rows)for(let i=1;i<row.length&&budget;i++){
+        budget--
+        const swap=()=>{[row[i-1],row[i]]=[row[i],row[i-1]]}
+        swap();if(improve(chosen))changed=true;else swap()
+      }
+      if(!changed)break
     }
   }
-  const boundary=[]
+  const {width,height,across}=chosen,{bands,routes}=place(chosen)
+  for(const {e,visible,points,direction} of routes){
+    const a=lookup.get(e.from), b=lookup.get(e.to)
+    e.active=start?!!e.active:a.selected||b.selected
+    if(!visible&&!e.active){b.references.push(a.serial);e.hidden=true;continue}
+    e.points=points
+    if(direction)e.direction=direction
+  }
+  const boundary=nodes.some(n=>n.possible)?['虚线为条件依赖 · 含可能路径']:[]
   return {width,height,nodes,edges,bands,across,topic,measured,boundary,title:topic?graph.title||graph.name:root?.type||graph.name||'模型结构'}
 }
 
@@ -1715,8 +1928,8 @@ function studioOverviewSvg(scene){
   for(const e of scene.edges){
     if(e.hidden)continue
     const points=e.points.map(([x,y])=>[num(x),num(y)]), [u,v]=points.at(-1)
-    const color=e.active?'#1663ae':e.conditional?'#a16b2c':'#627d94'
-    const path=points.length===5?`M${points[0]}C${points[1]} ${points[2]} ${points[3]}L${points[4]}`:'M'+points.join('L')
+    const color=e.active?e.possible?'#a85408':'#1663ae':e.conditional?'#a16b2c':'#627d94'
+    const path='M'+points.join('L')
     svg.push(`<path d="${path}" stroke="${color}" fill="none" stroke-width="${e.active?2.5:1.6}" stroke-linejoin="round"${e.conditional?' stroke-dasharray="5 4"':''}/>`,
       `<path fill="${color}" d="M${u} ${v}${e.direction==='left'?'l8 -4v8':scene.across||e.direction==='right'?'l-8 -4v8':'l-4 -8h8'}z"/>`)
   }
@@ -1725,13 +1938,13 @@ function studioOverviewSvg(scene){
     const [bg,line,ink]=input?['#e8f3ff','#85afd6','#194f7d']:output?['#fff1df','#d8a468','#864920']:
       n.count>1||n.fusion?['#f0ecfc','#ab99d6','#543b85']:n.conditional?['#f1f3f6','#a3afbf','#47566d']:['#e5f5f0','#75b3a4','#165f55']
     const badge=n.count>1?` ×${n.count}`:'',refs=n.references.map(number).join('、')
-    const flags=[input?'输入数据':output?'输出数据':'',n.conditional?'条件':'',n.fusion?'汇合':'',refs?`另接 ${refs}`:''].filter(Boolean).join(' · ')
+    const flags=[input?'输入数据':output?'输出数据':'',n.possible?'可能路径':n.conditional?'条件':'',n.fusion?'汇合':'',refs?`另接 ${refs}`:''].filter(Boolean).join(' · ')
     const full=[n.label+badge,n.detail,n.path,flags].filter(Boolean).join(' · ')
     const labelWidth=w-16-badge.length*10
     const size=crop(n.label,labelWidth,16)===n.label?16:14
     const lines=crop(n.detail,w-16,13)===n.detail?[n.detail]:n.detail.split(/ (?=→ |· )/u)
     svg.push(`<g ${input?`data-port="${esc(n.port)}"`:output?`data-output="${esc(n.port)}"`:`data-id="${esc(n.id)}"`} role="button" tabindex="0" aria-label="${esc(full)}"><title>${esc(full)}</title>`,
-      `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="9" fill="${bg}" stroke="${n.selected?'#145eae':line}" stroke-width="${n.selected?2.8:1.4}"/>`,
+      `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="9" fill="${bg}" stroke="${n.selected?'#145eae':n.possible?'#a85408':n.active?'#1663ae':line}" stroke-width="${n.selected||n.active?2.8:1.4}"/>`,
       text(x+10,y+18,number(n.serial)+'  '+crop(flags,w-60,12),12,ink),
       text(x+w-10,y+18,n.expandable?'展开 ›':'',12,ink,true,'end'),
       text(x+w/2,y+(n.detail?42:53),crop(n.label,labelWidth,size)+badge,size,ink,true,'middle'),
@@ -2107,11 +2320,101 @@ function studioSourceIndex(graph) {
 }
 
 
+// The diagram can show both arms of a guard even when a particular set of
+// shapes selects only one. Keep these paths out of the shape/evidence trace.
+// A child is evaluated at a single input; return only the outputs reached from
+// it. The parent schedules different invocations of a shared child separately.
+function studioPossiblePaths(ix,scopeId,inputIndex,trace,flow){
+  const edgeIds=new Set(),nodeIds=new Set(),frames=new Map(),memo=new Map()
+  let budget=250000
+  function frame(call){
+    if(frames.has(call.id))return frames.get(call.id)
+    const outgoing=new Map(),pairs=new Set(),widths=new Map()
+    const key=(id,n)=>`${id}/${n??0}`
+    function add(e,exact){
+      const {from,to,fromPort,toPort}=e
+      if(from!==call.id&&ix.calls.get(from)?.parent!==call.id || to!==call.id&&ix.calls.get(to)?.parent!==call.id)return
+      const pair=`${from}/${to}/${from===call.id?fromPort:''}/${to===call.id?toPort:''}`
+      if(!exact&&pairs.has(pair))return
+      pairs.add(pair)
+      const k=key(from,e.fromCall)
+      if(!outgoing.has(k))outgoing.set(k,[])
+      outgoing.get(k).push(e)
+      if(from!==call.id)widths.set(from,Math.max(widths.get(from)||0,(fromPort??0)+1))
+    }
+    for(const e of call.portEdges||[])add(e,true)
+    // Older source graphs have only boundary and module-level references.
+    // Never use those to jump across a more specific port or call index.
+    for(const [fromPort,to] of call.inRefs||[])add({from:call.id,fromPort,to})
+    for(const [toPort,from] of call.outRefs||[])add({from,to:call.id,toPort})
+    for(const child of children.get(call.id)||[]){
+      for(const to of child.down||[])add({from:child.id,to})
+    }
+    const result={outgoing,widths,key}
+    frames.set(call.id,result)
+    return result
+  }
+  const children=new Map()
+  for(const c of ix.calls.values()){
+    if(!children.has(c.parent))children.set(c.parent,[])
+    children.get(c.parent).push(c)
+  }
+  function walk(owner,port,depth){
+    const memoKey=`${owner.id}/${port}`
+    if(memo.has(memoKey))return memo.get(memoKey)
+    const returns=new Set()
+    memo.set(memoKey,returns)
+    if(depth>64)budget=-1
+    if(--budget<0)return returns
+    const {outgoing,widths,key}=frame(owner)
+    const queue=[],seen=new Set()
+    function enqueue(id,call,index){
+      const k=key(id,call),slot=`${k}/${index}`
+      if(seen.has(slot))return
+      seen.add(slot);queue.push({k,index})
+    }
+    enqueue(owner.id,0,port)
+    for(const {k,index} of queue){
+      for(const e of outgoing.get(k)||[]){
+        if(--budget<0)return returns
+        const {from,to,fromPort,toPort}=e
+        if(fromPort!=null&&fromPort!==index)continue
+        const a=from===owner.id?`${from}:in:${fromPort}`:`${from}`
+        const b=to===owner.id?`${to}:out:${toPort}`:`${to}`
+        const left=from===owner.id||fromPort==null?a:`${a}:${fromPort}`
+        const right=to===owner.id||toPort==null?b:`${b}:${toPort}`
+        for(const id of [`${a}/${b}`,`${left}/${right}`])if(!trace.edgeIds.has(id))edgeIds.add(id)
+        if(to===owner.id){returns.add(toPort);continue}
+        const child=ix.calls.get(to)
+        if(!trace.nodeIds.has(to))nodeIds.add(to)
+        const input=toPort??((child.inputs?.length||0)<=1?0:null)
+        const internal=child.portEdges?.length||child.inRefs?.length||child.outRefs?.length
+        const arity=Math.max(child.outputs?.length||0,flow?.nodes[to]?.outputs?.length||0,widths.get(to)||0)
+        if(internal&&input!=null){
+          for(const out of walk(child,input,depth+1))enqueue(to,e.toCall,out)
+        }
+        if(arity<=1&&(!internal||!child.outRefs?.length&&!child.portEdges?.some(p=>p.to===to))){
+          // The card has only one outgoing channel. This marks structural
+          // reachability, never an inferred shape or a measured tensor.
+          enqueue(to,e.toCall,0)
+        }
+      }
+    }
+    return returns
+  }
+  walk(ix.calls.get(scopeId),inputIndex,0)
+  return {edgeIds,nodeIds,truncated:budget<0}
+}
+
 // Share the canvas's complete source pass when tracing one input. Replay
 // always uses the original call tensors, even if a source view is still open.
 function traceStudioInput(record,ix,scopeId,inputIndex,shape,flow) {
   if(record.static && !flow && ix.graph?.nodes[0]?.signature)flow=studioDisplayFlow(ix.graph)
   const trace=studioFlowTrace(record,ix,scopeId,inputIndex,shape,record.static ? flow : null)
+  if(record.static&&Number.isInteger(inputIndex)&&trace.inputs[inputIndex]){
+    trace.possible=studioPossiblePaths(ix,scopeId,inputIndex,trace,flow)
+    if(trace.possible.truncated)trace.gaps.push('结构路径较多，仅高亮已核对的部分。')
+  }
   if(record.static && flow)for(const step of trace.steps){
     const port=flow.nodes[step.id]?.inputs[step.inputIndex]
     if(port?.control || port?.isNone)step.inputParameter=port
@@ -2921,6 +3224,60 @@ function studioArrangeScene(base,points,port){
   return {...scene,positions,entries,collision}
 }
 
+// Manual paths have no ranks or channel numbers. Compare the final ink in
+// each frame, ignoring joins on a shared port. Run only on explicit tidy.
+function studioLayoutConflicts(scene){
+  let crossings=0,contacts=0,budget=1_000_000
+  function frame(group){
+    if(group.attention)return
+    const lines=[],cuts=new Set(),touches=new Set()
+    for(const e of group.links){
+      let x=e.x1,y=e.a.y
+      for(const [,axis,value] of e.path.matchAll(/([HV])(-?[\d.]+(?:e[+-]?\d+)?)/gi)){
+        const u=axis==='H'?+value:x,v=axis==='V'?+value:y
+        if(x===u&&y===v)continue
+        // A zero-length turn in SVG can split a straight crossing in two.
+        const last=lines.at(-1)
+        if(last?.e===e&&last.axis===axis){
+          last.x0=Math.min(last.x0,u);last.x1=Math.max(last.x1,u)
+          last.y0=Math.min(last.y0,v);last.y1=Math.max(last.y1,v)
+        }else lines.push({e,axis,x0:Math.min(x,u),x1:Math.max(x,u),y0:Math.min(y,v),y1:Math.max(y,v)})
+        x=u;y=v
+      }
+    }
+    lines.sort((a,b)=>a.x0-b.x0)
+    for(let i=0;i<lines.length;i++){
+      const a=lines[i],e=a.e
+      for(let j=i+1;j<lines.length&&lines[j].x0<=a.x1;j++){
+        if(--budget<0)return
+        const b=lines[j],f=b.e
+        if(e===f||b.y0>a.y1||b.y1<a.y0)continue
+        if(e.a===f.a&&e.output===f.output&&(e.output!=null||e.a.outputs?.length===1))continue
+        const x=b.x0,y=Math.max(a.y0,b.y0)
+        if(e.b===f.b&&e.input===f.input&&x===e.x2&&x===f.x2)continue
+        const h=a.axis==='H'?a:b,v=h===a?b:a
+        const proper=a.axis!==b.axis&&x>h.x0&&x<h.x1&&y>v.y0&&y<v.y1
+        const conflicts=proper?cuts:touches
+        conflicts.add(`${x}/${y}`)
+      }
+    }
+    crossings+=cuts.size;contacts+=touches.size
+    for(const n of group.nodes)if(n.inside&&budget>=0)frame(n.inside)
+  }
+  frame(scene)
+  return budget<0?null:{crossings,contacts}
+}
+
+function studioPreferManual(current,base){
+  if(current.collision)return false
+  const auto=studioLayoutConflicts(base)
+  if(!auto)return null
+  if(!auto.crossings&&!auto.contacts)return false
+  const manual=studioLayoutConflicts(current)
+  if(!manual)return null
+  return manual.crossings<auto.crossings || manual.crossings===auto.crossings&&manual.contacts<auto.contacts
+}
+
 function layoutShift(result,node,dx,dy){
   const key=studioNodeKey(node),[x,y]=result.get(key)||[0,0]
   const offset=[x+dx,y+dy]
@@ -3056,7 +3413,16 @@ function useStudioArrangement(React,{base,record,graph,scopeId,opened,active,vie
     update({base,scene:layout,history:next,keys:selection,message:t(note)})
     if(action!=='edit')fit(true,layout)
   }
-  function tidy(){cancel();setMulti(false);commit(new Map(),'tidy',[])}
+  function tidy(){
+    cancel();setMulti(false)
+    const keep=history.points.size?studioPreferManual(state.scene,base):false
+    if(keep!==false){
+      update({...state,keys:[],message:t(keep?'当前布局的连线冲突更少，已保留。':'连线过多，无法完整比较，已保留手动布局。')})
+      fit(true,state.scene)
+      return
+    }
+    commit(new Map(),'tidy',[])
+  }
   function align(mode){
     const points=alignStudioNodes(state.scene,history.points,keys,mode)
     if(points)commit(points)
@@ -3163,11 +3529,260 @@ function useStudioArrangement(React,{base,record,graph,scopeId,opened,active,vie
       h('option',{value:'',disabled:true},keys.length>1?`${t('对齐')} (${keys.length})`:t('对齐')),
       ...[['left','左对齐'],['centerX','水平居中'],['right','右对齐'],['top','顶对齐'],['centerY','垂直居中'],['bottom','底对齐'],['spaceX','水平等距'],['spaceY','垂直等距']]
         .map(([id,label])=>h('option',{key:id,value:id,disabled:id.startsWith('space')&&keys.length<3},t(label)))),
-    h('button',{type:'button',onClick:tidy,title:t('恢复当前视图的自动布局，可撤销')},t('自动整理')),
+    h('button',{type:'button',onClick:tidy,title:t('优先减少连线交叉，保留冲突更少的手动布局，可撤销')},t('自动整理')),
     h('button',{type:'button',onClick:()=>commit(null,'undo'),disabled:!history.past.length,title:t('撤销布局调整 (Ctrl+Z)')},t('撤销')),
     history.future.length>0&&h('button',{type:'button',onClick:()=>commit(null,'redo'),title:t('重做布局调整 (Ctrl+Y)')},t('重做')))
   const feedback=current?(scene.collision?t('位置太近，松开将还原'):t('松开落位 · Alt 暂停吸附 · Esc 取消')):state.message
   return {scene,props,overlay,tools,hint,gesture,feedback,handleKey}
+}
+
+
+// Keep a query local to the supplied source snapshot. A budget failure discards
+// the unfinished file, since a later binding could still shadow an earlier one.
+const dlsSymbolLimits = { files: 32, chars: 524288, lines: 50000, tokens: 100000, matches: 300, definitions: 64 }
+
+function dlsSymbolScope(parent, type, indent) {
+  return { parent, type, indent, names: new Map(), blocked: new Set() }
+}
+
+function dlsBind(scope, token, kind) {
+  if (!token?.id) return
+  token.kind = kind
+  token.scope = scope
+  if (!scope.names.has(token.name)) scope.names.set(token.name, [])
+  scope.names.get(token.name).push(token)
+}
+
+function dlsLexical(token) {
+  for (let s = token.scope; s; s = s.parent) {
+    if (s !== token.scope && s.type === 'class') continue
+    if (s.star || s.blocked.has(token.name)) return
+    const group = s.names.get(token.name)
+    if (group) return group
+  }
+}
+
+function dlsReceiver(token) {
+  if (token?.owner !== undefined || !['self', 'cls'].includes(token?.name)) return
+  const group = dlsLexical(token)
+  if (group?.length === 1) return group[0].receiver
+}
+
+function dlsParseImports(tokens, scope, file) {
+  const at = tokens.findIndex(t => t.name === 'import')
+  if (at < 0) return
+  for (const t of tokens) t.skip = true
+  const path = tokens.slice(1, at).map(t => t.name).join('')
+  const dots = path.match(/^\.+/)?.[0].length || 0
+  const dirs = file.replaceAll('\\', '/').split('/')
+  const prefix = dots ? dirs.slice(0, -dots) : []
+  const invalid = dots >= dirs.length
+  const base = [...prefix, path.slice(dots)].filter(Boolean).join('.')
+  const items = tokens.slice(at + 1).filter(t => !['(', ')'].includes(t.name))
+  for (let i = 0; i < items.length;) {
+    const start = items[i++]
+    if (start.name === '*') { scope.star = true; return }
+    if (!start.id) return
+    let module = start.name
+    while (items[i]?.name === '.' && items[i + 1]?.id) {
+      module += '.' + items[i + 1].name
+      i += 2
+    }
+    const alias = items[i]?.name === 'as' ? items[++i] : null
+    if (alias) i++
+    const local = alias || start
+    if (invalid) { scope.blocked.add(local.name); return }
+    dlsBind(scope, local, '导入')
+    local.imported = at ? { module: base, member: start.name } : { module, plain: !alias }
+    local.skip = false
+    if (at && alias) { start.alias = local; start.skip = false }
+    if (items[i++]?.name !== ',') break
+  }
+}
+
+function dlsSymbolStatement(tokens, stack, indent, file, writes, inline = false) {
+  while (stack.length > 1 && stack.at(-1).indent >= indent) stack.pop()
+  const scope = stack.at(-1)
+  for (const t of tokens) t.scope = scope
+  if (tokens[0].name === 'async') tokens = tokens.slice(1)
+  const first = tokens[0]?.name
+  if (first === 'import' || first === 'from') return dlsParseImports(tokens, scope, file)
+  if (!inline && ['if','elif','else','while','for','with','try','except','finally'].includes(first)) {
+    const colon = tokens.findIndex(t => !t.depth && t.name === ':')
+    if (colon >= 0 && colon + 1 < tokens.length) {
+      dlsSymbolStatement(tokens.slice(0, colon), stack, indent, file, writes, true)
+      dlsSymbolStatement(tokens.slice(colon + 1), stack, indent, file, writes, true)
+      return
+    }
+  }
+  if (first === 'global' || first === 'nonlocal' || first === 'del') {
+    for (const t of tokens) if (t.id) scope.blocked.add(t.name)
+    return
+  }
+  // These introduce implicit scopes or captures we cannot model safely.
+  if (tokens.some(t => t.name === 'lambda' || (t.name === 'for' && t.depth))) {
+    for (const t of tokens) t.skip = true
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]
+    if (!t.id) continue
+    if (tokens[i - 1]?.name === '.') t.owner = tokens[i - 2] || null
+    if (tokens[i + 1]?.name === '=' && tokens[i + 2]?.name !== '=' && t.depth) t.skip = true
+    if (tokens[i + 1]?.name === ':' && tokens[i + 2]?.name === '=') scope.blocked.add(t.name)
+  }
+  if (!inline && (first === 'def' || first === 'class')) {
+    const cls = first === 'class', method = scope.type === 'class'
+    const name = tokens[1]
+    if (!name?.id) return
+    dlsBind(scope, name, cls ? '类' : method ? '方法' : '函数')
+    const body = name.body = dlsSymbolScope(scope, first, indent)
+    const colon = tokens.findIndex(t => !t.depth && t.name === ':')
+    if (colon < 0) return
+    if (!cls) {
+      let param = false, initial = true
+      for (const t of tokens.slice(2, colon)) {
+        if (t.name === ')' && t.depth === 1) break
+        if (t.name === '(' && !t.depth) param = true
+        if (t.depth !== 1) continue
+        if (t.name === ',') param = true
+        else if (param && t.id) {
+          dlsBind(body, t, '形参')
+          t.skip = false
+          if (initial && method) t.receiver = scope
+          initial = param = false
+        }
+      }
+    }
+    stack.push(body)
+    if (colon + 1 < tokens.length) dlsSymbolStatement(tokens.slice(colon + 1), stack, indent + 1, file, writes, true)
+    return
+  }
+  // Only bare names, flat unpacking, and explicit receiver writes are bindings.
+  let start = first === 'for' ? 1 : 0
+  for (let i = start; i < tokens.length; i++) {
+    const t = tokens[i]
+    if (t.depth) continue
+    if (t.name === 'as' && ['with', 'except'].includes(first)) dlsBind(scope, tokens[i + 1], '赋值')
+    const annotation = t.name === ':' && tokens[start]?.id
+    if (!annotation && !(first === 'for' && t.name === 'in') &&
+        !(t.name === '=' && tokens[i + 1]?.name !== '=' && !['=', '!', '<', '>', ':'].includes(tokens[i - 1]?.name))) continue
+    const augmented = ['+', '-', '*', '/', '%', '|', '&', '^', '@'].includes(tokens[i - 1]?.name)
+    const target = tokens.slice(start, augmented ? i - 1 : i)
+    if (target.length === 3 && target[1].name === '.' && target[2].id) writes.push(target[2])
+    else if (target.every((v, j) => j % 2 ? v.name === ',' : v.id)) {
+      for (const v of target) dlsBind(scope, v, '赋值')
+    }
+    if (annotation || first === 'for') break
+    start = i + 1
+  }
+}
+
+function dlsScanSymbols(doc, budget, matches, name) {
+  const root = dlsSymbolScope(null, 'module', -1), stack = [root], writes = []
+  let quote = '', indent = 0, depth = 0, tokens = []
+  for (let line = doc.first; line <= doc.last; line++) {
+    const text = doc.line(line)
+    if (text.length > 16384) return
+    if (!tokens.length) indent = text.match(/^[ \t]*/)[0].replaceAll('\t', '        ').length
+    const result = dlsPythonLine(text, quote, true, true)
+    quote = result.quote
+    for (const part of result.parts) {
+      if (part.kind === 'comment' || !part.text.trim()) continue
+      if (--budget.tokens < 0 || tokens.length >= 2048 || stack.length > 48) return
+      const word = part.kind === 'string' ? '"' : part.text
+      if (word === ';' && !depth) {
+        if (tokens.length) dlsSymbolStatement(tokens, stack, indent, doc.file, writes)
+        // A one-line function or class suite continues past semicolons.
+        indent = Math.max(indent, stack.at(-1).indent + 1)
+        tokens = []
+        continue
+      }
+      const id = dlsIsSymbol(part)
+      const token = { file: doc.file, line, column: part.column, name: word, depth, id }
+      tokens.push(token)
+      if (id && word === name) matches.push(token)
+      if (['(', '[', '{'].includes(word)) depth++
+      if ([')', ']', '}'].includes(word)) depth--
+    }
+    if (tokens.at(-1)?.name === '\\') { tokens.pop(); continue }
+    if (!depth && !quote && tokens.length) {
+      dlsSymbolStatement(tokens, stack, indent, doc.file, writes)
+      tokens = []
+    }
+  }
+  for (const t of writes) {
+    const cls = dlsReceiver(t.owner)
+    if (cls) dlsBind(cls, t, '属性')
+    else t.skip = true
+  }
+  return root
+}
+
+// Follow only explicit imports and named classes. No inference from calls,
+// spelling similarities, or the presence of a lone same-name symbol elsewhere.
+function dlsResolveSymbol(t, modules, hops = 0) {
+  if (!t || t.skip || !t.id || hops > 12) return
+  if (t.alias) t = t.alias
+  let group
+  if (t.owner !== undefined) {
+    let owner = t.owner, path = []
+    while (owner?.owner && path.length < 12) { path.unshift(owner.name); owner = owner.owner }
+    const local = owner?.id && !owner.owner && dlsLexical(owner)
+    const ref = local?.length === 1 && local[0].imported
+    if (ref && !ref.member && ref.plain && [owner.name, ...path].join('.') === ref.module) {
+      group = modules.get(ref.module)?.names.get(t.name)
+    } else {
+      let source = dlsReceiver(t.owner)
+      if (!source) {
+        const base = dlsResolveSymbol(t.owner, modules, hops + 1)
+        if (base?.length === 1 && base[0].kind === '类') source = base[0].body
+        else if (base?.type === 'module') source = base
+      }
+      group = source?.names.get(t.name)
+    }
+  } else group = dlsLexical(t)
+  if (group?.length !== 1 || !group[0].imported) return group
+  const { module, member, plain } = group[0].imported
+  const source = modules.get(module)
+  if (!member) return plain && module.includes('.') ? undefined : source
+  if (source === null || source?.star || source?.blocked.has(member)) return
+  const defs = source?.names.get(member)
+  if (defs?.length === 1 && defs[0].imported) return dlsResolveSymbol(defs[0], modules, hops + 1)
+  return defs || modules.get(module + '.' + member)
+}
+
+function dlsLookupSymbols(docs, hit) {
+  const limit = dlsSymbolLimits, modules = new Map(), found = []
+  const budget = { ...limit }
+  let truncated = docs.length > limit.files
+  const current = docs.find(d => d.file === hit.file)
+  if (!current) return { definitions: [], matches: [], truncated }
+  for (const doc of [current, ...docs.slice(0, limit.files).filter(d => d !== current)].slice(0, limit.files)) {
+    const lines = doc.last - doc.first + 1
+    if (doc.first !== 1 || doc.text.length > budget.chars || lines > budget.lines) { truncated = true; continue }
+    budget.chars -= doc.text.length
+    budget.lines -= lines
+    const before = found.length
+    const root = dlsScanSymbols(doc, budget, found, hit.name)
+    if (!root) { truncated = true; found.length = before; continue }
+    const key = doc.file.replaceAll('\\', '/').replace(/\.py$/, '').replace(/\/__init__$/, '').replaceAll('/', '.')
+    modules.set(key, modules.has(key) ? null : root)
+  }
+  const selected = found.find(t => t.file === hit.file && t.line === hit.line && t.column === hit.column)
+  if (!selected) return { definitions: [], matches: [], truncated }
+  const binding = dlsResolveSymbol(selected, modules)
+  const defs = Array.isArray(binding) ? binding : []
+  const show = ({file, line, column, name, kind}, role) => ({ file, line, column, name, kind: kind || (role === 'same' ? '同名' : '引用'), role })
+  truncated ||= defs.length > limit.definitions || found.length > limit.matches
+  const definitions = defs.slice(0, limit.definitions).map(t => show(t, 'definition'))
+  const visible = found.slice(0, limit.matches)
+  if (!visible.includes(selected)) visible[visible.length - 1] = selected
+  const matches = visible.map(t => {
+    if (!binding || dlsResolveSymbol(t, modules) !== binding) return show(t, 'same')
+    return show(t, t.kind ? 'definition' : 'reference')
+  })
+  for (const d of definitions) if (d.name !== hit.name && matches.length < limit.matches) matches.push(d)
+  return { definitions, matches, truncated }
 }
 
 // Static expressions only. Record data goes into text nodes, never into markup.
@@ -3709,7 +4324,7 @@ function archTracks(row) {
 // Keep a skip connection in a free vertical corridor across just the rows
 // it spans. A connection spanning several rows needs the *same* gap in all
 // of them. Distinct trunks with overlapping lifetimes need separate lanes.
-function archCorridor(route,nodes,links,lanes,fallback){
+function archCorridor(route,nodes,links,lanes,fallback,alternate){
   if(route.feedback)return fallback
   const blocked=[]
   for(const n of nodes)if(n.rank>route.lo&&n.rank<route.hi)blocked.push([n.x-12,n.x+n.width+12])
@@ -3733,10 +4348,10 @@ function archCorridor(route,nodes,links,lanes,fallback){
   }
   const cost=x=>points.reduce((total,p)=>total+Math.abs(x-p),0)
   const delta=cost(low)-cost(high)
-  return delta<0||delta===0&&route.side==='left'?low:high
+  return (delta<0||delta===0&&route.side==='left')!==alternate?low:high
 }
 
-function archRoute(nodes,rows,links,local=false){
+function archRoute(nodes,rows,links,local=false,detour){
   const sides={left:[],right:[]}
   let left=Infinity,right=-Infinity
   for(const n of nodes){left=Math.min(left,n.x);right=Math.max(right,n.x+n.width)}
@@ -3767,7 +4382,7 @@ function archRoute(nodes,rows,links,local=false){
     if(i<0)i=lanes.length
     lanes[i]=route.hi
     const outer=route.side==='left'?left-22-i*15:right+22+i*15
-    const x=local?archCorridor(route,nodes,links,occupied,outer):outer
+    const x=local?archCorridor(route,nodes,links,occupied,outer,route.edges.includes(detour)):outer
     if(local)occupied.push({x,lo:route.lo,hi:route.hi})
     for(const e of route.edges)e.lane=x
   }
@@ -3816,7 +4431,7 @@ function archRoute(nodes,rows,links,local=false){
 // Evaluate the routed geometry, not just inversions of card centres. Shared
 // fan-outs cost no crossing, and crossings at a common position count once.
 function archRouteCost(scene,rows){
-  const horizontal=[],vertical=[],crossings=new Set()
+  const horizontal=[],vertical=[],crossings=new Set(),contacts=new Set()
   let length=0
   function bar(x,z,y,i){
     if(x!==z)horizontal.push([Math.min(x,z),Math.max(x,z),y,i])
@@ -3840,10 +4455,17 @@ function archRouteCost(scene,rows){
     if(x<l||x>r||y<t||y>b||i===j)continue
     const a=scene.links[i],other=scene.links[j]
     if(a.a===other.a && a.output===other.output && (a.output!=null||a.a.outputs.length===1) && !!a.conditional===!!other.conditional)continue
-    if(a.b===other.b&&a.input===other.input&&x===a.x2)continue
-    crossings.add(`${x}/${y}`)
+    if(a.b===other.b&&a.input===other.input&&(a.input!=null||a.b.inputs.length===1)&&x===a.x2)continue
+    const points=x>l&&x<r&&y>t&&y<b?crossings:contacts
+    points.add(`${x}/${y}`)
   }
-  return {crossings:crossings.size,length}
+  return [crossings.size,contacts.size,length,scene.width+scene.height]
+}
+
+function archBetter(cost,score){
+  if(!score)return true
+  const i=cost.findIndex((v,i)=>v!==score[i])
+  return i>=0&&cost[i]<score[i]
 }
 
 // Sort coordinates, never the calls or their ports. Account for both ends
@@ -3882,31 +4504,31 @@ function archSweep(rows,links,forward,guides){
   }
 }
 
-function archSelectRoute(nodes,rows,links,columns){
+function archSelectRoute(nodes,rows,links,columns,search){
   // Bound the pairwise crossing check and reserve the fast path for chains.
   const sweep=!columns&&rows.some(row=>row.items.length>1&&row.items.some(n=>!n.field))
   const multi=nodes.some(n=>n.slots&&(n.slots.inputs.data.length>1||n.slots.outputs.data.length>1))
-  if(links.length>120||nodes.length>96||!sweep&&!multi){
+  if(links.length>120||nodes.length>96||!sweep&&!multi&&!search.best){
     if(multi){archOrderPorts(links,false);archOrderPorts(links,true)}
     return archRoute(nodes,rows,links)
   }
-  let best,score,initial
-  function consider(local,limit=initial){
+  let best,score
+  function consider(local,detour){
     const copies=new Map(nodes.map(n=>[n,{...n}]))
     const trialRows=rows.map(row=>({...row,items:row.items.map(n=>copies.get(n))}))
     const trialLinks=links.map(e=>({...e,a:copies.get(e.a),b:copies.get(e.b)}))
-    const trial=archRoute([...copies.values()],trialRows,trialLinks,local)
+    const trial=archRoute([...copies.values()],trialRows,trialLinks,local,detour==null?null:trialLinks[detour])
     const cost=archRouteCost(trial,trialRows)
-    initial??=cost
-    if((!limit||cost.length<=limit.length) && (!score || cost.crossings<score.crossings ||
-      cost.crossings===score.crossings&&cost.length<score.length)){
+    if(archBetter(cost,score)){
       best=trial;score=cost
+      if(archBetter(cost,search.score)){search.best=trial;search.score=cost}
     }
   }
+  const conflicts=()=>score[0]||score[1]
   consider(false)
   // A straight residual chain with one delayed input can already have a
   // single aligned rail and zero crossings. Keep that rail continuous.
-  if(!initial.crossings&&(!sweep||!rows.some(row=>row.items.filter(n=>!n.field).length>1)))return best
+  if(!conflicts()&&(!sweep||!rows.some(row=>row.items.filter(n=>!n.field).length>1)))return best
   if(sweep){
     consider(true)
     for(const forward of [true,false]){
@@ -3916,28 +4538,73 @@ function archSelectRoute(nodes,rows,links,columns){
   }
   // The final receiver may sit behind another card. Order bypasses by their
   // actual vertical lanes so late boundary inputs can sit between them.
-  if(sweep&&score.crossings){
+  if(sweep&&conflicts()){
     const guides=new Map()
     best.links.forEach((e,i)=>{if(e.lane!=null&&!e.feedback)guides.set(links[i],e.lane)})
     if(guides.size){
       best.nodes.forEach((n,i)=>{nodes[i].x=n.x})
       archSweep(rows,links,false,guides)
-      consider(true,score)
+      consider(true)
     }
   }
   // Keep the best existing card placement. Compare a bounded set of port
   // sweeps on the actual paths, including frames with one card per rank.
-  if(multi&&score.crossings){
+  if(multi&&conflicts()){
     const base=best
     for(const first of [false,true]){
-      if(!score.crossings)break
+      if(!conflicts())break
       base.nodes.forEach((n,i)=>{nodes[i].x=n.x;nodes[i].slots=n.slots})
       for(const output of [first,!first]){
         if(!archOrderPorts(links,output,base.links))continue
-        consider(false,null)
-        if(score.crossings)consider(true,null)
-        if(!score.crossings)break
+        consider(false)
+        if(conflicts())consider(true)
+        if(!conflicts())break
       }
+    }
+  }
+  if(search.small&&sweep&&conflicts()){
+    // Try both orientations of shared-source groups, with the longest
+    // bypasses outside. Each adjacent swap starts from the best trial so far.
+    const restore=()=>best.nodes.forEach((n,i)=>{nodes[i].x=n.x;nodes[i].slots=n.slots})
+    const source=new Map(),reach=new Map()
+    for(const {a,b,output} of links){
+      const key=output==null?null:`${a.id}/${output}`
+      source.set(b,source.has(b)&&source.get(b)!==key?null:key)
+      reach.set(a,Math.max(reach.get(a)||0,b.rank))
+    }
+    const span=n=>reach.get(n)??n.rank
+    for(const row of rows){
+      if(row.items.length<2||!row.items.some(n=>!n.field))continue
+      restore()
+      const ordered=[...row.items].sort((a,b)=>a.x-b.x),groups=new Map()
+      for(const n of ordered){
+        const key=source.get(n)??n
+        if(!groups.has(key))groups.set(key,[])
+        groups.get(key).push(n)
+      }
+      const spread=[...groups.values()].sort((a,b)=>b.length-a.length||Math.max(...a.map(span))-Math.max(...b.map(span)))
+      const grouped=spread.flatMap(g=>g.sort((a,b)=>span(b)-span(a)))
+      const left=ordered[0].x
+      function tryOrder(group){
+        restore()
+        let x=left
+        for(const n of group){n.x=x;x+=n.width+26}
+        archOrderPorts(links,false);archOrderPorts(links,true)
+        if(rows[0].items.every(n=>n.field))archSweep([rows[0]],links,false)
+        consider(true)
+        if(conflicts())consider(false)
+      }
+      tryOrder([...grouped].reverse());tryOrder(grouped)
+      for(let i=1;i<row.items.length&&conflicts();i++){
+        restore()
+        const swapped=[...row.items].sort((a,b)=>a.x-b.x)
+        swapped.splice(i-1,2,swapped[i],swapped[i-1])
+        tryOrder(swapped)
+      }
+    }
+    // Move one trunk at a time to the other free side of its obstacle.
+    for(let i=0;i<links.length&&conflicts();i++)if(best.links[i].lane!=null){
+      restore();consider(true,i)
     }
   }
   return best
@@ -3967,12 +4634,42 @@ function archArrange(inputs, cards, outputs, links) {
     return shown
   }
   inputs=visible(inputs);outputs=visible(outputs)
-  const nodes = [...inputs,...cards,...outputs], rows = [], preceding = new Map()
+  const nodes = [...inputs,...cards,...outputs], preceding = new Map()
   for (const link of links) {
     if (link.feedback) continue
     if (!preceding.has(link.b)) preceding.set(link.b, [])
     preceding.get(link.b).push(link.a)
   }
+  // Keep the compact three-card layout as a candidate. Only small DAGs
+  // compare it with uncapped longest-path ranks and a reverse consumer pass.
+  const search={small:nodes.length<=32&&links.length<=40&&!links.some(e=>e.feedback)}
+  const slots=search.small&&cards.map(n=>n.slots)
+  function arrange(ranks){
+    if(ranks)cards.forEach((n,i)=>{n.slots=slots[i]})
+    return archLayer(inputs,cards,outputs,links,nodes,preceding,search,ranks)
+  }
+  const baseline=arrange()
+  if(!search.small||!search.best)return baseline
+  const ranks=new Map(inputs.map(p=>[p,0])),next=new Map()
+  for(const e of links)if(!e.b.field){
+    if(!next.has(e.a))next.set(e.a,[])
+    next.get(e.a).push(e.b)
+  }
+  for(const n of cards)ranks.set(n,Math.max(inputs.length?1:0,...(preceding.get(n)||[]).map(a=>ranks.get(a)+1)))
+  if(cards.some(n=>ranks.get(n)!==n.rank))arrange(ranks)
+  if(!search.score[0]&&!search.score[1])return search.best
+  // A terminal branch can share a predecessor with a continuing branch.
+  // Give the latter an extra channel without inferring a link between them.
+  const sinks=new Set(cards.filter(n=>!links.some(e=>e.a===n)).map(n=>ranks.get(n)))
+  if(sinks.size)arrange(new Map(cards.map(n=>[n,ranks.get(n)+(sinks.has(ranks.get(n))&&next.has(n)?1:0)])))
+  const latest=new Map(ranks)
+  for(const n of [...cards].reverse())if(next.has(n))latest.set(n,Math.min(...next.get(n).map(b=>latest.get(b)-1)))
+  if(cards.some(n=>latest.get(n)!==ranks.get(n)))arrange(latest)
+  return search.best
+}
+
+function archLayer(inputs,cards,outputs,links,nodes,preceding,search,ranks){
+  const rows=[],limit=ranks?Infinity:3
   function place(node, rank) {
     node.rank = rank
     const row = rows[rank] ||= { items:[], width:0, height:0, tracks:0 }
@@ -3983,11 +4680,11 @@ function archArrange(inputs, cards, outputs, links) {
   for (const p of inputs) place(p,0)
   let floor = inputs.length ? 1 : 0
   for (const n of cards) {
-    let rank = floor
+    let rank = ranks?.get(n)??floor
     for (const a of preceding.get(n) || []) rank = Math.max(rank,a.rank+1)
-    while (rows[rank]?.items.length >= 3) rank++
+    while (rows[rank]?.items.length >= limit) rank++
     place(n,rank)
-    while (rows[floor]?.items.length >= 3) floor++
+    while (rows[floor]?.items.length >= limit) floor++
   }
   const last = rows.length
   for (const p of outputs) place(p,last)
@@ -4021,7 +4718,7 @@ function archArrange(inputs, cards, outputs, links) {
     }
   }
   archPlaceInputs(rows,inputs,outputs,links)
-  return archSelectRoute(nodes,rows,links,columns)
+  return archSelectRoute(nodes,rows,links,columns,search)
 }
 
 // Collapse parallel evidence at frame boundaries. Multiple descendants may
@@ -4256,19 +4953,22 @@ function architectureTraceLink(edge,trace) {
 // Ports have frame-local ids. Match their actual scene objects so identically
 // numbered ports in another expanded block never inherit the active colour.
 function architectureSelection(group,selected,port,trace,related){
-  const current=new Set(),linked=new Set(),lit=new Set()
+  const current=new Set(),linked=new Set(),lit=new Set(),possible=new Set()
   for(const n of group.nodes){
     if(n.field){
       if(port?.scopeId===n.call.id && port.field===n.field && port.index===n.port)current.add(n)
     }else if(!port && n.id===selected)current.add(n)
-    else if(trace && related?.has(n.id))linked.add(n)
+    else if(trace && (related?.has(n.id)||trace.possible?.nodeIds.has(n.id)))linked.add(n)
   }
   for(const edge of group.links){
     const match=trace ? architectureTraceLink(edge,trace) : current.has(edge.a)||current.has(edge.b)
-    if(!match)continue
+    if(!match){
+      if(!trace?.possible||!architectureTraceLink(edge,trace.possible))continue
+      possible.add(edge)
+    }
     lit.add(edge);linked.add(edge.a);linked.add(edge.b)
   }
-  return {lit,colour:n=>current.has(n)?'selected':linked.has(n)?'linked':undefined}
+  return {lit,possible,colour:n=>current.has(n)?'selected':linked.has(n)?'linked':undefined}
 }
 
 // The view index merges source locations. Only the original declaration can
@@ -4476,8 +5176,8 @@ function createArchitecture(React, api, Formula) {
     const seed=useMemo(()=>record.static && input ? studioShapeHint(input.hint||'') : undefined,[record,input])
     const trace=useMemo(()=>input && ix.calls.has(input.scopeId) ? traceStudioInput(record,ix,input.scopeId,input.index,seed??undefined,flow) : null,[record,ix,input,seed,flow])
     const related=useMemo(()=>{
-      const ids=new Set(trace?.nodeIds)
-      for(const id of trace?.nodeIds||[])for(const parent of architectureAncestors(ix,id,scene.root))ids.add(parent)
+      const ids=new Set([...(trace?.nodeIds||[]),...(trace?.possible?.nodeIds||[])])
+      for(const id of [...ids])for(const parent of architectureAncestors(ix,id,scene.root))ids.add(parent)
       return ids
     },[ix,scene.root,trace])
     const ancestor=!scene.positions.has(selected) && [...architectureAncestors(ix,selected,scene.root)].reverse().find(id=>scene.positions.has(id))
@@ -4833,13 +5533,14 @@ function createArchitecture(React, api, Formula) {
             show(formula?.callId===id && formula.leaf?.id===leaf.id?null:{callId:id,leaf})
           }})
       }
-      const {lit,colour}=architectureSelection(group,selected,activePort,trace,related)
+      const {lit,possible,colour}=architectureSelection(group,selected,activePort,trace,related)
       // Draw the active route last, including its matching arrowhead.
       const wires=[[],[]]
       group.links.forEach((edge,i)=>{
-        const hot=lit.has(edge)
+        const hot=lit.has(edge),maybe=possible.has(edge)
         wires[Number(hot)].push(h('path',{key:i,className:'arch-link',d:edge.path,markerEnd:`url(#${arrow}${hot?'-lit':''})`,
-          'data-conditional':edge.conditional,'data-lit':hot},h('title',null,wireTitle(edge))))
+          'data-conditional':edge.conditional,'data-possible':maybe,'data-lit':hot},
+          h('title',null,(maybe?t('可能路径 · 未核实执行')+'\n':'')+wireTitle(edge))))
         for(const {x,y} of edge.forks||[])wires[Number(hot)].push(h('circle',{key:`fork-${i}-${x}-${y}`,cx:x,cy:y,r:hot?4.6:3.2,
           className:'arch-head','data-lit':hot,pointerEvents:'none'}))
       })
@@ -4917,7 +5618,8 @@ function createArchitecture(React, api, Formula) {
             value:input.hint||'',onChange:e=>pickInput({...input,hint:e.target.value}),'aria-invalid':seed===null}),
           trace && seed===null && h('span',{role:'alert'},t('形状应为整数或 ?，用 × 分隔。当前只用源码声明。')),
           trace && btn('清除输入追踪','清除',()=>chooseInput(null,null)),
-          trace && h('span',{role:'status'},`${trace.steps.length} ${t('步')}`)),
+          trace && h('span',{role:'status'},`${trace.steps.length} ${t('步')}`),
+          !!trace?.possible?.edgeIds.size && h('span',{title:t('高亮沿已有依赖延伸。路径中的未知形状仍保留为未知。')},t('含可能路径 · 未确认执行'))),
         trace && h('div',{className:'arch-steps',role:'region','aria-label':t('输入路径与形状变化'),key:`${input.scopeId}/${input.index}`},
           trace.steps.map((step,i)=>{
             const id=step.id,c=ix.calls.get(id),name=callName(id)
@@ -4985,13 +5687,14 @@ function createArchitecture(React, api, Formula) {
 }
 
 
+
 const dlsPyWords = new Set('and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield'.split(' '))
 const dlsPyBuiltins = new Set('abs all any bool bytes callable dict enumerate filter float getattr hasattr int isinstance issubclass len list map max min next object open print property range repr reversed round set slice sorted str sum super tuple type zip Exception ValueError RuntimeError TypeError'.split(' '))
 const dlsPyToken = /#[^\r\n]*|(?:br|rb|fr|rf|[rbfu])?(?:'''|"""|'|")|(?:0x[\da-f_]+|0b[01_]+|0o[0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:e[+-]?[\d_]+)?j?)|[_\p{ID_Start}][_\p{ID_Continue}]*|\s+|./iuy
 const dlsCodePage = 240
 
 // Only carry open triple quotes and escaped line continuations across physical lines.
-function dlsPythonLine(line, quote = '', emit = true) {
+function dlsPythonLine(line, quote = '', emit = true, split = false) {
   const parts = []
   let i = 0, previous = '', decorator = false
   while (i < line.length) {
@@ -5013,6 +5716,7 @@ function dlsPythonLine(line, quote = '', emit = true) {
         else if (previous !== '.' && dlsPyBuiltins.has(token)) kind = 'builtin'
         else if (/^\s*\(/.test(line.slice(i))) kind = 'call'
         else if (/^[A-Z]/.test(token)) kind = 'type'
+        else if (split) kind = 'identifier'
       } else if (token === '@' && !previous) {
         decorator = true
         kind = 'decorator'
@@ -5038,7 +5742,8 @@ function dlsPythonLine(line, quote = '', emit = true) {
     }
     if (emit) {
       const text = line.slice(from, i)
-      if (parts.at(-1)?.kind === kind) parts.at(-1).text += text
+      if (split) parts.push({ kind, text, column: from })
+      else if (parts.at(-1)?.kind === kind) parts.at(-1).text += text
       else parts.push({ kind, text })
     }
   }
@@ -5093,6 +5798,95 @@ function dlsLineSelection(doc, anchor, n) {
   return dlsSourceSnippet(doc, { line: first, offset: 0 }, { line: last, offset: doc.line(last)?.length })
 }
 
+function dlsIsSymbol(part) {
+  return ['identifier','receiver','definition','call','type','builtin','decorator'].includes(part.kind) && part.text !== '@'
+}
+
+const dlsSymbolChars = 512 * 1024, dlsSymbolFiles = 32
+
+function dlsSymbolPlan(found, definition) {
+  const { definitions, matches } = found
+  if (!definition) return { items: matches, label: '同名项' }
+  if (definitions.length === 1) return { target: definitions[0] }
+  return definitions.length ? { items: definitions, label: '请选择定义候选' } : { items: matches, label: '未确定定义，显示同名项' }
+}
+
+function dlsSymbolHistory(history, origin) {
+  return origin ? [...history.slice(-31), origin] : history.slice(0, -1)
+}
+
+function dlsSourcePage(doc, line) {
+  return Math.floor((line - doc.first) / dlsCodePage)
+}
+
+// A return target is a fresh object. When a declaration and a call share a
+// line, prefer the role the user was reading before the jump.
+function dlsSourceRole(loc, definition, sites) {
+  const same = other => !!loc && other?.file === loc.file && other.line === loc.line
+  const call = sites.find(same)
+  if (!same(definition)) return call ? 'call' : null
+  if (!call || loc === definition) return 'definition'
+  return loc.originRole || (loc.role === 'definition' ? 'definition' : 'call')
+}
+
+function dlsVersion(record, file) {
+  const files = record.source?.files
+  return files && Object.hasOwn(files, file) && file.endsWith('.py') ? files[file] : null
+}
+
+// The bridge checks the bytes against the manifest. Keep its expected version
+// across the await as well, including when reopening an earlier result.
+async function dlsSymbolDocument(api, record, trusted, doc, site, current) {
+  const { file, sha256 } = site
+  const valid = () => current() && sha256 && dlsVersion(record, file) === sha256 && dlsVersion(record, doc.file) === doc.sha256
+  if (!valid()) return null
+  if (file === doc.file) return doc
+  if (!trusted) return null
+  const data = await api.source(record, file, 1)
+  if (!valid() || typeof data?.fullText !== 'string') return null
+  if (data.fullText.length > dlsSymbolChars) throw new RangeError('源码超过查找上限。')
+  return dlsSourceIndex(data, file, sha256)
+}
+
+async function dlsSearchSource(api, record, trusted, doc, hit, current, definition = false) {
+  if (!current() || dlsVersion(record, doc.file) !== doc.sha256) return null
+  const files = Object.keys(record.source.files).filter(f => f !== doc.file && dlsVersion(record, f))
+  const docs = [doc], total = files.length + 1
+  let chars = doc.text.length, lines = doc.last - doc.first + 1
+  if (doc.first !== 1 || chars > dlsSymbolChars || lines > 50000) return { limited: true, total }
+  // A local binding needs no reads of the other project files. A right-click
+  // listing, on the other hand, intentionally includes unrelated names.
+  const local = definition && trusted && files.length ? dlsLookupSymbols(docs, hit) : null
+  const localOnly = !!local?.definitions.length && local.definitions.every(d => d.kind !== '导入')
+  if (trusted && !localOnly) {
+    const candidates = files.slice(0, dlsSymbolFiles - 1).map(file => ({ file, sha256: dlsVersion(record, file) }))
+    for (const site of candidates) {
+      if (!current()) return null
+      if (chars >= dlsSymbolChars || lines >= 50000) break
+      let next
+      try { next = await dlsSymbolDocument(api, record, trusted, doc, site, current) } catch (e) {
+        if (dlsVersion(record, site.file) !== site.sha256) return null
+        if (e instanceof RangeError) break
+        continue
+      }
+      if (!next) return null
+      chars += next.text.length
+      lines += next.last
+      if (chars > dlsSymbolChars || lines > 50000) break
+      docs.push(next)
+    }
+  }
+  if (!current() || docs.some(d => dlsVersion(record, d.file) !== d.sha256)) return null
+  const { definitions, matches, truncated } = localOnly ? local : dlsLookupSymbols(docs, hit)
+  const byFile = new Map(docs.map(d => [d.file, d]))
+  const annotate = item => {
+    const source = byFile.get(item.file)
+    const columnNumber = Array.from(source.line(item.line).slice(0, item.column)).length + 1
+    return { ...item, sha256: source.sha256, columnNumber }
+  }
+  return { definitions: definitions.map(annotate), matches: matches.map(annotate), truncated, total, count: docs.length, localOnly }
+}
+
 function dlsDomPoint(root, node, offset) {
   if (!node || !root.contains(node)) return null
   if (node === root) {
@@ -5115,10 +5909,72 @@ function createCodeViewer(React, api) {
   const bar = (...items) => h('div', { className: 'dls-codeview-bar' }, ...items)
   const title = m => m?.path || m?.type || t('未登记模块')
 
-  function Editor({ doc, target, jump, publish }) {
-    const [page, setPage] = useState(Math.floor((target - doc.first) / dlsCodePage))
+  function Editor({ doc, site, jump, publish, record, trusted, navigate, back, originRole }) {
+    const target = site.line
+    const [page, setPage] = useState(dlsSourcePage(doc, target))
     const [selection, setSelection] = useState(null)
-    const root = useRef(null), viewport = useRef(null), anchor = useRef(null)
+    const [search, setSearch] = useState(null)
+    const root = useRef(null), viewport = useRef(null), anchor = useRef(null), serial = useRef(0)
+    useLayoutEffect(() => () => { serial.current++ }, [doc, record, jump])
+    const dismiss = () => { serial.current++; setSearch(null) }
+    const fail = () => setSearch({ error: t('无法核验该位置，请重新核验源码。') })
+    async function open(item, origin, scope) {
+      const id = ++serial.current, current = () => serial.current === id
+      viewport.current.focus({ preventScroll: true })
+      setSearch({ busy: true })
+      try {
+        const next = await dlsSymbolDocument(api, record, trusted, doc, item, current)
+        if (!current()) return
+        if (!next?.line(item.line)?.startsWith(item.name, item.column)) return fail()
+        navigate(next, scope ? { ...item, scope } : item, origin)
+      } catch { if (current()) fail() }
+    }
+    async function lookup(e) {
+      const word = e.target.closest('[data-symbol]')
+      if (!word || !root.current.contains(word)) return
+      e.preventDefault()
+      e.stopPropagation()
+      viewport.current.focus({ preventScroll: true })
+      const hit = { file: doc.file, sha256: doc.sha256, line: Number(word.parentElement.dataset.line),
+        column: Number(word.dataset.symbol), name: word.textContent }
+      if (hit.line === site.line) hit.originRole = originRole
+      const id = ++serial.current, current = () => serial.current === id, definition = e.ctrlKey
+      setSearch({ busy: true, hit })
+      try {
+        const found = await dlsSearchSource(api, record, trusted, doc, hit, current, definition)
+        if (!current()) return
+        if (!found) return fail()
+        if (found.limited) return setSearch({ error: t('仅支持完整源码，单次最多查找 524288 个 UTF-16 单元、5 万行。') })
+        const plan = dlsSymbolPlan(found, definition)
+        const scope = found.localOnly ? t('已定位到当前文件') : `${t('已查')} ${found.count}/${found.total} ${t('个文件')}` +
+          (!trusted ? t(' · 仅本地已核验文件') : found.count < found.total ? t(' · 部分文件未核验或超限') : '') +
+          (found.truncated ? t(' · 已达分析或结果上限') : '')
+        if (plan.target) return open(plan.target, hit, scope)
+        setSearch({ hit, scope, ...plan })
+      } catch { if (current()) fail() }
+    }
+    function keyDown(e) {
+      if (e.key !== 'Escape') return
+      if (!search) return clear()
+      e.stopPropagation()
+      dismiss()
+      viewport.current.focus({ preventScroll: true })
+    }
+    function panel() {
+      if (!search) return null
+      const { hit, items, scope } = search
+      const label = search.busy ? t('正在核验源码…') : search.error || t(search.label)
+      return h('div', { className: 'dls-codeview-results' },
+        bar(h('strong', { role: 'status' }, label, hit && ` · ${hit.name}`, items && ` (${items.length})`),
+          scope && h('span', null, scope),
+          button(search.busy ? t('取消') : t('关闭'), dismiss, { title: 'Esc' })),
+        items && h('div', { className: 'dls-codeview-list' }, items.map(item => {
+          const role = item.role === 'definition' ? (item.name === hit.name ? t('定义') : t('别名来源')) : item.role === 'reference' ? t('同一绑定引用') : t('仅同名')
+          const kind = ['引用','同名'].includes(item.kind) ? '' : ` · ${t(item.kind)}`
+          return button(`${role}${kind} · ${item.name} · ${item.file} · L${item.line}:${item.columnNumber}`,
+            () => open(item, hit, scope), { key: `${item.file}:${item.line}:${item.column}`, 'data-role': item.role })
+        })))
+    }
     const first = doc.first + page * dlsCodePage, last = Math.min(doc.last, first + dlsCodePage - 1)
     const quotes = useMemo(() => [''], [doc])
     const rows = useMemo(() => {
@@ -5127,22 +5983,33 @@ function createCodeViewer(React, api) {
       let budget = 24000
       for (let n = doc.first + start * dlsCodePage; n <= last; n++) {
         const text = doc.line(n), visible = n >= first
-        const highlighted = visible && text.length <= 24000 && budget > 0
-        const parsed = dlsPythonLine(text, quote, highlighted)
+        const highlighted = visible && text.length <= 24000 && (budget > 0 || n === target)
+        const parsed = dlsPythonLine(text, quote, highlighted, true)
         quote = parsed.quote
         if ((n + 1 - doc.first) % dlsCodePage === 0) quotes[(n + 1 - doc.first) / dlsCodePage] = quote
         if (!visible) continue
         budget -= parsed.parts.length
-        const content = highlighted ? parsed.parts.map(({ text, kind }, i) => kind ? h('span', { key: i, 'data-token': kind }, text) : text) : text
+        const content = highlighted ? parsed.parts.map(part => {
+          const { text, kind, column } = part
+          if (!kind) return text
+          const symbol = dlsIsSymbol(part)
+          return h('span', { key: column, 'data-token': kind, 'data-symbol': symbol ? column : undefined,
+            'data-match': symbol && search?.hit?.name === text || undefined,
+            'data-focus': symbol && n === target && site.column === column && site.name === text || undefined }, text)
+        }) : text
         result.push(h('div', { key: n, 'data-line': n, 'data-target': n === target,
           'data-selected': !!selection && n>=selection.startLine && n<=selection.endLine }, text ? content : h('br')))
       }
       return result
-    }, [first, last, doc, target, quotes, page, selection?.startLine, selection?.endLine])
-    useLayoutEffect(() => { setPage(Math.floor((target - doc.first) / dlsCodePage)) }, [jump, target, doc])
+    }, [first, last, doc, target, site, quotes, page, selection?.startLine, selection?.endLine, search?.hit?.name])
     useLayoutEffect(() => {
       const box = viewport.current, row = root.current.querySelector('[data-target=true]')
       box.scrollTop = row ? row.offsetTop - box.clientHeight * .35 : 0
+      const token = row?.querySelector('[data-focus]')
+      if (token) {
+        box.scrollLeft = Math.max(0, token.offsetLeft - Math.max(root.current.offsetLeft + 8, box.clientWidth * .35))
+        box.focus({ preventScroll: true })
+      }
     }, [first, jump, target])
     function choose(value) {
       setSelection(value)
@@ -5179,17 +6046,24 @@ function createCodeViewer(React, api) {
         choose(dlsLineSelection(doc, anchor.current, n))
       }, { key: n, 'aria-label': `${t('选择第')} ${n} ${t('行')}`, 'aria-pressed': !!selected, 'data-target': n === target }))
     }
-    return h('div', { className: 'dls-codeview-editor', onKeyDown: e => { if (e.key === 'Escape') clear() } },
+    function turnPage(next) {
+      if (search?.busy) dismiss()
+      setPage(next)
+    }
+    return h('div', { className: 'dls-codeview-editor', onKeyDown: keyDown },
       bar(h('span', null, `L${first}–${last} / ${doc.last}`), doc.last >= doc.first + dlsCodePage && h(React.Fragment, null,
-        button(t('上一页'), () => setPage(page - 1), { disabled: !page }), button(t('下一页'), () => setPage(page + 1), { disabled: last === doc.last })),
+        button(t('上一页'), () => turnPage(page - 1), { disabled: !page }), button(t('下一页'), () => turnPage(page + 1), { disabled: last === doc.last })),
         h('span', { role: 'status' }, selection ? `L${selection.startLine}:${selection.startColumn} → L${selection.endLine}:${selection.endColumn}` : t('拖选文字，或点行号后按 Shift 点另一行')),
         button(t('取消选择'), clear, { disabled: !selection && anchor.current == null })),
+      bar(back && button(t('返回上一处'), () => open(back)), t('右键查同名 · Ctrl + 右键转到定义 · Esc 关闭'), !search && site.scope),
+      panel(),
       h('div', { className: 'dls-codeview-viewport', ref: viewport, tabIndex: 0, 'aria-label': t('已核验源码') },
         h('div', { className: 'dls-codeview-gutter' }, numbers),
-        h('div', { className: 'dls-codeview-text', ref: root, onPointerDown: e => { if (e.button === 0 && !e.shiftKey) clear() } }, rows)))
+        h('div', { className: 'dls-codeview-text', ref: root, onContextMenu: lookup,
+          onPointerDown: e => { if (e.button === 0 && !e.shiftKey) clear() } }, rows)))
   }
 
-  function VerifiedFile({ record, loc, trusted, jump, publish, selectionKey }) {
+  function VerifiedFile({ record, loc, trusted, jump, publish, selectionKey, prepared, navigate, back, originRole }) {
     const [result, show] = useState(null)
     const request = useRef(0)
     const hash = record.source?.files?.[loc.file]
@@ -5198,8 +6072,10 @@ function createCodeViewer(React, api) {
       show({ busy: true })
       publish.current?.(null)
       try {
-        const data = file ? await api.localSource(record, loc, file) : await api.source(record, loc.file, loc.line)
+        if (!hash || dlsVersion(record, loc.file) !== hash) throw new Error(t('缺少可核验的源码或版本信息。'))
+        const data = file ? await api.localSource(record, loc, file) : await api.source(record, loc.file, 1)
         if (id !== request.current) return
+        if (hash !== dlsVersion(record, loc.file)) throw new Error(t('源码版本不一致。'))
         const doc = dlsSourceIndex(data, loc.file, hash)
         if (doc.line(loc.line) == null) throw new Error(t('源码行号不匹配。'))
         show({ doc })
@@ -5208,11 +6084,12 @@ function createCodeViewer(React, api) {
       }
     }
     useLayoutEffect(() => {
-      show(null)
-      if (trusted) load()
+      if (prepared?.file === loc.file && prepared.sha256 === hash) show({ doc: prepared })
+      else if (trusted) load()
+      else show(null)
       return () => { request.current++; publish.current?.(null) }
     }, [record, trusted, loc.file, hash])
-    useLayoutEffect(() => { publish.current?.(null) }, [loc.line, selectionKey])
+    useLayoutEffect(() => { publish.current?.(null) }, [loc.line, selectionKey, jump])
     return h(React.Fragment, null,
       bar(h('code', null, `${loc.file} · L${loc.line}`), result?.doc && h('small', { title: hash }, `✓ SHA-256 ${hash.slice(0, 12)}`),
         trusted ? button(t('重新核验'), () => load(), { disabled: result?.busy }) : h('label', null, t('选择本地源码，仅在浏览器内核验'),
@@ -5220,7 +6097,7 @@ function createCodeViewer(React, api) {
       result?.busy && h('progress', { 'aria-label': t('正在核验源码') }),
       result?.error && h('p', { role: 'alert' }, result.error, ' ', t('请重新核验原始文件。')),
       result?.doc && (result.doc.line(loc.line) == null ? h('p', { role: 'alert' }, t('源码行号不匹配，请重新核验。')) :
-        h(Editor, { key: `${selectionKey}/${loc.line}`, doc: result.doc, target: loc.line, jump, publish })))
+        h(Editor, { key: `${selectionKey}/${loc.line}/${jump}`, doc: result.doc, site: loc, jump, publish, record, trusted, navigate, back, originRole })))
   }
 
   return function SourceView({ record, ix, m, call, go, select, trusted, onSelection, onLocation }) {
@@ -5230,15 +6107,28 @@ function createCodeViewer(React, api) {
     const publish = useRef(onSelection)
     publish.current = onSelection
     const selectionKey=`${m?.id}/${call?.id}`
-    useLayoutEffect(()=>{setChoice(null)},[record,m,call])
-    const loc = choice && choice.m===m && choice.call===call ? choice.site : location
-    const atDefinition=loc===definition
+    const files = record.source?.files
+    const active = choice && choice.m===m && choice.call===call && choice.record===record && choice.files===files && choice.trusted===trusted &&
+      (!choice.doc || choice.doc.sha256===dlsVersion(record, choice.doc.file) && choice.history.every(item => dlsVersion(record, item.file) === item.sha256)) ? choice : null
+    useLayoutEffect(()=>{ if (choice && !active) { setChoice(null); onLocation?.(null) } },[choice,active])
+    const loc = active?.site ?? location
+    const originRole=dlsSourceRole(loc,definition,sites)
+    const atDefinition=originRole==='definition'
+    function visit(site, doc, history) {
+      setChoice({record,files,trusted,m,call,site,doc,history})
+      setJump(prev=>prev+1)
+      onLocation?.(site)
+    }
+    const history = active?.history ?? []
+    function navigate(doc, site, origin) {
+      visit(site, doc, dlsSymbolHistory(history, origin))
+    }
     function choose(site){
       if(!ix.static && !call && site!==definition){
         const matches=m.instances.filter(c=>c.source?.file===site.file && c.source.line===site.line)
         if(matches.length===1)return go(matches[0].first)
       }
-      setChoice({m,call,site});setJump(prev=>prev+1);onLocation?.(site)
+      visit(site)
     }
     const same = x => x && x.file === loc.file && x.line === loc.line
     const related = useMemo(() => !loc ? [] : [
@@ -5255,10 +6145,11 @@ function createCodeViewer(React, api) {
     return h('section', { className: 'dls-codeview dls-scroll' },
       bar(h('strong',null,title(m)),sites.length>1 && t('有多处候选位置，请选择'),
         sites.map(site=>button(sites.length===1?label(site):`${label(site)} · ${site.file} · L${site.line}`,
-          ()=>choose(site),{key:`${site.file}:${site.line}`,'aria-pressed':!atDefinition&&loc===site})),
+          ()=>choose(site),{key:`${site.file}:${site.line}`,'aria-pressed':originRole==='call'&&same(site)})),
         button(t('定义行'),()=>choose(definition),{disabled:!definition,'aria-pressed':!!definition&&atDefinition})),
       !loc ? !sites.length && h('p', null, t('当前选区没有对应的项目源码位置')) : h(React.Fragment, null,
-        h(VerifiedFile, { key: `${record.runId}/${trusted}/${loc.file}`, record, loc, trusted, jump, publish, selectionKey }),
+        h(VerifiedFile, { key: `${record.runId}/${trusted}/${loc.file}`, record, loc, trusted, jump, publish, selectionKey,
+          prepared: active?.doc, navigate, back: history.at(-1), originRole }),
         h('div', { className: 'dls-codeview-related' }, h('strong', null, t(ix.static?'同一行的源码节点':'同一行的模块与调用')), related.length ? related : t('没有匹配的调用'))))
   }
 }
@@ -7025,7 +7916,7 @@ function createStudioOverview(React,api) {
 
   function OverviewPage({view,shapes,selected,onScope,onTopic,select,onDetail,onSource,active,measuredFlow,trail}) {
     const {current,topics,diagram,steps,scope,root,modules,groups,location}=view
-    const [stepId,setStep]=useState(()=>trail.steps.get(diagram)), [zoom,setZoom]=useState(null)
+    const [stepId,setStep]=useState(()=>trail.steps.get(diagram)), [zoom,setZoom]=useState('auto')
     const [boundary,mark]=useState(null)
     const [width,setWidth]=useState(720), viewport=useRef(null), keyboard=useRef(null)
     useLayoutEffect(()=>{
@@ -7098,7 +7989,8 @@ function createStudioOverview(React,api) {
       else select(id)
       keyboard.current=key && id!==selectedId ? id : null
     }
-    const scale=zoom ?? Math.min(1.25,width/scene.width)
+    const fit=Math.min(1.25,width/scene.width)
+    const scale=zoom==='auto'?Math.max(.8,fit):zoom??fit
     const percent=Math.round(100*scale)
     const heading=diagram?.title || name(scope)
     return h('section',{className:'dls-overview','aria-label':t('模型简图')},
@@ -7116,7 +8008,7 @@ function createStudioOverview(React,api) {
           button('−',()=>setZoom(Math.max(.1,scale/1.25)),{'aria-label':t('缩小'),disabled:scale<=.1}),
           h('button',{type:'button',title:t('原尺寸'),onClick:()=>setZoom(1)},`${percent}%`),
           button('+',()=>setZoom(Math.min(3,scale*1.25)),{'aria-label':t('放大'),disabled:scale>=3}),
-          button('适应宽度',()=>setZoom(null),{'aria-pressed':zoom===null}))),
+          button('适应宽度',()=>setZoom(null),{'aria-pressed':zoom===null||zoom==='auto'&&fit===scale}))),
       h('div',{className:'dls-overview-scroll',ref:viewport,tabIndex:0,'aria-label':heading},
         h('div',{className:'dls-overview-drawing',style:{width:scene.width*scale},
           onClick:activate,onKeyDown:activate,dangerouslySetInnerHTML:markup})),
@@ -8176,6 +9068,6 @@ function studioClient(React, css, copies) {
   }
 }
 
-    return studioClient(require('react'),".dls-frame { display:flex; flex-direction:column; width:100%; height:100%; min-height:0; }\n.dls-session { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 14px; font-size:12px; color:var(--dsw-alias-label-secondary,GrayText); border-bottom:1px solid var(--dsw-alias-border-l1,ButtonBorder); }\n.dls-session select { min-width:128px; max-width:48%; padding:4px; color:var(--dsw-alias-label-primary,CanvasText); background:var(--dsw-alias-bg-layer-1,Canvas); border:1px solid var(--dsw-alias-border-l2,ButtonBorder);border-radius:5px; }\n.dls-session small { margin-left:auto; font-size:12px; }\n.dls-desktop {\n  --dls-bg: var(--dsw-alias-bg-base, Canvas);\n  --dls-surface: var(--dsw-alias-bg-layer-1, Canvas);\n  --dls-fill: var(--dsw-alias-bg-layer-2, ButtonFace);\n  --dls-ink: var(--dsw-alias-label-primary, CanvasText);\n  --dls-muted: var(--dsw-alias-label-secondary, GrayText);\n  --dls-line: var(--dsw-alias-border-l1, ButtonBorder);\n  --dls-stroke: var(--dsw-alias-border-l2, ButtonBorder);\n  --dls-brand: var(--dsw-alias-brand-primary, LinkText);\n  --dls-error: var(--dsw-alias-state-error-primary, MarkText);\n  --dls-success: var(--dsw-alias-state-success-primary, CanvasText);\n  --dls-accent: color-mix(in srgb, var(--dls-brand) 11%, var(--dls-surface));\n  --dls-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;\n  display:flex; flex:1 1 0; overflow:hidden; min-height:0; min-width:0;\n  color:var(--dls-ink); background:var(--dls-bg);\n  container: dls-layout / inline-size;\n}\n.dls-desktop:fullscreen { width:100vw; height:100vh; }\n.dls-desktop > .dls-root { flex:1 1 0; }\n.dls-model-stage {display:flex; flex:1; min-height:0; min-width:0; position:relative;overflow:hidden;}\n.dls-ai-dock {\n  display:flex;flex-direction:column;flex:0 0 clamp(320px,var(--dls-dock-width),43%);\n  min-width:0;min-height:0;overflow:hidden;background:var(--dls-surface);\n  border-left:1px solid var(--dls-line);\n}\n.dls-desktop > .dls-ai-dock[hidden] {display:none}\n.dls-ai-header {display:flex; align-items:center; justify-content:space-between; padding:14px 16px; font-size:14px;}\n.dls-ai-header small,.dls-ref-card small,.dls-ref-empty {font-size:12px;color:var(--dls-muted)}\n.dls-ref-empty {padding:0 16px 14px;border-bottom:1px solid var(--dls-line)}\n.dls-ref-card {margin:0 12px 10px;border:1px solid var(--dls-line);background:var(--dls-bg);border-radius:12px; padding:10px 12px;max-height:38%;overflow:auto;font-size:12px;flex-shrink:0;}\n.dls-ref-title,.dls-ref-tools {display:flex;align-items:center;gap:9px;}\n.dls-ref-title span {font:12px/1.55 var(--dls-mono);flex:1;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:var(--dls-muted)}\n.dls-ref-title strong {flex:none;color:var(--dls-brand)}\n.dls-ref-tools {justify-content:space-between;flex-wrap:wrap}\n.dls-ref-card > pre {max-height:5.1em; overflow:auto; margin:9px 0; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; font:12px/1.6 var(--dls-mono);}\n.dls-ref-card > pre.is-open {max-height:18em}\n.dls-ref-card button {color:inherit;cursor:pointer; background:transparent; padding:4px 6px; font:inherit; border:0;border-radius:6px}\n.dls-ref-card button:hover {background:var(--dls-fill)}\n.dls-ref-card button.dls-add-quote {color:var(--dls-brand);border:1px solid var(--dls-line);background:var(--dls-accent);font-weight:600;padding:6px 11px;}\n.dls-ref-card button:disabled {opacity:.52;cursor:default}\n.dls-dock-resize {padding:0;flex:none;width:5px;cursor:col-resize;touch-action:none;background:var(--dls-surface);border:0;border-left:1px solid var(--dls-line)}\n.dls-dock-resize:hover,.dls-dock-resize:focus-visible {background:var(--dls-brand)}\n@container dls-layout (max-width: 990px) {\n  .dls-ai-dock {flex-basis: min(42%,380px)}\n}\n@container dls-layout (max-width: 740px) {\n  .dls-desktop > .dls-root {flex:1 0 56%;width:100%;}\n  .dls-ai-dock {flex:1 1 44%;width:100%;border-left:0;border-top:1px solid var(--dls-line)}\n  .dls-dock-resize {display:none}\n}\n.dls-frame {container:dls-shell / inline-size;}\n@container dls-shell (max-width: 740px) { .dls-desktop {flex-direction:column;} }\n.dls-root {\n  container: studio / inline-size;\n  display: flex;\n  flex-direction: column;\n  width: 100%; height: 100%; min-height: 0; min-width: 0;\n  overflow: auto;\n  background: var(--dls-bg); color: var(--dls-ink);\n  font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;\n  accent-color: var(--dls-brand);\n}\n.dls-root *, .dls-root { box-sizing: border-box; }\n.dls-root [hidden] { display: none; }\n.dls-root :is(button, input, select) {\n  font: inherit; color: inherit; min-width: 0; min-height: 30px;\n  border: 1px solid var(--dls-line); border-radius: 7px;\n  background: var(--dls-surface); padding: 4px 10px;\n}\n.dls-root button, .dls-root summary { cursor: pointer; }\n.dls-root button:hover:enabled, .dls-root summary:hover { background: var(--dls-fill); }\n.dls-root button:disabled, .dls-root input:disabled { opacity: .48; cursor: default; }\n.dls-root :focus-visible { outline: 2px solid var(--dls-brand); outline-offset: -2px; }\n.dls-root button.dls-primary, .dls-root button[aria-pressed=true] {\n  background: var(--dls-accent); color: var(--dls-brand);\n  border-color: color-mix(in srgb, var(--dls-brand) 45%, transparent); font-weight: 600;\n}\n.dls-root button.dls-primary:hover:enabled { background: color-mix(in srgb, var(--dls-brand) 19%, var(--dls-surface)); }\n.dls-root :is(input:not([type=range]), select) { width: 100%; background: var(--dls-bg); border-color: var(--dls-stroke); }\n.dls-root .dls-tools input[type=search] { flex: 1 1 100px; }\n.dls-root .dls-tree > input[type=search] { flex: 0 0 32px; height: 32px; }\n.dls-root input[type=range] { flex: 1 1 100px; padding: 0; border: 0; cursor: pointer; }\n.dls-root progress { flex: 1; height: 6px; }\n.dls-root label { display: grid; gap: 5px; font-weight: 500; }\n.dls-root label input { font: 13px/1.6 var(--dls-mono); padding: 8px 11px; }\n.dls-root small, .dls-hint, .dls-root dt { color: var(--dls-muted); font-size: 12px; }\n.dls-root p, .dls-root dl, .dls-root pre, .dls-root h2 { margin: 0; }\n.dls-root :is(p, li, dd, code, summary, strong, pre, button) { overflow-wrap: anywhere; }\n.dls-root pre, .dls-root code { font: 12px/1.65 var(--dls-mono); }\n.dls-root pre { padding: 12px; background: var(--dls-bg); border: 1px solid var(--dls-line); border-radius: 8px; white-space: pre-wrap; overflow: auto; }\n.dls-root dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding-block: 4px; border-bottom: 1px solid var(--dls-line); }\n.dls-root dt { flex-shrink: 0; }\n.dls-root dd { margin: 0; text-align: right; font: 12px/1.6 var(--dls-mono); }\n.dls-tools, .dls-header, .dls-bar, .dls-tabs, .dls-identity, .dls-status, .dls-zoom { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.dls-header, .dls-bar, .dls-status, .dls-playback, .dls-root > .dls-tools { background: var(--dls-surface); border-bottom: 1px solid var(--dls-line); padding: 8px 14px; }\n.dls-header, .dls-bar { justify-content: space-between; }\n.dls-header { padding-block: 12px; }\n.dls-identity { gap: 12px; flex-wrap: nowrap; min-width: 0; }\n.dls-identity svg, .dls-intro > small { color: var(--dls-brand); }\n.dls-name { display: grid; min-width: 0; font-size: 15px; }\n.dls-name small, .dls-status span, .dls-row button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36cqw; }\n.dls-status { font-size: 12px; color: var(--dls-muted); gap: 6px 16px; }\n.dls-alert, .dls-root b { color: var(--dls-error); }\n.dls-good { color: var(--dls-success); }\n.dls-ok, .dls-warn { display: flex; align-items: center; gap: 12px; justify-content: space-between; overflow-wrap: anywhere; white-space: pre-wrap; padding: 10px 14px; background: var(--dls-accent); }\n.dls-warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, Mark) 12%, var(--dls-surface)); }\n.dls-root > :is(.dls-ok,.dls-warn), .dls-record > .dls-warn { max-height: 130px; overflow: auto; flex-shrink: 0; }\n.dls-root > :is(.dls-ok,.dls-warn) button { flex-shrink: 0; }\n.dls-history { display: grid; padding: 0 12px 12px; background: var(--dls-surface); gap: 4px; max-height: 35%; overflow: auto; flex: none; }\n.dls-history button { text-align: left; }\n.dls-welcome, .dls-canvas { background: radial-gradient(var(--dls-line) .9px, transparent 1px) 0 0 / 19px 19px, var(--dls-bg); }\n.dls-welcome { display: flex; overflow: auto; flex: 1 0 280px; padding: clamp(12px, 4cqw, 52px); }\n.dls-intro { width: min(100%, 640px); min-width: 0; margin: auto; padding: clamp(16px, 4cqw, 36px); border-radius: 16px; border: 1px solid var(--dls-line); background: var(--dls-surface); }\n.dls-intro > small { font-weight: 600; letter-spacing: .12em; }\n.dls-intro h2 { margin-block: 8px; font-size: 23px; font-weight: 600; }\n.dls-intro > .dls-group, .dls-intro > .dls-warn { border-top: 1px solid var(--dls-line); padding-top: 18px; margin-top: 18px; gap: 14px; }\n.dls-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }\n.dls-record, .dls-review, .dls-center, .dls-tree, .dls-inspector, .dls-plot, .dls-graph, .dls-trace {\n  display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1;\n}\n.dls-record { flex: 1 0 460px; }\n.dls-panes { display: flex; min-height: 0; flex: 1; overflow: auto; background: var(--dls-surface); }\n.dls-tree { flex: 0 0 min(var(--dls-left), 27%); padding: 10px; gap: 10px; }\n.dls-tree > .dls-tools { font-size: 12px; }\n.dls-tree > .dls-tools strong { margin-right: auto; }\n.dls-root .dls-tree button { font-size: 12px; padding: 3px 6px; border: 0; min-height: 26px; background: transparent; }\n.dls-row { display: flex; align-items: center; border-radius: 6px; }\n.dls-row[data-active=true], .dls-code span[data-active=true] { background: var(--dls-accent); color: var(--dls-brand); }\n.dls-row button:first-child, .dls-indent { flex: 0 0 22px; }\n.dls-row button:last-child { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 5px; font-family: var(--dls-mono); }\n.dls-root .dls-grip { flex: 0 0 5px; cursor: col-resize; border: 0; border-radius: 0; padding: 0; touch-action: none; background: linear-gradient(to right, transparent 2px, var(--dls-line) 2px 3px, transparent 3px); }\n.dls-root .dls-grip:hover:enabled { background: var(--dls-brand); }\n.dls-center { min-width: 276px; }\n.dls-center > .dls-scroll { padding: 14px; }\n.dls-inspector { flex: 0 0 min(var(--dls-right), 33%); padding: 10px 12px; gap: 10px; }\n.dls-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }\n.dls-tabs { gap: 2px; }\n.dls-tabs button { background: transparent; border-color: transparent; }\n.dls-scroll > .dls-tabs { margin-bottom: 12px; }\n.dls-plot > .dls-tools, .dls-graph > .dls-tools, .dls-trace > .dls-tools { padding: 8px 12px; }\n.dls-plot > .dls-hint, .dls-graph > .dls-hint { padding: 3px 12px; max-height: 60px; overflow: auto; }\n.dls-canvas { flex: 1; position: relative; min-height: 130px; overflow: hidden; border-block: 1px solid var(--dls-line); }\n.dls-canvas svg { position: absolute; inset: 0; touch-action: none; user-select: none; cursor: grab; }\n.dls-canvas svg:active { cursor: grabbing; }\n.dls-edge { fill: none; stroke: var(--dls-muted); stroke-width: 1.4; }\n.dls-edge[data-lit=true] { stroke: var(--dls-brand); stroke-width: 2.2; }\n.dls-node { cursor: pointer; }\n.dls-node rect { fill: var(--dls-surface); stroke: var(--dls-stroke); stroke-width: 1.5; }\n.dls-node text { fill: var(--dls-ink); font: 600 13px var(--dls-mono); }\n.dls-node text:last-child { fill: var(--dls-muted); font: 11px var(--dls-mono); }\n.dls-node:is(:hover, :focus-visible, [aria-pressed=true]) rect { fill: var(--dls-accent); stroke: var(--dls-brand); stroke-width: 2.4; }\n.dls-node[data-alert=true] rect { stroke: var(--dls-error); }\n.dls-zoom { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 100%; border: 1px solid var(--dls-line); border-radius: 10px; padding: 3px; background: var(--dls-surface); font-size: 12px; }\n.dls-zoom button { border: 0; }\n.dls-empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 20px; color: var(--dls-muted); pointer-events: none; }\n.dls-empty button { pointer-events: auto; margin-top: 10px; }\n.dls-trace .dls-scroll button { width: 100%; display: flex; text-align: left; align-items: baseline; gap: 10px; border: 0; border-bottom: 1px solid var(--dls-line); border-radius: 0; }\n.dls-trace button span { flex: 1; font-family: var(--dls-mono); }\n.dls-trace button small { min-width: 34px; }\n.dls-playback { display: grid; gap: 6px; border-top: 1px solid var(--dls-line); font-size: 12px; color: var(--dls-muted); }\n.dls-playback button, .dls-playback strong { color: var(--dls-ink); }\n.dls-tensor { border: 1px solid var(--dls-line); border-radius: 8px; padding: 9px; }\n.dls-tensor > summary { font: 12px/1.6 var(--dls-mono); }\n.dls-tensor > * + * { margin-top: 8px; }\n.dls-stats dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); column-gap: 10px; }\n.dls-code span { display: block; white-space: pre; min-width: max-content; }\n.dls-code small { display: inline-block; width: 5ch; margin-right: 2ch; text-align: right; }\n.dls-pair { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr)); }\n.dls-pair section { min-width: 0; }\n@container studio (max-width: 920px) {\n  .dls-header,.dls-bar {gap:6px}\n  .dls-header .dls-tools {gap:4px}\n  .dls-header .dls-tools button {font-size:12px;padding:3px 6px;}\n  .dls-header .dls-identity {display:none;}\n  .dls-status span:first-of-type {max-width:120px;}\n  .dls-tree {flex-basis:160px;}\n}\n@container studio (max-width: 640px) {\n  .dls-panes { display: grid; grid-template-columns: 1fr; align-content: start; }\n  .dls-root .dls-grip { display: none; }\n  .dls-tree { max-height: 220px; border-bottom: 1px solid var(--dls-line); }\n  .dls-center { min-height: 410px; min-width: 0; max-height: 600px; }\n  .dls-inspector { border-top: 1px solid var(--dls-line); max-height: 550px; }\n  .dls-root .dls-tabs button, .dls-playback button, .dls-bar button { padding-inline: 6px; }\n  .dls-header, .dls-bar, .dls-playback { padding: 6px; }\n  .dls-record { flex-basis: 650px; }\n  .dls-name small, .dls-status span, .dls-row button span { max-width: 68cqw; }\n}\n\n.dls-formula {\n  width: 100%; min-width: 0; padding: 12px;\n  background: var(--dls-surface); color: var(--dls-ink);\n  border: 1px dashed var(--dls-brand); border-radius: 10px;\n  font-size: 13px; line-height: 1.55; text-align: left; white-space: normal;\n  overflow-wrap: anywhere; user-select: text;\n}\n.dls-formula .dls-formula-heading {\n  display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  font-size: 14px;\n}\n.dls-formula .dls-formula-heading button {\n  flex: none; width: 30px; padding: 0; font-size: 18px; line-height: 1;\n}\n.dls-formula .dls-formula-source { color: var(--dls-brand); font-size: 12px; }\n.dls-formula .dls-formula-equations {\n  display: grid; grid-template-columns: minmax(max-content, 1fr); gap: 8px;\n  margin: 9px 0; padding: 12px 8px; overflow-x: auto;\n  background: var(--dls-accent); border-radius: 7px;\n}\n.dls-formula math {\n  font-family: 'Cambria Math', 'STIX Two Math', math;\n  font-size: 17px; text-transform: none; letter-spacing: normal;\n}\n.dls-formula p { color: var(--dls-muted); font-size: 12px; line-height: 1.65; }\n.dls-formula .dls-formula-params {\n  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; font-size: 12px;\n}\n.dls-formula .dls-formula-params span {\n  padding: 2px 6px; border-radius: 5px; background: var(--dls-fill);\n}\n\n.dls-arch {\n  --wire: color-mix(in srgb, var(--dls-ink) 72%, var(--dls-bg));\n  --arch-selected:#ffb51b; --arch-linked:#28def2; --arch-active-ink:#102034;\n  --arch-route:light-dark(#c43c00,#ff942e);\n  display:flex; flex:1; flex-direction:column; min-height:180px; min-width:0;\n  overflow:hidden; color:var(--dls-ink); background:var(--dls-surface);\n}\n.dls-arch .arch-tools, .dls-arch .arch-key {\n  display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:6px 10px;\n  font-size:12px; color:var(--dls-muted);\n}\n.dls-arch .arch-tools button { padding:3px 8px; min-height:27px; color:var(--dls-ink); font-size:12px; }\n.dls-arch .arch-tools button:first-child, .dls-arch .arch-tools button:nth-child(3) { font-size:16px; width:28px; padding:0; line-height:1; }\n.dls-arch .arch-tools span { min-width:39px; text-align:center; font-variant-numeric:tabular-nums; }\n.dls-arch .arch-static { color:var(--dls-brand); border:1px solid var(--dls-line); border-radius:6px; padding:3px 7px; font-weight:600; }\n.dls-arch .arch-tools .arch-location { font:12px var(--dls-mono); margin-left:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1; }\n.dls-arch .arch-flow { min-height:0; max-height:40%; overflow:auto; color:var(--dls-muted); font-size:12px; }\n.dls-arch .arch-actions, .dls-arch .arch-steps { display:flex; align-items:center; gap:6px; padding:0 10px 6px; }\n.dls-arch .arch-actions { flex-wrap:wrap; }\n.dls-arch .arch-table { margin:0 10px 6px; color:var(--dls-ink); }\n.dls-arch .arch-table table { width:100%; border-collapse:collapse; font-size:12px; }\n.dls-arch .arch-table :is(th,td) { padding:4px 6px; text-align:left; vertical-align:top; border-bottom:1px solid var(--dls-line); overflow-wrap:anywhere; }\n.dls-arch .arch-table thead th { position:sticky; top:0; background:var(--dls-surface); }\n.dls-arch .arch-table button { max-width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; }\n.dls-arch .arch-table span { color:var(--dls-muted); }\n.dls-arch .arch-table code { font:12px var(--dls-mono); }\n.dls-arch .arch-parameters { margin-top:4px; padding-top:4px; border-top:1px dashed var(--dls-line); }\n.dls-arch .arch-parameters code { display:block; white-space:normal; overflow-wrap:anywhere; }\n.dls-arch .arch-table [data-selected=true] { background:color-mix(in srgb,var(--dls-brand) 10%,transparent); }\n.dls-arch .arch-actions code { min-width:60px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--dls-brand); }\n.dls-arch .arch-flow :is(button,select) { min-height:27px; font-size:12px; padding:3px 8px; color:var(--dls-ink); }\n.dls-arch .arch-actions select { max-width:min(100%,250px); background:var(--dls-bg); border:1px solid var(--dls-line); border-radius:6px; }\n.dls-arch .arch-actions input.arch-shape-hint { width:166px; min-height:27px; padding:3px 8px; font-size:12px; }\n.dls-arch .arch-actions [aria-invalid=true] { border-color:var(--dls-error); }\n.dls-arch .arch-actions [role=alert] { color:var(--dls-error); }\n.dls-arch .arch-steps { overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin; }\n.dls-arch .arch-step { display:flex; align-items:center; gap:4px; flex:none; }\n.dls-arch .arch-step button:first-child { display:grid; gap:2px; text-align:left; max-width:310px; white-space:nowrap; }\n.dls-arch .arch-step :is(strong,span) { overflow:hidden; text-overflow:ellipsis; }\n.dls-arch .arch-step span { font:11px var(--dls-mono); }\n.dls-arch .arch-step [aria-current=step] { border-color:var(--dls-brand); color:var(--dls-brand); }\n.dls-arch .arch-gaps { padding:0 10px 6px; overflow:auto; overflow-wrap:anywhere; max-height:7em; }\n.dls-arch .arch-gaps summary { cursor:pointer; }\n.dls-arch .arch-topic-shapes summary {padding:0 10px 6px;cursor:pointer;overflow-wrap:anywhere;}\n.dls-arch .arch-topic-shapes code {color:var(--dls-ink);font:600 12px var(--dls-mono);}\n.dls-arch .arch-card[data-related=false] > .arch-pick:not(:hover,:focus-visible,[aria-pressed=true]) { opacity:.62; }\n.dls-arch .arch-area {\n  position:relative; flex:1; min-height:0; overflow:hidden; border-block:1px solid var(--dls-line);\n  background:radial-gradient(color-mix(in srgb,var(--dls-ink) 10%,transparent) .8px,transparent 1px) 0 0 / 20px 20px,var(--dls-bg);\n}\n.dls-arch .arch-svg { position:absolute; inset:0; user-select:none; touch-action:none; cursor:grab; }\n.dls-arch .arch-svg:active { cursor:grabbing; }\n.dls-arch [data-tone=sky] { --paper:#d8ecff; --rim:#537da9; }\n.dls-arch [data-tone=peach] { --paper:#ffdfc4; --rim:#b37446; }\n.dls-arch [data-tone=mint] { --paper:#cef3e5; --rim:#458a7c; }\n.dls-arch [data-tone=gold] { --paper:#fff0b9; --rim:#ad8430; }\n.dls-arch [data-tone=lilac] { --paper:#e7e0ff; --rim:#8169b3; }\n.dls-arch [data-tone=rose] { --paper:#ffe0e8; --rim:#b65d7c; }\n.dls-arch .arch-pill { fill:#fff;fill-opacity:.74;stroke:var(--rim);stroke-opacity:.58;stroke-width:1; }\n.dls-arch .arch-svg .arch-count { font:700 13px var(--dls-mono); }\n.dls-arch .arch-echo {fill:var(--paper);opacity:.45;stroke:var(--rim);stroke-width:1.6;}\n.dls-arch .arch-svg .arch-op {font-size:16px;font-weight:650;}\n.dls-arch .arch-svg .arch-disclosure {font:600 23px var(--dls-mono);}\n.dls-arch .arch-svg .arch-note {fill:var(--dls-ink);font-size:12px;font-weight:500;}\n.dls-arch .arch-svg .arch-variable {fill:var(--dls-ink);font:italic 15px Georgia,serif;}\n.dls-arch .arch-wires .arch-link { stroke-dasharray:6 3; stroke-width:1.9; }\n.dls-arch .arch-attention-title:hover .arch-body {fill:#f1ecff;}\n.dls-arch .arch-link { stroke:var(--wire); fill:none; stroke-width:1.65; stroke-linejoin:round; }\n.dls-arch .arch-link[data-conditional=true] { stroke-dasharray:1 5; stroke-linecap:round; stroke-width:2.2; }\n.dls-arch .arch-head { fill:var(--wire); }\n.dls-arch .arch-link[data-lit=true] { stroke:var(--arch-route); stroke-width:3.8; stroke-linecap:round; }\n.dls-arch .arch-link[data-lit=true][data-conditional=true] { stroke-dasharray:2 6; }\n.dls-arch .arch-head[data-lit=true] { fill:var(--arch-route); }\n.dls-arch .arch-frame { fill:color-mix(in srgb,var(--paper) 9%,var(--dls-surface)); stroke:var(--rim); stroke-dasharray:5 4; stroke-width:1.7; }\n.dls-arch .arch-svg [role=button] { cursor:pointer; outline:none; }\n.dls-arch .arch-svg [data-arrange] {cursor:grab;}\n.dls-arch .arch-svg[data-dragging=true] [data-arrange] {cursor:grabbing;}\n.dls-root .dls-arch .arch-tools .arch-align {width:auto;max-width:110px;min-height:27px;padding:3px 5px;font-size:12px;}\n.dls-arch .arch-align:disabled {opacity:.65;}\n.dls-arch .arch-tools .arch-multi[aria-pressed=true] {color:var(--dls-brand);background:var(--dls-accent);border-color:var(--dls-brand);}\n.dls-arch .arch-arrangement :is(rect,line) {vector-effect:non-scaling-stroke;fill:none;stroke:var(--dls-brand);stroke-width:1.6;}\n.dls-arch .arch-arrangement line {stroke-width:1.3;stroke-dasharray:6 3;}\n.dls-arch .arch-arrangement[data-conflict=true] rect {stroke:var(--dls-error);stroke-width:2.5;}\n.dls-arch .arch-layout-status {position:absolute;bottom:10px;left:50%;transform:translateX(-50%);pointer-events:none;\n  max-width:94%;padding:4px 10px;font-size:12px;border-radius:6px;background:var(--dls-surface);border:1px solid var(--dls-stroke);}\n.dls-arch .arch-body, .dls-arch .arch-end rect { fill:var(--paper); stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-pick[data-alert=true] .arch-body { stroke:var(--dls-error); stroke-width:3; }\n.dls-arch .arch-pick[data-containing=true] .arch-body { stroke:var(--dls-brand); stroke-width:3; stroke-dasharray:7 3; }\n.dls-arch .arch-svg [role=button]:is(:hover,:focus-visible,[aria-pressed=true]) > rect {\n  stroke:var(--dls-brand); stroke-width:3; filter:drop-shadow(0 2px 4px color-mix(in srgb,var(--dls-brand) 30%,transparent));\n}\n.dls-arch .arch-svg [role=button]:focus-visible > rect { stroke-dasharray:6 3; }\n.dls-arch .arch-svg text { pointer-events:none; fill:#192940; font-size:13px; }\n.dls-arch .arch-svg .arch-title { font-size:17px; font-weight:680; letter-spacing:.05px; }\n.dls-arch .arch-svg .arch-caption { fill:#41526a; font:12px var(--dls-mono); }\n.dls-arch .arch-svg .arch-detail { fill:#31445e; font-size:12px; font-weight:600; }\n.dls-arch .arch-svg .arch-port-title { font-size:12px; font-weight:650; fill:#42536b; }\n.dls-arch .arch-svg .arch-shape { font:600 13px var(--dls-mono); }\n.dls-arch .arch-svg .arch-fn { font:italic 700 20px Georgia,serif; }\n.dls-arch .arch-ports circle { fill:white; stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-ports .arch-arg-pin {fill:var(--rim);stroke:var(--paper);stroke-width:1;}\n.dls-arch .arch-toggle rect { fill:#ffffffc9; stroke:var(--rim); stroke-width:1.2; }\n.dls-arch .arch-toggle path { fill:none; stroke:#192940; stroke-width:2; stroke-linecap:round; }\n/* A semantic fill replaces each category colour. Scope to the immediate\n   header, otherwise a selected container would tint every nested child. */\n.dls-arch [data-flow=linked] { --paper:var(--arch-linked); --rim:#006e83; }\n.dls-arch [data-flow=selected] { --paper:var(--arch-selected); --rim:#a53b00; }\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) > :is(.arch-body,rect:not([class])) {\n  fill:var(--paper); stroke:var(--rim); stroke-width:2.6; filter:none;\n}\n.dls-arch .arch-svg :is(.arch-card[data-flow=selected]>.arch-pick,.arch-end[data-flow=selected],.arch-part[data-flow=selected]) > :is(.arch-body,rect:not([class])) {\n  stroke-width:4; stroke:var(--rim); filter:drop-shadow(0 0 2px var(--arch-selected));\n}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-frame {stroke:var(--paper); stroke-width:3;}\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) text {fill:var(--arch-active-ink);}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-pick[data-alert=true] > .arch-body {stroke:var(--dls-error);stroke-width:4;stroke-dasharray:8 3;}\n.dls-arch .arch-svg [data-flow] > .arch-pick:focus-visible > .arch-body,\n.dls-arch .arch-svg [data-flow]:focus-visible > rect {stroke-dasharray:6 3;}\n.dls-arch .arch-swatch::before {content:'';display:inline-block;vertical-align:-1px;width:12px;height:10px;margin-right:5px;border:1px solid var(--rim);border-radius:3px;background:var(--paper);}\n.dls-arch .arch-key { gap:4px 14px; font-size:11px; }\n.dls-arch .arch-key span:last-child { margin-left:auto; }\n.dls-arch .arch-none { position:absolute; inset:0; display:grid; place-content:center; color:var(--dls-muted); pointer-events:none; }\n.dls-arch .arch-formula {\n  position:absolute; top:8px; right:8px; width:min(390px,100% - 16px); max-height:calc(100% - 16px);\n  overflow:auto; overscroll-behavior:contain; border:1px solid var(--dls-stroke); border-radius:12px;\n  background:var(--dls-surface); box-shadow:0 8px 32px #0002;\n}\n.dls-arch .arch-area { container: archviewport / inline-size; }\n@container archviewport (max-width:1150px) {\n  .dls-arch .arch-formula {width:min(330px,100% - 16px);max-height:45%;}\n}\n@container archviewport (max-width:670px) {\n  .dls-arch .arch-formula {width:calc(100% - 16px);top:auto;bottom:8px;max-height:38%;}\n}\n.dls-arch .arch-tools [aria-expanded=true] {color:var(--dls-brand);border-color:var(--dls-brand);background:var(--dls-accent);}\n.dls-arch .arch-break { color:var(--dls-muted); }\n.dls-arch .arch-break rect { fill:var(--dls-surface); stroke:currentColor; }\n.dls-arch .arch-break circle { stroke:currentColor; fill:none; stroke-width:1.6; }\n.dls-arch .arch-svg .arch-break text { fill:var(--dls-ink); }\n.dls-arch .arch-svg .arch-break[aria-disabled=true] { cursor:default; }\n.dls-arch .arch-svg .arch-break[aria-disabled=true][data-set=false][data-hit=false] { opacity:.55; }\n.dls-arch .arch-break:is([data-set=true],[data-hit=true]) { color:var(--dls-error); }\n.dls-arch .arch-break[data-set=true] circle { fill:currentColor; }\n.dls-arch .arch-svg .arch-break[data-set=true]:not([data-hit=true],:hover,:focus-visible) rect { stroke:currentColor; stroke-width:2.5; filter:none; }\n.dls-arch .arch-svg .arch-break[data-hit=true] rect { stroke-width:4; stroke:var(--arch-route); }\n.dls-arch .arch-svg .arch-card[data-pause] > .arch-pick { opacity:1; }\n.dls-arch .arch-svg .arch-card[data-pause] > .arch-pick[role=button] > rect.arch-body,\n.dls-arch .arch-svg .arch-end[data-pause][role=button] > rect:not([class]) {\n  stroke:var(--dls-error); stroke-width:5; filter:drop-shadow(0 0 4px var(--dls-error));\n}\n.dls-arch .arch-ports [data-live] rect { fill:var(--paper); stroke:var(--rim); stroke-dasharray:3 3; }\n.dls-arch .arch-svg .arch-end[data-live=paired][role=button] > rect:not([class]),\n.dls-arch .arch-ports [data-live=paired] > rect { fill:var(--arch-linked); stroke:var(--arch-active-ink); stroke-dasharray:none; }\n.dls-arch .arch-svg .arch-end[data-live=current][role=button] > rect:not([class]),\n.dls-arch .arch-ports [data-live=current] > rect { fill:var(--arch-active-ink); stroke-dasharray:none; }\n.dls-arch .arch-svg :is(.arch-end,.arch-ports g)[data-live=current] > text:is(.arch-port-title,.arch-shape) { fill:var(--arch-selected); font-weight:750; }\n.dls-arch .arch-ports [data-live=current] circle { stroke:var(--arch-active-ink); fill:var(--arch-selected); stroke-width:2; }\n.dls-arch .arch-ports [data-live=paired] circle { stroke:var(--arch-active-ink); fill:var(--arch-linked); }\n.dls-arch .arch-svg .arch-end:is([data-live=pending],[data-live=missing]) > rect { stroke-dasharray:4 3; }\n\n.dls-codeview {\n  display: flex; flex-direction: column; gap: 9px; min-width: 0;\n  color: var(--dls-ink); background: var(--dls-bg);\n}\n.dls-codeview-bar, .dls-codeview-related {\n  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;\n  color: var(--dls-muted); font-size: 12px;\n}\n.dls-codeview-bar code { color: var(--dls-ink); margin-right: auto; }\n.dls-codeview-bar small { font: 11px var(--dls-mono); color: var(--dls-success); }\n.dls-codeview-bar label { min-width: 0; }\n.dls-codeview [role=alert] { color: var(--dls-error); overflow-wrap: anywhere; }\n.dls-codeview-related { max-height: 82px; overflow: auto; flex: none; }\n.dls-codeview-editor { flex: 1 0 270px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }\n.dls-codeview-editor [role=status] { margin-left: auto; }\n.dls-codeview-viewport {\n  position: relative; display: flex; align-items: flex-start; flex: 1 1 0; min-height: 0;\n  overflow: auto; overscroll-behavior: contain; border-radius: 8px; border: 1px solid var(--dls-stroke);\n  --dls-code-height: 23px; --dls-code-surface: #121923;\n  --dls-code-target: color-mix(in srgb, var(--dls-brand) 19%, #1d2b40);\n  background: var(--dls-code-surface); color: #dce5f0; direction: ltr;\n  font: 13px/var(--dls-code-height) var(--dls-mono); font-variant-ligatures: none;\n}\n.dls-codeview-gutter {\n  position: sticky; left: 0; z-index: 1; flex: none; min-width: 5ch; padding-block: 8px;\n  background: #17212e; border-right: 1px solid #304156; user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button {\n  display: block; width: 100%; text-align: right; padding: 0 10px; min-height: 0;\n  height: var(--dls-code-height); white-space: nowrap; font: inherit; border: 0; border-radius: 0;\n  color: #97abc2; background: transparent; user-select: none; -webkit-user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button[data-target=true], .dls-codeview-text [data-target=true] { background: var(--dls-code-target); color: #fff; }\n.dls-codeview .dls-codeview-gutter button[data-target=true] { box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview .dls-codeview-gutter button:hover:enabled,\n.dls-codeview .dls-codeview-gutter button[aria-pressed=true] { color: #fff; background: #31577d; }\n.dls-codeview-text { flex: none; width: max-content; min-width: calc(100% - 5ch); padding-block: 8px; }\n.dls-codeview-text, .dls-codeview-text * {\n  -webkit-user-select: text !important; user-select: text !important; cursor: text;\n  white-space: pre; tab-size: 4;\n}\n.dls-codeview-text [data-line] { height: var(--dls-code-height); padding-inline: 14px 28px; }\n.dls-codeview-text [data-selected=true] { background: #203d5c; box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview-text ::selection { color: #fff; background: #315d90; }\n.dls-codeview-text [data-token=keyword] { color: #d4a6ff; font-weight: 600; }\n.dls-codeview-text [data-token=comment] { color: #91a6b7; font-style: italic; }\n.dls-codeview-text [data-token=string] { color: #a9daa0; }\n.dls-codeview-text [data-token=definition] { color: #83ccff; font-weight: 600; }\n.dls-codeview-text [data-token=call] { color: #94c8ff; }\n.dls-codeview-text [data-token=decorator], .dls-codeview-text [data-token=builtin] { color: #ffd68f; }\n.dls-codeview-text [data-token=constant], .dls-codeview-text [data-token=number] { color: #ffb792; }\n.dls-codeview-text [data-token=receiver] { color: #f699bc; }\n.dls-codeview-text [data-token=type], .dls-codeview-text [data-token=operator] { color: #84dcd5; }\n\n.dls-ws-home {\n  --ws-base:var(--dsw-alias-bg-base,Canvas);\n  --ws-panel:var(--dsw-alias-bg-layer-1,Canvas);\n  --ws-fill:var(--dsw-alias-bg-layer-2,ButtonFace);\n  --ws-ink:var(--dsw-alias-label-primary,CanvasText);\n  --ws-muted:var(--dsw-alias-label-secondary,GrayText);\n  --ws-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --ws-stroke:var(--dsw-alias-border-l2,ButtonBorder);\n  --ws-brand:var(--dsw-alias-brand-primary,LinkText);\n  --ws-wash:color-mix(in srgb,var(--ws-brand) 8%,var(--ws-panel));\n  container:dls-ws / inline-size;\n  flex:1;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;\n  font-size:14px;line-height:1.6;color:var(--ws-ink);background:var(--ws-base);\n}\n.dls-ws-home * {box-sizing:border-box;min-width:0}\n.dls-ws-content {max-width:1040px;margin:auto;padding:clamp(16px,4.5cqi,54px);display:grid;gap:20px}\n.dls-ws-home :is(h1,h2,p) {margin:0}\n.dls-ws-home h1 {font-size:clamp(23px,3.5cqi,31px);line-height:1.3;font-weight:650;letter-spacing:.02em}\n.dls-ws-home h2 {font-size:17px;font-weight:600}\n.dls-ws-home p {color:var(--ws-muted);line-height:1.8;font-size:14px}\n.dls-ws-home small,.dls-ws-home code {font-size:12px;color:var(--ws-muted)}\n.dls-ws-home code {font-family:ui-monospace,'Cascadia Code',Consolas,monospace;display:block;overflow-wrap:anywhere;user-select:text}\n.dls-ws-home svg {flex:none;color:var(--ws-brand)}\n.dls-ws-line,.dls-ws-heading,.dls-ws-actions,.dls-ws-options,.dls-ws-status {display:flex;align-items:center;gap:12px;flex-wrap:wrap}\n.dls-ws-line {justify-content:space-between}\n.dls-ws-heading {font-size:16px;font-weight:600;gap:9px}\n.dls-ws-card {background:var(--ws-panel);border:1px solid var(--ws-edge);border-radius:16px;box-shadow:0 4px 16px color-mix(in srgb,var(--ws-ink) 4%,transparent);overflow:hidden}\n.dls-ws-hero,.dls-ws-form {display:grid;gap:14px;padding:clamp(18px,4cqi,40px)}\n.dls-ws-hero {background:radial-gradient(ellipse at 100% 0%,color-mix(in srgb,var(--ws-brand) 13%,transparent),transparent 68%),var(--ws-panel)}\n.dls-ws-hero p {max-width:54em;text-wrap:pretty}\n.dls-ws-actions {margin-top:6px}\n.dls-ws-home :is(button,input,select) {font:inherit;line-height:1.5;color:inherit;border-radius:9px;border:1px solid var(--ws-stroke);background:var(--ws-panel);padding:8px 12px;max-width:100%}\n.dls-ws-home :is(button,select) {cursor:pointer}\n.dls-ws-home :is(button,input,select):disabled {cursor:default;opacity:.55}\n.dls-ws-home :is(button,input,select):focus-visible {outline:2px solid var(--ws-brand);outline-offset:-2px}\n.dls-ws-home button {display:flex;align-items:center;gap:8px;justify-content:center}\n.dls-ws-home button:hover:enabled {background:var(--ws-wash);border-color:var(--ws-brand)}\n.dls-ws-home .dls-ws-primary {color:var(--ws-base);border-color:var(--ws-ink);background:var(--ws-ink);padding-inline:18px;font-weight:600}\n.dls-ws-home .dls-ws-primary svg {color:inherit}\n.dls-ws-home .dls-ws-primary:hover:enabled {background:color-mix(in srgb,var(--ws-ink) 88%,var(--ws-base));color:var(--ws-base)}\n.dls-ws-home .dls-ws-quiet {font-size:13px;color:var(--ws-brand);border-color:transparent;padding:5px 7px;background:transparent}\n.dls-ws-home .dls-ws-link {flex:1;text-align:left;gap:14px;padding:12px;border:0;background:transparent}\n.dls-ws-link span {flex:1;display:grid;gap:3px}\n.dls-ws-link :is(strong,code) {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}\n.dls-ws-home .dls-ws-current {margin-top:10px;border:1px solid var(--ws-edge);background:var(--ws-base);padding:14px 16px}\n.dls-ws-current small {color:var(--ws-brand);flex:none;font-weight:600}\n.dls-ws-search {position:relative;width:min(100%,310px)}\n.dls-ws-search svg {position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--ws-muted)}\n.dls-ws-search input {width:100%;padding-left:36px;font-size:13px}\n.dls-ws-row {display:flex;align-items:center;gap:12px;padding:7px 14px 7px 7px}\n.dls-ws-row + .dls-ws-row {border-top:1px solid var(--ws-edge)}\n.dls-ws-options {max-width:45%;flex-wrap:nowrap;gap:5px}\n.dls-ws-options select {max-width:230px;font-size:12px;padding:6px;background:var(--ws-base);text-overflow:ellipsis}\n.dls-ws-options button {flex:none}\n.dls-ws-empty {text-align:center;padding:38px 16px}\n.dls-ws-form label {font-weight:600;display:grid;gap:7px}\n.dls-ws-form input {font-weight:400;width:100%}\n.dls-ws-preview {display:grid;gap:9px;background:var(--ws-wash);padding:18px;border-radius:12px}\n.dls-ws-preview code {font-size:14px;color:var(--ws-ink)}\n.dls-ws-status {font-size:13px;color:var(--ws-muted)}\n.dls-ws-status progress {accent-color:var(--ws-brand);width:110px;height:6px}\n.dls-ws-error,.dls-ws-form [role=alert] {color:var(--dsw-alias-state-error-primary,MarkText);overflow-wrap:anywhere;user-select:text}\n@container dls-ws (max-width:640px) {\n  .dls-ws-content {gap:14px}\n  .dls-ws-row {display:grid;gap:0;padding:6px}\n  .dls-ws-options {padding:0 10px 8px 10px;max-width:100%;justify-content:space-between}\n  .dls-ws-options select {flex:1}\n  .dls-ws-home .dls-ws-current {flex-wrap:wrap;gap:6px}\n  .dls-ws-current small {width:100%}\n  .dls-ws-current code {white-space:normal}\n}\n@container dls-ws (max-width:450px) {\n  .dls-ws-search,.dls-ws-actions button {width:100%}\n  .dls-ws-hero,.dls-ws-form {gap:10px}\n  .dls-ws-line {gap:8px}\n}\n\n.dls-current-project:not([hidden]) {display:flex;flex:1;min-height:0;min-width:0;overflow:hidden;}\n.dls-project-models {display:flex;flex:1 0 380px;flex-direction:column;min-width:0;min-height:0;}\n.dls-project-options,.dls-static-status {display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;}\n.dls-project-options,.dls-static-status {padding:10px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-project-options {position:relative;gap:5px 8px;padding:5px 10px;}\n.dls-project-options select {flex:1 1 200px;max-width:740px;font-family:var(--dls-mono);text-overflow:ellipsis;}\n.dls-project-options label {flex:1;}\n.dls-project-options small {margin-right:auto;}\n.dls-static-status {border-top:1px solid var(--dls-line);color:var(--dls-muted);gap:6px 16px;}\n.dls-static-status span:first-child {color:var(--dls-ink);font-weight:600;}\n.dls-static-status span:last-child {margin-left:auto;}\n.dls-position {text-overflow:ellipsis;overflow:hidden;white-space:nowrap;max-width:42%;direction:rtl;}\n.dls-scan-warnings {flex:none;color:var(--dls-muted);font-size:12px;}\n.dls-scan-warnings summary {cursor:pointer;padding:5px;}\n.dls-scan-warnings>div {position:absolute;top:100%;right:6px;z-index:6;max-height:12em;overflow:auto;width:min(490px,98%);padding:8px 12px;background:var(--dls-surface);border:1px solid var(--dls-stroke);border-radius:8px;}\n.dls-scan-warnings p {line-height:1.8;}\n.dls-scan-result {margin:auto;display:flex;flex-direction:column;align-items:center;gap:14px;max-width:min(500px,94%);padding:18px;text-align:center;}\n.dls-scan-result strong {font-size:17px;}\n.dls-scan-result progress {flex:none;width:130px;}\n.dls-analysis-settings {flex:none;min-height:0;max-height:36%;overflow:auto;overscroll-behavior:contain;padding:4px 14px 12px;font-size:12px;background:var(--dls-surface);border-bottom:1px solid var(--dls-stroke);}\n.dls-analysis-settings .dls-project-options {padding:8px 0;}\n.dls-diagram-export {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;}\n.dls-diagram-export code {white-space:normal;overflow-wrap:anywhere;user-select:text;}\n.dls-diagram-export [role=alert] {color:var(--dls-error);}\n.dls-project-options>.dls-diagram-export {margin:0;max-width:100%;}\n.dls-project-options>.dls-diagram-export>button:first-child {color:var(--dls-brand);background:var(--dls-accent);}\n.dls-drawing-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 14px;font-size:12px;color:var(--dls-ink);background:var(--dls-accent);}\n.dls-measured {display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;padding:6px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-measured .dls-diagram-export {margin:0;}\n.dls-measured>code {overflow-wrap:anywhere;}\n.dls-analysis-settings p {margin:8px 0 0;color:var(--dls-muted);}\n.dls-analysis-settings p code {user-select:text;color:var(--dls-ink);}\n.dls-project-nav {background:var(--dls-surface);display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 14px;border-bottom:1px solid var(--dls-line);}\n.dls-project-nav .dls-divider {height:20px;border-left:1px solid var(--dls-stroke);margin-inline:4px;}\n.dls-project-nav button {font-size:12px;}\n.dls-project-nav button:not([aria-pressed=true]) {border-color:transparent;}\n.dls-desktop .dls-project-created {padding:10px 14px;background:var(--dls-accent);line-height:1.65;font-size:12px;}\n.dls-project-created button {margin-inline:6px;}\n\n.dls-method-home {\n  flex:1 1 0;display:flex;flex-direction:column;gap:14px;min-height:0;overflow:auto;\n  padding:clamp(14px,4cqw,46px) max(16px,calc((100% - 760px) / 2));\n  background:radial-gradient(color-mix(in srgb,var(--dls-ink) 9%,transparent) .8px,transparent 1px) 0 0/19px 19px,var(--dls-bg);\n}\n.dls-method-picker {margin-block-start:auto;}\n.dls-method-picker>small {color:var(--dls-brand);font-weight:650;letter-spacing:.09em;}\n.dls-method-picker h2 {margin-block:5px;font-size:clamp(21px,3.2cqw,27px);font-weight:650;line-height:1.4;}\n.dls-method-picker p,.dls-method-footer {color:var(--dls-muted);}\n.dls-method-picker p code {color:var(--dls-ink);}\n.dls-method-options {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-block:24px 14px;}\n.dls-root button.dls-method {\n  display:grid;grid-template-rows:auto auto 1fr auto;gap:9px;align-items:start;min-height:212px;\n  border:1px solid var(--dls-stroke);border-radius:16px;padding:clamp(16px,2.5cqw,24px);\n  text-align:left;background:var(--dls-surface);line-height:1.65;\n}\n.dls-method svg {padding:4px;color:var(--dls-brand);border-radius:10px;background:var(--dls-accent);}\n.dls-method:last-child svg {color:var(--dls-success);background:color-mix(in srgb,var(--dls-success) 12%,transparent);}\n.dls-method strong {font-size:18px;font-weight:650;}\n.dls-method span {color:var(--dls-muted);}\n.dls-method em {margin-top:9px;color:var(--dls-brand);font-weight:600;font-style:normal;}\n.dls-root button.dls-method:is(:hover:enabled,:focus-visible) {border-color:var(--dls-brand);background:color-mix(in srgb,var(--dls-brand) 5%,var(--dls-surface));}\n.dls-method-footer,.dls-ai-wait,.dls-draft-alert,.dls-result-line {\n  display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;font-size:12px;line-height:1.65;\n}\n.dls-method-footer>span,.dls-ai-wait>span,.dls-draft-alert>span {flex:1 1 240px;}\n.dls-method-home>.dls-prepare-run {flex:none;margin-bottom:auto;overflow:hidden;border:1px solid var(--dls-line);border-radius:12px;background:var(--dls-surface);}\n.dls-method-home .dls-forward {border:0;max-height:none;}\n.dls-method-home .dls-forward-body {max-height:none;overflow:visible;}\n.dls-method-home.dls-ai-prepare {background:var(--dls-bg);padding:clamp(14px,4cqw,36px) max(12px,calc((100% - 810px)/2));gap:18px;}\n.dls-ai-prepare .dls-method-picker {margin:0;}\n.dls-ai-prepare .dls-method-picker h2 {font-size:23px;letter-spacing:.015em;}\n.dls-ai-prepare .dls-method-picker p {margin:0;line-height:1.65;}\n.dls-ai-prepare>.dls-prepare-run {overflow:visible;background:none;border:0;}\n.dls-ai-prepare .dls-forward {background:none;font-size:13px;}\n.dls-ai-prepare .dls-forward-body {max-height:none;overflow:visible;padding:0;}\n.dls-ai-prepare [data-problem=true]:is(div) {border-inline-start:2px solid var(--dls-error);padding-inline-start:6px;}\n.dls-root .dls-ai-prepare input[data-problem=true] {border-color:var(--dls-error);}\n.dls-analysis-flow,.dls-analysis-flow>.dls-prepare-run:not([hidden]) {display:contents;}\n.dls-model-content,.dls-debug-workspace .dls-forward.dls-docked {display:contents;}\n.dls-debug-workspace {display:grid;flex:1;min-width:0;min-height:0;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto minmax(0,1fr);}\n.dls-debug-workspace .dls-stepbar {grid-column:1/-1;grid-row:1;}\n.dls-debug-workspace>.dls-result-view {grid-column:1;grid-row:2;}\n.dls-debug-workspace .dls-bar,.dls-debug-workspace .dls-static-status {padding:4px 10px;}\n.dls-debug-workspace .dls-bar button {min-height:26px;padding:2px 8px;font-size:12px;}\n.dls-debug-workspace .dls-static-status {font-size:11px;}\n.dls-result-view {display:flex;min-width:0;min-height:0;flex:1;}\n.dls-stepbar {display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;flex:none;padding:6px 10px;\n  background:var(--dls-surface);border-bottom:1px solid var(--dls-line);font-size:12px;}\n.dls-stepbar:focus-visible {outline:2px solid var(--dls-brand);outline-offset:-2px;}\n.dls-root .dls-stepbar button {display:inline-flex;align-items:center;gap:6px;padding:3px 9px;min-height:28px;white-space:nowrap;}\n.dls-stepbar button[data-action=continue]:enabled {color:var(--dls-success);font-weight:600;}\n.dls-stepbar button[data-action=stop]:enabled {color:var(--dls-error);}\n.dls-stepbar button.dls-primary::before,.dls-stepbar button[data-action=continue]::before {content:'';border:5px solid transparent;border-left:8px solid currentColor;border-right:0;}\n.dls-stepbar button[data-action=stop]::before {content:'';background:currentColor;width:9px;height:9px;border-radius:2px;}\n.dls-stepbar kbd {font:11px var(--dls-mono);color:var(--dls-muted);}\n.dls-stepbar [role=status],.dls-stepbar [role=alert] {flex:1 1 180px;min-width:0;margin-inline-start:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--dls-muted);}\n.dls-stepbar [role=alert] {color:var(--dls-error);white-space:normal;max-height:3.2em;overflow:auto;}\n.dls-stepbar [data-paused=true] {flex-basis:300px;color:var(--dls-ink);font:600 12px/1.6 var(--dls-mono);user-select:text;white-space:normal;overflow-wrap:anywhere;max-height:3.2em;overflow:auto;}\n.dls-stepbar button[aria-expanded=true] {color:var(--dls-brand);background:var(--dls-accent);border-color:var(--dls-brand);}\n@container studio (max-width:900px){.dls-stepbar kbd {display:none;}.dls-stepbar [role=status] {margin-inline-start:0;}}\n@container studio (max-width:600px){.dls-root .dls-stepbar button {padding:2px 6px;gap:3px;}.dls-stepbar {gap:3px;padding:4px 6px;}}\n.dls-ai-wait,.dls-draft-alert,.dls-result-line {padding:8px 14px;background:var(--dls-accent);border-bottom:1px solid var(--dls-line);}\n.dls-method-home .dls-draft-alert {border:1px solid var(--dls-stroke);border-radius:10px;background:var(--dls-surface);}\n.dls-draft-alert [role=alert],.dls-result-line [role=alert] {color:var(--dls-error);overflow-wrap:anywhere;}\n.dls-result-line {max-height:24%;overflow:auto;flex:none;background:var(--dls-surface);}\n.dls-result-line .dls-sample-shapes {flex:1 1 190px;overflow-wrap:anywhere;}\n.dls-result-line details[open] {flex-basis:100%;}\n.dls-result-line details p {padding-block:4px;color:var(--dls-muted);}\n@container studio (max-width:560px){\n  .dls-method-options {grid-template-columns:minmax(0,1fr);margin-block:16px 10px;gap:10px;}\n  .dls-root button.dls-method {min-height:auto;grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto auto auto;gap:4px 13px;}\n  .dls-method svg {grid-row:1/4;}\n  .dls-method em {margin-top:0;}\n}\n\n/* The run decision stays outside the scrollable editor and uses the same\n   status language in AI setup, the ordinary drawer and breakpoint debugging. */\n.dls-forward-decision {\n  --dls-signal:var(--dls-brand);\n  display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px;min-width:0;\n  background:color-mix(in srgb,var(--dls-signal) 7%,var(--dls-surface));\n  border-block:1px solid color-mix(in srgb,var(--dls-signal) 20%,var(--dls-line));padding:12px 14px;\n}\n.dls-forward-decision:is([data-state=ready],[data-state=armed]) {--dls-signal:var(--dls-success);}\n.dls-forward-decision:is([data-state=error],[data-state=permission],[data-state=readonly],[data-state=blocked],[data-state=expired]) {--dls-signal:var(--dls-error);}\n.dls-forward-decision .dls-forward-feedback {display:grid;flex:1 1 220px;min-width:0;gap:3px;color:var(--dls-ink);}\n.dls-forward-feedback strong {font-size:14px;color:var(--dls-signal);font-weight:650;display:flex;align-items:center;gap:8px;}\n.dls-forward-feedback strong::before {content:'';display:block;width:8px;height:8px;border-radius:50%;background:currentColor;flex:none;}\n.dls-forward-feedback span {line-height:1.6;overflow-wrap:anywhere;}\n.dls-forward-decision .dls-forward-actions {margin:0;gap:8px;}\n.dls-root .dls-forward-decision button,.dls-root .dls-review-dialog footer button {font-size:13px;min-height:35px;padding:6px 13px;}\n.dls-root :is(.dls-forward-decision,.dls-review-dialog) button.dls-primary {color:var(--dls-brand);border-color:var(--dls-brand);background:var(--dls-accent);font-weight:650;}\n.dls-root :is(.dls-forward-decision,.dls-review-dialog) button.dls-primary:enabled:hover {background:color-mix(in srgb,var(--dls-brand) 19%,var(--dls-surface));}\n.dls-forward .dls-run-group {margin-block:12px;padding:6px 0 3px;min-inline-size:0;}\n.dls-forward .dls-run-group legend {font-weight:650;font-size:14px;line-height:1.6;color:var(--dls-ink);}\n.dls-run-group legend small {font-weight:400;margin-inline-start:8px;}\n.dls-run-group summary {color:var(--dls-muted);padding:4px 0;font-size:12px;}\n.dls-run-group summary:hover {color:var(--dls-brand);}\n.dls-forward .dls-run-fold {padding:6px 0;border-top:1px solid var(--dls-line);}\n.dls-forward .dls-run-fold>summary {font-size:13px;color:var(--dls-ink);font-weight:600;}\n.dls-run-fold small {font-weight:400;overflow-wrap:anywhere;}\n.dls-forward .dls-run-group .dls-forward-port {padding-block:8px 6px;margin-block:0;}\n.dls-forward .dls-port-heading strong {font:600 13px var(--dls-mono);color:var(--dls-ink);overflow-wrap:anywhere;}\n.dls-forward .dls-port-heading code {font-size:12px;color:var(--dls-muted);}\n.dls-forward .dls-port-fields label {font-size:12px;color:var(--dls-muted);}\n.dls-root .dls-forward .dls-port-fields label :is(input,select) {color:var(--dls-ink);min-width:0;max-width:100%;}\n.dls-port-explanation {color:var(--dls-muted);font-size:12px;}\n.dls-port-explanation p {line-height:1.65;}\n.dls-ai-prepare .dls-forward-decision {border:1px solid color-mix(in srgb,var(--dls-signal) 28%,var(--dls-line));border-radius:13px;padding:16px 18px;}\n.dls-ai-prepare .dls-forward .dls-run-group {position:relative;border:1px solid var(--dls-line);padding:48px 18px 12px;background:var(--dls-surface);border-radius:13px;margin-top:16px;}\n.dls-ai-prepare .dls-run-group legend {position:absolute;inset:15px 18px auto;line-height:1.5;display:flex;align-items:baseline;justify-content:space-between;gap:8px;}\n.dls-ai-prepare .dls-run-group .dls-python {gap:8px;}\n.dls-ai-prepare .dls-forward-body>small {display:block;padding-bottom:10px;}\n.dls-debug-drawer .dls-forward-decision {padding:10px 12px;max-height:42%;overflow:auto;flex:none;}\n.dls-debug-drawer .dls-forward-decision .dls-forward-actions {width:100%;justify-content:flex-end;}\n@container studio (min-width:670px){\n  .dls-ai-prepare .dls-run-group .dls-forward-port {display:grid;grid-template-columns:minmax(110px,21%) minmax(0,1fr);column-gap:12px;align-items:start;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-heading {display:grid;gap:3px;margin:7px 0;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-fields {display:flex;align-items:end;column-gap:12px;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-fields label {display:grid;gap:4px;flex:1 1 90px;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-fields label:last-child {flex:1.4 1 130px;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-fields label:has(.dls-forward-shape) {flex:2 1 146px;}\n  .dls-ai-prepare .dls-forward-port>:is(button,small,details) {grid-column:2;justify-self:start;}\n}\n@container studio (max-width:669px){\n  .dls-ai-prepare .dls-forward .dls-run-group {padding:13px 12px 10px;}\n  .dls-ai-prepare .dls-run-group legend {position:static;display:block;padding-top:10px;}\n  .dls-ai-prepare .dls-run-group legend small {display:block;margin:0;}\n  .dls-ai-prepare .dls-forward-decision {padding:13px;}\n  .dls-ai-prepare .dls-forward-actions {flex:1 1 100%;justify-content:flex-end;}\n  .dls-ai-prepare .dls-port-fields label {flex:1 1 130px;}\n  .dls-ai-prepare .dls-port-fields label:has(.dls-forward-shape) {flex-basis:100%;}\n}\n/* Native dialog handles focus containment and Escape even in a narrow dock. */\n.dls-root .dls-review-dialog {\n  color:var(--dls-ink);background:var(--dls-surface);border:1px solid var(--dls-stroke);border-radius:16px;\n  width:min(540px,calc(100vw - 28px));max-width:none;max-height:calc(100dvh - 32px);padding:0;\n  margin:auto;overflow:hidden;font-size:13px;line-height:1.65;box-shadow:0 22px 72px color-mix(in srgb,var(--dls-ink) 14%,transparent);\n}\n.dls-root .dls-review-dialog[open] {display:flex;flex-direction:column;}\n.dls-review-dialog::backdrop {background:color-mix(in srgb,var(--dsw-alias-bg-base,Canvas) 60%,transparent);backdrop-filter:blur(3px);}\n.dls-review-dialog header,.dls-review-dialog footer {display:flex;align-items:center;gap:8px;padding:16px 20px;flex:none;}\n.dls-review-dialog header {justify-content:space-between;align-items:flex-start;border-bottom:1px solid var(--dls-line);}\n.dls-review-dialog header small {color:var(--dls-brand);font-weight:650;}\n.dls-review-dialog h2 {margin:1px 0 0;font-size:19px;line-height:1.45;font-weight:650;}\n.dls-root .dls-review-dialog header button {background:none;border:0;font-size:20px;line-height:1;padding:3px 8px;}\n.dls-review-scroll {overflow:auto;overscroll-behavior:contain;padding:14px 20px;min-height:0;}\n.dls-review-scroll dl {display:grid;gap:6px;margin:10px 0 14px;}\n.dls-review-scroll dl>div {display:grid;grid-template-columns:5em minmax(0,1fr);gap:10px;}\n.dls-review-scroll dt {color:var(--dls-muted);}\n.dls-review-scroll dd {margin:0;overflow-wrap:anywhere;user-select:text;}\n.dls-review-scroll .dls-review-warning {border-radius:9px;border-inline-start:3px solid var(--dls-error);background:color-mix(in srgb,var(--dls-error) 6%,var(--dls-surface));padding:10px 13px;margin:12px 0;}\n.dls-review-warning p:last-child {margin-bottom:0;}\n.dls-review-scroll .dls-review-warning[data-partial=false] {border-color:var(--dls-brand);background:var(--dls-accent);}\n.dls-review-inputs {display:grid;gap:4px;padding:10px 12px;margin:8px 0 12px;background:var(--dls-fill);border-radius:9px;font-size:12px;user-select:text;}\n.dls-review-scroll details {color:var(--dls-muted);font-size:12px;}\n.dls-review-scroll details pre {white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;color:var(--dls-ink);font:12px/1.7 var(--dls-mono);}\n.dls-review-dialog footer {padding-block:13px;justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--dls-line);}\n@media (max-width:520px){.dls-review-dialog footer {padding:12px;}.dls-review-dialog footer button {flex:1 1 auto;}.dls-review-scroll {padding-inline:14px;}}\n@media (max-height:460px){.dls-review-dialog header,.dls-review-dialog footer {padding-block:7px;}.dls-review-dialog header small {display:none;}}\n\n.dls-forward {flex:none;min-width:0;max-height:52%;display:flex;flex-direction:column;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}\n.dls-forward-head {display:flex;align-items:center;gap:4px 10px;flex-wrap:wrap;padding-right:10px;overflow:auto;flex:none;max-height:12em;}\n.dls-forward-hint {padding:0 14px 6px;}\n.dls-root .dls-forward-line {flex:1 1 300px;min-width:0;display:flex;align-items:center;gap:12px;text-align:left;border:0;border-radius:0;padding:7px 14px;}\n.dls-forward-line strong,.dls-forward-line span:last-child {flex:none;color:var(--dls-brand);}\n.dls-forward code,.dls-forward pre,.dls-forward input {font-family:var(--dls-mono);}\n.dls-forward-summary {min-width:0;flex:1;display:flex;flex-wrap:wrap;gap:2px 14px;white-space:normal;max-height:7em;overflow:auto;overscroll-behavior:contain;}\n.dls-forward-summary code {min-width:0;overflow-wrap:anywhere;white-space:normal;font-size:12px;}\n.dls-forward-line[aria-expanded=true] .dls-forward-summary {max-height:3.4em;}\n@container studio (max-width: 560px) {\n  .dls-forward-head {justify-content:flex-end;gap:0;}\n  .dls-root .dls-forward-line {flex-wrap:wrap;justify-content:space-between;gap:4px 8px;padding:5px 10px;}\n  .dls-forward-summary {order:1;flex-basis:100%;max-height:8.5em;}\n  .dls-forward-line[aria-expanded=true] .dls-forward-summary {display:none;}\n}\n.dls-forward-body {overflow:auto;overscroll-behavior:contain;padding:0 14px 10px;}\n.dls-inline-forward {display:contents;}\n.dls-forward small {font-size:12px;color:var(--dls-muted);}\n.dls-forward fieldset {padding:0;min-width:0;margin:0;border:0;}\n.dls-forward-port {border-top:1px solid var(--dls-line);margin:6px 0;padding-top:2px;}\n.dls-forward-port>div,.dls-forward fieldset>div:not(.dls-forward-port),.dls-forward-actions,.dls-forward label {display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;margin:5px 0;}\n.dls-forward label {margin:0;gap:6px;min-width:0;}\n.dls-forward label:has(input:not([type=checkbox])) {flex:1 1 210px;}\n.dls-root .dls-forward label :is(input:not([type=checkbox]),select) {flex:1;min-width:7em;width:auto;padding:3px 6px;}\n.dls-python {display:flex;flex:1 1 100%;min-width:0;align-items:center;flex-wrap:wrap;gap:6px;}\n.dls-python label {flex:1 1 330px;max-width:100%;}\n.dls-root .dls-python label select {min-width:10em;max-width:100%;text-overflow:ellipsis;}\n.dls-root .dls-python .dls-forward-path {flex:2 1 270px;width:0;min-width:0;padding:3px 6px;}\n.dls-python small {max-width:100%;}\n.dls-root .dls-forward input[type=checkbox] {width:16px;min-height:16px;margin:0;}\n.dls-forward p {margin:5px 0;}\n.dls-forward [role=alert],.dls-forward .dls-field-error {color:var(--dls-error);}\n.dls-forward-actions progress {max-width:110px;}\n.dls-forward-setup {display:grid;gap:3px;margin-block:6px;padding:6px 10px;border-inline-start:3px solid var(--dls-brand);background:var(--dls-fill);}\n.dls-debug-drawer {grid-row:2;grid-column:2;display:flex;flex-direction:column;width:clamp(340px,34cqw,460px);min-width:0;min-height:0;\n  background:var(--dls-surface);color:var(--dls-ink);border-left:1px solid var(--dls-stroke);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}\n.dls-drawer-title {display:flex;flex:none;align-items:center;justify-content:space-between;padding:6px 12px;border-bottom:1px solid var(--dls-line);}\n.dls-drawer-title strong {font-size:13px;}\n.dls-debug-drawer .dls-forward-body {min-height:0;flex:1;scroll-padding-top:10px;}\n.dls-debug-drawer .dls-forward-setup {display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;}\n.dls-debug-drawer .dls-forward-setup [role=alert] {flex-basis:100%;}\n.dls-debug-drawer .dls-python label {flex-basis:230px;}\n.dls-debug-drawer .dls-python .dls-forward-path {flex-basis:100%;}\n.dls-debug-drawer [data-problem=true]:is(div) {border-left:2px solid var(--dls-error);padding-left:6px;}\n.dls-root .dls-debug-drawer input[data-problem=true] {border-color:var(--dls-error);}\n.dls-debug-drawer .dls-forward-port details {font-size:12px;color:var(--dls-muted);}\n.dls-forward-debug,.dls-breakpoints {min-height:0;overflow:auto;overscroll-behavior:contain;padding:10px 12px;}\n.dls-breakpoints {display:flex;flex-direction:column;gap:10px;}\n.dls-breakpoints button {margin-right:4px;}\n.dls-breakpoints button[aria-pressed=true] {border-color:var(--dls-error);color:var(--dls-error);}\n.dls-root .dls-breakpoints input[type=number] {width:74px;}\n.dls-breakpoints .dls-forward-points {display:grid;gap:8px;}\n.dls-breakpoints .dls-forward-points>div {border-top:1px solid var(--dls-line);padding-top:8px;}\n.dls-breakpoints .dls-forward-points code {flex-basis:100%;}\n@container studio (max-width:780px) {\n  .dls-debug-drawer {grid-column:1;justify-self:end;width:min(390px,100%);z-index:4;box-shadow:-6px 0 16px color-mix(in srgb,var(--dls-ink) 8%,transparent);}\n}\n.dls-forward-controls,.dls-forward-points,.dls-forward-points>div,.dls-forward-tensors {display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;min-width:0;}\n.dls-forward-controls {flex:none;padding:5px 12px;border-bottom:1px solid var(--dls-line);}\n.dls-forward-controls strong,.dls-forward-points strong {color:var(--dls-brand);}\n.dls-forward-controls progress {width:4em;}\n.dls-root :is(.dls-forward-controls,.dls-forward-points) button {min-height:26px;padding:2px 8px;}\n.dls-forward-debug-body {min-height:4em;overflow:auto;overscroll-behavior:contain;padding:4px 12px;}\n.dls-forward-debug-body details details {margin-inline-start:12px;}\n.dls-forward-points>div,.dls-forward-tensors code {padding:2px 6px;background:var(--dls-fill);border-radius:4px;}\n.dls-forward-points code,.dls-forward-tensors code {white-space:pre-wrap;user-select:text;overflow-wrap:anywhere;min-width:0;}\n.dls-forward-tensors {margin-block:3px;}\n\n/* dls-experiment-start */\n.dls-exp-page {display:flex;flex:1;height:100%;min-width:0;min-height:0;overflow:hidden;}\n.dls-experiments {\n  --exp-bg:var(--dsw-alias-bg-base,Canvas);\n  --exp-surface:var(--dsw-alias-bg-layer-1,Canvas);\n  --exp-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --exp-muted:var(--dsw-alias-label-secondary,GrayText);\n  --exp-brand:var(--dsw-alias-brand-primary,LinkText);\n  --exp-wash:color-mix(in srgb,var(--exp-brand) 7%,var(--exp-surface));\n  flex:1;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;\n  background:var(--exp-bg);color:var(--dsw-alias-label-primary,CanvasText);\n  padding:0 12px 16px;font-size:13px;line-height:1.6;overflow-wrap:anywhere;\n}\n.dls-experiments * {box-sizing:border-box;min-width:0}\n.dls-experiments button,.dls-experiments input {font:inherit;color:inherit;border:1px solid var(--exp-edge);background:var(--exp-surface);border-radius:7px;padding:5px 10px}\n.dls-experiments button {cursor:pointer;text-align:left;white-space:normal;height:auto;overflow-wrap:anywhere;max-width:100%}\n.dls-experiments button:hover {color:var(--exp-brand);background:var(--exp-wash)}\n.dls-experiments :is(input,button):focus-visible {outline:2px solid var(--exp-brand);outline-offset:1px}\n.dls-experiments .dls-exp-tools {display:flex;gap:7px;position:sticky;top:0;z-index:1;padding:12px 0 8px;background:var(--exp-bg)}\n.dls-experiments input {flex:1}\n.dls-experiments h3 {display:flex;align-items:center;gap:7px;font-size:13px;margin:6px 0 8px}\n.dls-experiments h3 span {color:var(--exp-brand);background:var(--exp-wash);padding:0 7px;border-radius:20px;font-size:12px;font-variant-numeric:tabular-nums}\n.dls-experiments article {padding:11px 13px;margin-bottom:10px;border:1px solid var(--exp-edge);border-radius:11px;background:var(--exp-surface)}\n.dls-experiments article button {display:block;border:none;padding:0;background:transparent;border-radius:3px}\n.dls-experiments article button:hover {text-decoration:underline;text-underline-offset:3px}\n.dls-experiments .dls-exp-title {font-size:14px;font-weight:600;line-height:1.5}\n.dls-experiments .dls-exp-topic,.dls-experiments .dls-exp-path,.dls-experiments p {font-size:12px;color:var(--exp-muted)}\n.dls-experiments .dls-exp-path {margin-top:8px}\n.dls-experiments .dls-exp-quote {border-inline-start:2px solid var(--exp-edge);padding-inline-start:9px;margin-top:9px}\n.dls-experiments .dls-exp-quote[data-kind=conclusion] {border-color:var(--exp-brand)}\n.dls-experiments .dls-exp-line {color:var(--exp-brand);font-size:12px;font-weight:500;margin-bottom:2px}\n.dls-experiments .dls-exp-related {display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}\n.dls-experiments .dls-exp-link {color:var(--exp-brand);font-size:12px;padding:3px 8px;border-radius:6px;background:var(--exp-wash)}\n/* dls-experiment-end */\n\n/* Anchor the studio to the existing centre track. Slot wrappers may be\n   inserted between the mount and overlay, so grid inheritance is unreliable. */\nbody:has(.dls-platform-mount:not([hidden])) [data-sidebar-right-open][data-sidebar-right-panel=\"push\"] {anchor-name:--dls-push-panel;}\nbody:has(.dls-platform-mount:not([hidden])) [data-rightbar-col] {anchor-name:--dls-right-track;}\n[data-shell-overlay]:has(.dls-platform-mount:not([hidden])) {z-index:auto;}\n.dls-platform-mount {\n  position:fixed;--dls-native-left:280px;\n  top:var(--dsh-frame-chrome-top,0px);bottom:0;\n  left:var(--dsh-windows-sidebar-width,var(--dls-native-left));\n  right:anchor(--dls-push-panel left,anchor(--dls-right-track left,0px));\n  display:flex;\n  z-index:8;pointer-events:none!important;\n}\n[data-sidebar-collapsed] .dls-platform-mount {--dls-native-left:56px;}\nhtml[data-platform=darwin] [data-sidebar-collapsed] .dls-platform-mount,\n[data-sidebar-drawer] .dls-platform-mount {--dls-native-left:0px;}\n.dls-platform-mount > :is(.dls-platform,.dls-platform-failure) {min-width:0;min-height:0;}\n.dls-platform-mount[hidden],.dls-platform [hidden] {display:none!important;}\n.dls-desktop.dls-platform {flex-direction:column;background:transparent;pointer-events:none;overflow:hidden;}\n.dls-platform * {box-sizing:border-box;}\n.dls-platform-nav {pointer-events:auto;display:flex;align-items:center;gap:8px;flex:none;min-height:45px;padding:6px 12px;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:13px;flex-wrap:wrap;}\n.dls-platform-nav button {font:inherit;color:inherit;border:1px solid transparent;background:transparent;cursor:pointer;white-space:nowrap;border-radius:7px;padding:6px 10px;}\n.dls-platform-nav button:hover {background:var(--dls-fill);}\n.dls-platform-nav .dls-leave {border-color:var(--dls-stroke);}\n.dls-platform-nav .dls-leave:before {content:'←';padding-right:7px;}\n.dls-platform-nav button[aria-pressed=true] {background:var(--dls-accent);color:var(--dls-brand);border-color:var(--dls-stroke);font-weight:600;}\n.dls-platform-title {flex:1;min-width:95px;padding-inline:7px;display:grid;gap:1px;}\n.dls-platform-title :is(strong,small) {text-overflow:ellipsis;white-space:nowrap;overflow:hidden;}\n.dls-platform-title small {font-size:11px;color:var(--dls-muted);}\n.dls-platform-row {flex:1;min-height:0;min-width:0;display:flex;overflow:hidden;}\n.dls-platform-row > :is(div,aside){display:flex;flex:none;flex-direction:column;min-width:0;min-height:0;overflow:hidden;}\n.dls-platform-row > .dls-platform-model {flex:1;background:var(--dls-bg);}\n.dls-platform-model,.dls-platform-preview,.dls-platform-divider {pointer-events:auto;}\n.dls-native-seat {position:relative;flex:1;min-height:0;min-width:0;pointer-events:none;}\n.dls-platform-preview {flex:none;overflow:auto;max-height:35%;padding-top:10px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-platform-preview .dls-ref-card {max-height:none;}\n.dls-platform-divider {width:6px;flex:none;cursor:col-resize;padding:0;border:0;background:var(--dls-line);touch-action:none;}\n.dls-platform-divider:is(:hover,:focus-visible){background:var(--dls-brand);}\n.dls-platform-mount>.dls-platform-failure {pointer-events:auto;flex:1;background:var(--dsw-alias-bg-base,Canvas);}\n/* Leave the host's drawer/traffic-light controls outside the painted nav. */\n.dls-platform-mount .dls-platform-nav {margin-left:var(--dsh-frame-leading-clearance,0px);}\n@container dls-layout (max-width:960px){.dls-platform-title small{display:none}.dls-platform-nav{gap:3px;}}\n@container dls-layout (max-width:590px){.dls-platform-title{display:none}.dls-platform-nav button{padding:5px 6px;}}\n\n.dls-overview {\n  container: dls-overview / inline-size;\n  display:flex; flex:1; flex-direction:column; min-width:0; min-height:0;\n  overflow:auto; background:var(--dls-bg); color:var(--dls-ink);\n}\n.dls-overview-tools,.dls-overview-actions,.dls-overview-zoom {\n  display:flex; gap:5px; align-items:center; flex-wrap:wrap; min-width:0;\n}\n.dls-overview-tools,.dls-overview-info {\n  padding:7px 10px; font-size:12px; background:var(--dls-surface);\n}\n.dls-overview-tools { flex:none; border-bottom:1px solid var(--dls-line); }\n.dls-overview-tools > strong,.dls-overview-actions > span {\n  flex:1 1 110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n}\n.dls-root .dls-overview button,.dls-root .dls-overview select { min-height:27px; padding:3px 7px; }\n.dls-root .dls-overview select { flex:1 1 145px; width:auto; max-width:100%; text-overflow:ellipsis; }\n.dls-overview-zoom { gap:1px; margin-inline-start:auto; }\n.dls-overview-zoom button { border-color:transparent; }\n.dls-overview-scroll { flex:0 1 auto; overflow:auto; min-height:140px; overscroll-behavior:contain; padding-block:12px; }\n.dls-overview-drawing { margin-inline:auto; overflow:hidden; border-radius:10px; }\n.dls-overview-drawing > svg { width:100%; height:auto; display:block; }\n.dls-overview-info { flex:none; max-height:max(96px,36%); overflow:auto; border-top:1px solid var(--dls-line); overflow-wrap:anywhere; user-select:text; }\n.dls-overview-info small { display:block; margin-top:3px; }\n.dls-overview-notes { margin-top:5px; }\n.dls-overview-notes summary { color:var(--dls-brand); }\n.dls-overview-notes article { border-top:1px solid var(--dls-line); margin-top:6px; padding-block:7px; }\n.dls-overview-notes p { white-space:pre-wrap; margin:4px 0; }\n.dls-overview-notes button { margin-inline-start:7px; }\n@container dls-overview (max-width:440px) {\n  .dls-overview-tools,.dls-overview-info { padding:5px; }\n  .dls-overview-actions > span { flex-basis:100%; white-space:normal; }\n  .dls-overview-tools > .dls-tabs { flex-basis:100%; }\n  .dls-root .dls-overview button { padding-inline:5px; }\n}\n",["深度学习工作台","已完成","部分记录","失败","已跳过","进入","退出","异常","精确","抽样","未采集","未知","未登记模块","搜索节点","上一页","下一页","依赖图，方向键平移，加减键缩放","异常 · ","没有匹配的节点","清除筛选并定位","缩小","放大","适配","定位","本页节点","页内边","仅连接可见节点，拖动平移，滚轮缩放","模块层级","折叠","展开","筛选路径或类型","没有可显示的模块","加载更多","按源码定义展开 · 未运行项目","按实例去重 · 右侧为记录调用数","无张量","未采集，需重新诊断","空张量","最小值","最大值","均值","标准差","有限值","观测范围内无有限值","观测范围内有限值相同","本地切片，起点","无可用切片","没有调用事件，可检查采集范围和运行错误","记录对照","固定当前记录后，打开历史、导入另一份记录或重新诊断。","设为对照记录","清除对照","基准","当前","输入摘要","无法确认","一致","不同","满足记录对照条件","条件不足，不能直接比较结果","已检查项未发现变化","跨运行调用对照","第","次调用，按路径、类型及次序对齐","没有唯一对应的基准调用，不推测匹配。","输入","输出","同次运行的调用对照","在属性栏固定一次调用，再定位其他调用。","固定","调整层级栏宽度","调整属性栏宽度","单独授权小张量原值","仅适用于刚接入的可信记录。选择同一原始诊断文件在本地核对，默认不开放任何原值。仅完整采集、至多 128 个有限值的根输入或本次输出可选。","核对原始记录","选择原始记录预览","没有可授权的完整小张量。未保存、超限或部分切片无法共享。","授权后，本会话下一次调用工具时将把所示数值写入会话并交给所选 AI。授权限本次调用，采集或接入五分钟后过期，已发送内容无法收回。","仅授权这份原始输入一次","仅授权此完整输出张量一次","授权所选字段","更新扩展","项目扩展","导入可信的维度声明，再为当前项目启用。仅在本次工作台使用，按模型根输入输出及形状匹配，不解释隐藏通道。","扩展声明过大","导入扩展声明","停用","启用","移除声明","形状不符或没有对应证据，未应用标签。","简图","详细数据流","实际传递","属性","FX 符号","依赖图","会话引用","源码","符号节点","操作","目标","符号节点不能证明本次输入经过此处。","按注册路径查看模块","模块类型","注册路径","根模块","别名","直接参数","子树去重","可训练","调用次数","查看源码","请指定调用以查看张量。","本次记录未覆盖该模块。","调用","取消固定","固定调用","对照","未记录退出事件","异常事件","仅表示已观测范围","父调用","已知上游","已知下游","实测参数","显示整次调用的已有证据。推理未采集梯度。","扩展","脱敏预览","请选择一条实际调用事件。","绑定后，当前会话工具可读取该选区。移动游标不会自动更换绑定。","仅限预览，需打开当前会话中的记录才能绑定。","已授权","暂无已核实的授权选区","绑定选区","撤销选区","返回会话","项目","记录","时间","种子","代码","配置","权重文件","参数与缓冲区","当前工作区与记录的版本一致性尚未确认。源码需逐文件核验。","环境与采集预算","覆盖与限制","函数式操作和直接调用 forward 可能缺失。仅显示能确认的依赖。","轨迹","独立符号追踪，分支受追踪条件限制。","本次输入 · 仅显示已证实的张量传递，空白表示关系未知。","无符号节点，可切换到实际传递或轨迹","未记录调用，请检查记录状态","层级","检查器","回放","回放事件","上一步","下一步","进入子调用","跳过调用","移除标记","标记","下一标记","首次可见异常","仅含可见的非有限值和异常事件，不能据此判定根因","下一异常","采集说明","警告","选中模型模块或一段源码，即可在这里预览引用。","当前引用","代码选区","已选模块","移除引用预览","仅本地预览。请用“接入项目记录”核实来源后再加入对话。","收起预览","查看全文","加入对话草稿","核验选区","已加入草稿，尚未发送。可在右侧编辑或移除。","选区过长，请缩短后再试。","正在准备技能草稿…","正在检查目标会话的技能…","已准备 /algorithm-development 草稿，请在右侧补充目标后手动发送。","技能草稿尚未就绪。","已准备","会话未就绪，稍后可重新准备草稿。","正在读取历史","正在恢复记录","仅支持版本 1 的诊断记录","正在执行诊断","导入诊断 JSON","正在校验记录","当前会话","未连接会话 · 本地只读","切换工作区","全屏","项目已创建 · Git 已初始化","项目已创建 · Git 尚未初始化","准备技能草稿","关闭提示","项目模型","推理诊断","历史","返回记录","新建诊断","查询引用授权","未绑定 · 刷新","正在核对授权","此会话没有已绑定选区。","撤销引用授权","导出无切片记录","正在导出","包含模块名、相对路径与统计，请勿直接当作 AI 摘要","取消诊断","关闭","会话历史","此会话还没有诊断记录。","合成前向","本地推理诊断","从一次前向推理开始","检查模型层级、追踪张量传递，逐步回放已记录的调用。","请在上方选择项目会话。未绑定时可导入记录并在本地回放。","快速开始与最小适配示例","导入 weather-fault.json，点击“首次可见异常”。在对照页固定记录，再导入 weather-studio.json。","预检使用当前项目内的配置，如 studio.json。Python 入口必须来自你信任的项目。","本地导入不会绑定会话。需源码与 AI 协作时，在项目目录中准备去掉原值的诊断记录，再选择“接入项目记录”。","Python 解释器绝对路径","项目内配置相对路径","静态预检读取配置和源文件。请只使用可信项目与解释器。","静态预检","正在预检","核对入口、输入、读取范围与预算","未授予执行票据。可接入项目内已完成的离线记录。","本次将执行项目代码和配置中启用的追踪。文件保护不保证网络隔离。","确认执行一次诊断","放弃","离线诊断记录 · 工作区相对路径","项目内的 .json 文件","接入项目记录","正在接入项目记录","由宿主校验后接入当前会话。仅本地查看请使用导入诊断 JSON。","本地导入","合成前向 · 实测记录","会话记录","工作区版本待核验","返回模型修改输入","父目录或会话发生变化，未创建项目。","无法创建视图","工作台暂时无法显示","重试打开","输入末维与声明不符","维数或通道数与声明不符","同一张量有多个来源，已停止该处追踪","推荐 ","所选输入端口不存在","达到追踪上限","窗口注意力的输入维数或通道无法确认","输出未采集或多输出依赖不明确","缺少可确认的算子或端口依赖","达到端口追踪上限","缺少可确认的广播维度","中间表达式改变了值，无法沿用形状","存在无法区分调用的循环依赖","没有可确认的输出端口路径","张量身份缺失或变化，未追踪到模块输出","无法构造此入口，请改用诊断配置","模型入口名称或源码位置无效","预设","预设名称或文件无效","入口不接受预设","必填参数","现有实例不能再传入构造参数","构造参数名称无效","无","入口","输入数量与入口签名不符","布尔值","有限数值","1 至 16","合成输入总计超过 64 MiB，请缩小尺寸","请至少提供一个张量输入","请按 B=1, H=224 填写维度绑定","参数 ","启用时 ","AI 补充 ","专题 ",",i)||shape(entry)||(hint?`推荐 ${hint}`:","布尔开关","标量","未采集形状","维度待核对","阶段","像素","像素 阶段","像素阶段","模块输出","模型输出","输入数据","输出数据","重复层组","多路汇合","处理步骤","模块内部","特征处理","中间特征","模型结构","对话补充 · 非实测","实测调用","源码结构 · 非实测",",refs?`另接 ${refs}`:","展开 ›","选区过长，请缩短后再引用。","源码分析","诊断","模块","（自定义）","请选取更短的代码片段。","请先在右侧连接当前项目会话。","项目、选区或会话已变化，未加入草稿。","当前草稿暂不可编辑，请检查会话状态。","源码声明","指定输入","推荐输入","静态推导","会话补充","静态示意（非实测）","单样本每头，省略附加键值","未核实","缩放","掩码后得分","沿键归一化","权重乘 V","输出投影","拼接各头","注意力权重与 V 相乘","沿键的维度归一化","可选掩码","按每头键维数缩放","Q 与转置后的 K 相乘","查看公式","收起","缩放点积注意力","每头示意","头数未知","数学结构示意 · 仅边界形状来自记录","同名参考结构 · 算子身份未核实","该会话尚未在前台挂载。","当前会话目录已变化，请重新加载项目资料。","请选择项目内的相对文件路径。","原文行号必须为正整数。","原生侧栏打开失败，请检查相应的查看器是否可用。","原文预览未能打开。","请先选择项目会话。","对话尚未就绪，请稍后重试。","会话已变化，请重新选择引用内容。","会话已关闭或正在重新连接。","请先选择要引用的内容。","输入框正忙或不可编辑，请稍后重试。","未能追加引用，原草稿已保留。","/algorithm-development 请检查当前新建算法项目的代码、配置、测试、Git 和研发目录。结合我补充的研究目标梳理需求、基线和评价方法，保留现有成果，按规范分阶段确认。不要自动安装依赖、训练、提交或推送。","新项目会话尚未就绪。","新项目会话中没有可用的 algorithm-development 技能，未写入草稿。","目标会话已改变，未写入草稿。","模型入口或本轮编号无效，请重新分析。","当前入口","本轮合成前向已返回，复数统计缺失。请标明这一限制，保留实测形状，不补造统计值。","本轮已完成一次合成前向。","先核对 measurement 的调用、模块路径、形状、依赖与覆盖缺口，再结合源码绘制。区分实测与推导，按原端口索引核对同源分叉，禁止按同形猜边。记录失效时请说明，不要另跑前向。","按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。区分张量与控制参数，核对同源分叉。详细数据流用 portShapes 按原序号补缺。静态分析，无需代运行。","会话或分析目标已改变，请重新选择。","原生输入框尚未就绪，请稍后重试。","暂时无法核对当前会话的技能，请重试。","当前会话没有可用的 dlstudio-model-graph 技能，请重试或切换到程序直出。","输入框有其他轮次的绘图请求。已保留文字和附件，请移除旧绘图指令后重试准备草稿。","草稿中缺少本轮实测关联。请移除旧绘图指令后重试准备草稿。","输入框内容已变化，请核对草稿后重试。","会话输入框已变化，请核对草稿后重试。","未能写入分析草稿，请检查输入框后重试。","图解和本轮分析不一致，请核对入口与版本。","图解输入与本次实测不一致。已保留实测，请按本次输入重新绘图。","本轮前向分析已变化，请重新预检。","本次实测关联无效或已过期，请重新预检，或仅按源码分析。","完成前向","继续","已到模型输出，完成本次前向并保存记录","运行到下一个断点或结束","步过","从输入运行到当前模块的输出，从输出前进到同级或上级边界","步入","停在下一个模块输入或输出，遇到子模块时进入子模块","单步","单步执行到下一个模块输出，查看该层结果","停止","请求终止这次前向","预检并确认启动调试，暂停后才能单步执行","已到根模块输出，请完成本次前向","调试状态与本次运行不匹配。","调试事件顺序或字段异常。","未收到本次暂停的运行端回执。","实测记录与调试入口不匹配。","本次调试已失效。","请在当前模型页面确认调试。","位置太近，请给卡片和连线留出间距。","本机存储不可用，布局仅在本次视图保留。","已自动整理","已撤销","已重做","仅可对齐同一容器的节点，已切换选区。","拖动模块或输入输出框，Shift 多选同组节点，Alt 暂停吸附","多选","左对齐","水平居中","右对齐","顶对齐","垂直居中","底对齐","水平等距","垂直等距","恢复当前视图的自动布局，可撤销","自动整理","撤销布局调整 (Ctrl+Z)","撤销","重做布局调整 (Ctrl+Y)","重做","位置太近，松开将还原","松开落位 · Alt 暂停吸附 · Esc 取消","线性投影","X 和 Y 分别代表当前投影的输入和输出。W 的每行对应一个输出特征，偏置 b 可省略。","将 n 个注意力头的输出沿最后的特征轴拼接。","查询与转置键相乘","对第 h 个头，查询矩阵乘以键矩阵的转置。结果每行对应一个查询，每列对应一个键。","分数缩放","将原始分数 Rₕ 除以 √dₖ。dₖ 表示每个头的键向量维数。","M 为可选的加性掩码。布尔屏蔽位置等效于加上 −∞，无掩码时 M 取零。","归一化轴 dim","指数归一化","x 表示一个查询对应的分数。i、j 沿最后一轴遍历各键，y 为归一化权重。减去有限的行最大值 m 可避免指数上溢。","与值矩阵相乘","对第 h 个头，用权重矩阵 Aₕ 的每一行加权汇总 Vₕ 中的值向量。若训练时启用 Dropout，Aₕ 表示应用 Dropout 后的权重。","偏置","具体轴未核实","对数归一化","输入特征数","输出特征数","线性映射","对最后一轴做映射。W 的行对应输出特征，列对应输入特征。未启用偏置时省略 b。","整流线性单元","逐元素保留正值，其余置零。","近似方式","高斯误差线性单元","这里采用双曲正切近似。","Φ 是标准正态分布的累积分布函数。","归一化形状","稳定项 ε","层归一化","在 normalized_shape 指定的末尾若干轴求均值和总体方差。ε 稳定分母。无缩放时 γ 取 1，无偏置时 β 取 0。","逻辑函数","逐元素将有限实数映射到 (0, 1)。","双曲正切","逐元素将有限实数映射到 (−1, 1)。","自门控激活","逐元素将输入乘以其 Sigmoid 值。","丢弃概率 p","随机失活","上式用于训练，r 为独立采样的保留标记。训练时 p = 1 则全部置零。评估时直接返回输入。","词表大小","向量维数","嵌入查表","xᵢ 是整数索引，取嵌入表 W 中对应的一整行作为向量。","输入通道","输出通道","分组数","核尺寸","步幅 s","膨胀率 d","填充","二维卷积","PyTorch 计算互相关。p 为输出位置，k 为核内偏移，⊙ 表示逐坐标乘法。X 已按配置填充，c 遍历输出通道 o 所属组的输入通道。b 为可选偏置。","数学表达式","注意力数学示意 · 未执行","源码算子 · 标准数学定义","数学示意 · 不代表独立的实测调用","标准数学定义","同名参考通式 · 算子身份未核实","数学公式","关闭公式","父级模块","路径未知","实测","声明","推荐","推导","给定","专题","AI 补充","未覆盖","可选 None","（共用）","相加","逐元素运算","后换轴","外部模块","外部父类","条件调用","条件路径","参数引用","层","层数未知","头","参数","此容器通常不会直接调用，请在实际调用的子模块或上级模块设置断点。","此处只引用参数，请在实际调用的模块设置断点。","待计算","未对应","仅边界显示本次观测，内部为静态示意","次","每次","移除断点","添加断点","当前暂停","调试期间已锁定","最多 32 个断点","入","出","静态","追踪","选择","静态端口","内含选中模块","内含当前调用","模型边界","条件依赖","模型","形状表上一页","形状表下一页","模块形状表","全图形状证据不足","专题原形状 · 已更改输入","专题形状 · 非实测","收起形状表","静态形状表","形状表","追踪输入","给定输入形状","按轴顺序填写形状，未知维用 ?。仅作本地推导，不运行模型。","可选形状，如 1×5×8","形状应为整数或 ?，用 × 分隔。当前只用源码声明。","清除输入追踪","清除","步","输入路径与形状变化","调用点","分支","合并","形状或路径证据不足","缩小结构图","放大结构图","适应全部结构","适应","全图","居中结构图","居中","定位选中模块","定位选中调用","展开并定位","收起一级","收起全部模块","收起全部","返回上一级","上一级","返回全图","只看选中模块","只看选中调用","只看内部","追踪与形状","重新定位当前暂停模块","定位暂停处","当前调用未匹配源码模块，请查看实测形状。","端口默认静态推导","静态源码 · 未执行","模型结构图，方向键平移，加减键缩放","未识别到模块","未采集到模块调用","数学定义","拖动排布 · Shift 多选 · Alt 取消吸附","当前选中","关联节点","方点 · 参数连接，悬停或看形状表查参数","实测参数见悬停提示或形状表","↑ 源码依赖","↑ 实际传递","点线箭头 · 条件依赖","┄ 包含子层","虚线箭头 · 数学示意","ƒ 基本算子公式","端口按声明和填写值推导 · ? 表示未知维度","形状来自实测 · 缺少传递证据时留空","缺少可核验的源码或版本信息。","选择第","行","拖选文字，或点行号后按 Shift 点另一行","取消选择","已核验源码","源码行号不匹配。","重新核验","选择本地源码，仅在浏览器内核验","正在核验源码","请重新核验原始文件。","源码行号不匹配，请重新核验。","前向入口","调用位置","有多处候选位置，请选择","定义行","当前选区没有对应的项目源码位置","同一行的源码节点","同一行的模块与调用","没有匹配的调用","操作已取消","登记目录与所选本地路径不一致，请重新选择。","会话目录已变更或尚未同步，请重新选择工作区。","正在连接项目…","正在选择目录…","请选择本地绝对路径。","正在连接新项目…","正在创建项目…","创建结果与预览路径不一致，请检查目标目录。","载入工作区","正在载入工作区…","项目已创建，可以重试连接。","新建算法项目","父目录","更换目录","选择目录","项目名称","例如 vision-lab","用字母、汉字或数字开头，最多 80 个字符。可含空格、点、下划线和短横线。请避开设备名和末尾的点或空格。","目标目录","选择父目录并填写项目名称后可预览完整路径。","请选择 Git 仓库以外的父目录。新目录将初始化本地 Git 仓库，生成 PyTorch 示例模型、配置、测试、说明和研发目录。已有目录不会被覆盖。","src/model.py · configs/studio.json · 测试/test_model.py","新会话会预备 algorithm-development 技能草稿，待你检查后手动发送。不会自动提交、安装依赖或训练。","重试连接","确认创建","返回工作区","取消","项目会话","连接空白会话","诊断历史","返回当前项目","选择项目工作区","打开本地模型项目，自动从源码提取结构。分析只读取文件，不执行项目代码。","打开本地目录","新建项目","当前项目","已有工作区","搜索工作区","搜索项目、路径或会话","工作区列表加载失败，请重试或直接打开本地目录。","未找到匹配的工作区。请尝试其他名称或路径。","暂无本地工作区。打开目录或新建项目后，可从这里再次进入。","已有诊断记录？可直接离线查看。","离线导入诊断记录","外部声明","源码结构","导出含实测形状的图解","导出图解","在本会话的 .dlstudio 目录另存当前完整图解，保留已有文件","正在处理结构图","查看已导出文件","已导出 ","处候选位置","位置未解析","源码结构 · 已标注本次实测","会话图解 · 可对照本次实测","会话图解 · 非实测","源码分析 · 非实测","个源码节点","条依赖","只在模块的实际输入和输出处暂停。","带实测标记的端口来自本次调试。","条件路径 · 执行情况待实测","通过函数引用参数","需要重绘时，在会话输入 /dlstudio-model-graph 和具体需求。","模型结构分析","选择分析方式","程序直出","本地解析源码与配置，直接查看结构、推荐形状和数据流。无需发送消息。","按预约运行一次","查看程序分析","先用小尺寸输入记录一次前向，再由你编辑并发送绘图草稿。实测仅提供本轮脱敏调用、形状和依赖。","准备一次前向","已预约本次前向。选择分析方式后，预检仍有效时运行一次。","仅在你授权后运行。也可在 AI + Skill 中选择仅按源码分析。","查看已有会话图解","本次实测","原分析","前向完成","前向已返回 · 复数统计缺失","前向失败","采集不完整","输入未采集","输出未采集","正在核对入口和输入约束…","尚无匹配的会话图解，当前显示源码预览。可以重新准备提示词。","上次实测记录无法核实，已保留原分析。","草稿未就绪，请重试。","本次实测关联已过期。可查看实测记录，或仅按源码分析。","未能同步会话重绘，请重新分析。","正在准备原生对话草稿…","当前对话已有草稿或附件。保留原内容并追加分析提示词？","保留并追加","取消追加","重试准备草稿","仅按源码分析","跳过实测，准备不关联运行记录的新草稿","源码模型","选择模型入口","分析范围与提示","提示","切换分析方式","重新扫描","重新分析","解析设置","收到另一份图解。载入会放弃当前编辑和本次预约。","载入新图解","保留当前","本地解析设置","静态分析解释器（自动查找失败时填写）","项目外的 Python 解释器","默认只读分析源码，不执行项目。更换解释器后点“重新分析”。","需要补画或复核时，在会话中输入 ","，再说明希望展开的模块和输入。","AI + Skill · 本次实测","AI + Skill · 仅源码","关联已过期","请在对话栏编辑并发送草稿。收到匹配的图解后将自动更新。","已记录本次前向。准备草稿不会再次运行。","仅按源码准备绘图草稿，不运行项目。","重新准备草稿","取消等待","返回选择","输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。","只读分析，不加载模型或权重。","未找到可识别的模型定义","检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。","请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。","打开诊断","已预约一次前向","选择分析方式后运行，可在运行前撤回。","撤回预约","请核对入口和输入约束","查看约束","请补全运行设置","定位缺项","暂时无法继续","查看并重试","核对运行设置","预检只检查入口、环境和输入，不执行模型。","预检输入","重新检查","当前会话只读","运行需要在项目内保存记录。请在 DSH 当前项目会话的“权限”菜单中手动选择“工作区可写”，再回来点“重新检查”。","宿主仍按旧规则拒绝运行","请核对工作台插件版本，更新并重新加载插件后再点“重新检查”。","未取得有效的前向确认","请重新检查当前入口和权限。仍无法通过时，可返回查看模型结构。","预检已过期","本次未执行，请重新检查输入和权限。","重新预检","有其他操作待处理","请先完成当前操作或处理新图解，再继续。","返回设置","信任并启动调试","信任并预约一次","信任并运行一次","预检通过，等待你确认","本机仅提供部分保护。请核对本次运行的文件和网络风险。","模型尚未执行。请核对本次运行范围和风险。","查看并确认","只读","工作区可写","完全访问","确认前向调试","预约一次前向","确认本次前向","断点调试","一次前向","关闭确认窗口","仅部分保护，请核对项目和入口","只信任本次运行","项目代码可能读写文件或访问网络。请仅在你信任本次项目、入口和解释器时继续。","宿主提供只读文件保护，无法保证网络隔离。请仅对可信项目继续。","记录保存在项目的 .dlstudio 中，不会记住项目信任。","会话","待核对","解释器","合成输入","有效至","核对全部输入","选择分析方式后，预检仍有效时运行一次。","运行一次，使用 CPU 单线程，最长 120 秒。","成功后准备可编辑草稿。由你发送后，AI 才能依据本轮脱敏调用、形状和依赖绘图。","完整预检信息","张量","数值","不传张量（None）","待填写","建议待确认","请选择项目外 Python 环境或手填解释器绝对路径。","输入前","输出后","本轮分析不接受前向执行。","撤销请求失败。","撤销时已无运行中的任务。","前向已完成，已保留本次记录。","前向已返回，复数统计缺失，已保留本次记录。","前向未完成。","选择环境","正在检测环境…","检测失败，可刷新或手填路径。","检测未完成，可刷新或手填路径。","未找到环境，可手填路径。","仅检查包文件，未验证能否导入 PyTorch。","未发现 PyTorch 包文件，请核对所选环境。","项目外 PyTorch 解释器","选择已有 Python 环境"," · 检出 PyTorch 文件","刷新","重新检测本机 Python 环境","刷新 Python 环境","Python 可执行文件的绝对路径","也可手填 Python 可执行文件的绝对路径","根输入","断点命中","深度","累计运行上限 120 秒，不计暂停。每次暂停最多 5 分钟，期间仍占用进程和内存。离开模型页会结束调试，控制页面断连 30 秒后自动停止。","调用序号","删除","删除断点","已命中","未命中","本次未命中","输入断点","输出断点","当前模块","断点","点击卡片的「入」或「出」切换断点。调用序号为 0 时每次都停。","此边界未记录到张量","正在启动","运行中","已暂停","等待暂停回执","正在停止","调试失败","已停止","前向调试","正在发送指令","正在发送控制命令","清除调试标记","仍占用进程和内存 · 暂停最多 5 分钟","截止","离开模型页会停止调试","高频事件已合并","完整调用请在运行后查看本次实测","当前实测","最近实测","未命中可能因未调用该模块、调用次数不足或路径绕过模块钩子。","最近事件","从入口单步","运行到断点","正在发送指令…","正在启动调试…","运行中，等待下一个停点…","正在停止…","调试完成","个断点未命中","前向单步调试","调试设置","调试详情","静态维度约束冲突","预约已过期，本次不会自动运行。请重新预检。","预检已过期，请重新预检。","会话形状与预检不符。已保留填写的输入，请核对后重新预检。","本轮分析或输入已变化，预检已失效。请重新预检。","已跳过一次前向","正在执行一次前向…","正在预约…","正在预检…","已放弃预检结果，未运行前向","预约无效，请重新预检。","已预约，选择分析方式后运行一次","前向已返回，复数统计缺失。","采集不完整，请查看调用记录和采集说明。","已放弃本次请求","正在结束重新检查…","正在取消…","已撤回预约","任务已结束，正在核对结果…","等待任务结束…","正在重新核对入口和输入…","已放弃重新检查，未运行前向。","本次预检已失效，请重新检查。","仅限关键字参数","会话指定形状","建议补全","建议形状","请核对轴数与尺寸","本次省略","可更改类型","类型","形状","请填写各轴尺寸","数据类型","全零","全一","小随机数 0.01～0.1","标准正态","确认形状和数据类型建议","确认形状建议","确认数据类型建议","形状依据","字节","本会话在此项目中已通过预检","复用上次解释器","已预约，等待分析完成","请先完成当前操作或处理新图解。","已就绪，请预检输入。","个断点","个输入","在详细图点击「入」或「出」设断点","断点管理","关闭侧栏","必填，整数或 true / false","确认后先停在根模块输入。","确认后运行到所设断点。","可在当前项目会话输入 /permission 查看可用权限。","跳过实测，准备不关联运行记录的绘图草稿","跳过","提前设置一次前向","入口输入","查看错误","查看预检","编辑输入","运行环境","必填构造参数","模型入口","入口约束与处理方法","核对入口和共享维度。至少启用一个张量输入。若源码中的维度约束冲突，请核对当前模型配置后重新分析。","个必填","个可选","可选输入","维度绑定与输入建议","维度绑定","建议小尺寸输入","批次优先取 1，序列参考 8，空间轴参考 32。请核对固定轴、整除要求和掩码。","将形状用于静态图","CPU 单线程 · 种子 17 · 仅合成输入限 64 MiB，不含模型内存","未解析到入口签名，请重新扫描或使用诊断配置。","实验资料/","报告/实验/","报告/工程/","实验资料索引无效。","实验资料路径无效。","实验计划","报告与结论","请在本地项目会话中查看实验资料。","规范计划","实验报告","工程报告","结论原文","原文摘要","进度","无法打开原文，请检查会话和文件位置后刷新。","文件已变化或不可读，请刷新后核对原文。","…（摘录未完，点此行号核对原文）","未找到单列结论，可打开原文核对。","搜索主题、标题或摘录","部分目录或文档超出读取范围或不可访问。","正在核对实验资料…","无法读取实验资料，请确认当前工作区后刷新。","已扫描范围内暂无匹配资料。","未找到匹配资料。","未找到实验计划或规范计划。","未找到实验或工程报告。","检查“实验资料”及其一级主题目录中的计划文档，也会列出 specs 下的规范计划。","检查“报告/实验”及其一级主题目录，还有“报告/工程”目录下的 Markdown 文档。","当前会话的原生侧栏尚未就绪","在当前会话打开深度学习平台","平台模式","调整会话宽度","深度学习平台模式","平台视图","会话模式","返回会话模式","对话","模型简图","程序概览","返回专题","会话图解","会话专题","全网","实测调用概览","原尺寸","适应宽度","同组模块","进入原模块","查看范围内的数据流","模块数据流","模块源码","会话专题 · 选择步骤查看对应模块","实测调用 · 点击分组展开","静态推导 · 点击分组展开"," · 旧版图解"," · 步骤依据","会话说明","暂无可显示的模块"])
+    return studioClient(require('react'),".dls-frame { display:flex; flex-direction:column; width:100%; height:100%; min-height:0; }\n.dls-session { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 14px; font-size:12px; color:var(--dsw-alias-label-secondary,GrayText); border-bottom:1px solid var(--dsw-alias-border-l1,ButtonBorder); }\n.dls-session select { min-width:128px; max-width:48%; padding:4px; color:var(--dsw-alias-label-primary,CanvasText); background:var(--dsw-alias-bg-layer-1,Canvas); border:1px solid var(--dsw-alias-border-l2,ButtonBorder);border-radius:5px; }\n.dls-session small { margin-left:auto; font-size:12px; }\n.dls-desktop {\n  --dls-bg: var(--dsw-alias-bg-base, Canvas);\n  --dls-surface: var(--dsw-alias-bg-layer-1, Canvas);\n  --dls-fill: var(--dsw-alias-bg-layer-2, ButtonFace);\n  --dls-ink: var(--dsw-alias-label-primary, CanvasText);\n  --dls-muted: var(--dsw-alias-label-secondary, GrayText);\n  --dls-line: var(--dsw-alias-border-l1, ButtonBorder);\n  --dls-stroke: var(--dsw-alias-border-l2, ButtonBorder);\n  --dls-brand: var(--dsw-alias-brand-primary, LinkText);\n  --dls-error: var(--dsw-alias-state-error-primary, MarkText);\n  --dls-success: var(--dsw-alias-state-success-primary, CanvasText);\n  --dls-accent: color-mix(in srgb, var(--dls-brand) 11%, var(--dls-surface));\n  --dls-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;\n  display:flex; flex:1 1 0; overflow:hidden; min-height:0; min-width:0;\n  color:var(--dls-ink); background:var(--dls-bg);\n  container: dls-layout / inline-size;\n}\n.dls-desktop:fullscreen { width:100vw; height:100vh; }\n.dls-desktop > .dls-root { flex:1 1 0; }\n.dls-model-stage {display:flex; flex:1; min-height:0; min-width:0; position:relative;overflow:hidden;}\n.dls-ai-dock {\n  display:flex;flex-direction:column;flex:0 0 clamp(320px,var(--dls-dock-width),43%);\n  min-width:0;min-height:0;overflow:hidden;background:var(--dls-surface);\n  border-left:1px solid var(--dls-line);\n}\n.dls-desktop > .dls-ai-dock[hidden] {display:none}\n.dls-ai-header {display:flex; align-items:center; justify-content:space-between; padding:14px 16px; font-size:14px;}\n.dls-ai-header small,.dls-ref-card small,.dls-ref-empty {font-size:12px;color:var(--dls-muted)}\n.dls-ref-empty {padding:0 16px 14px;border-bottom:1px solid var(--dls-line)}\n.dls-ref-card {margin:0 12px 10px;border:1px solid var(--dls-line);background:var(--dls-bg);border-radius:12px; padding:10px 12px;max-height:38%;overflow:auto;font-size:12px;flex-shrink:0;}\n.dls-ref-title,.dls-ref-tools {display:flex;align-items:center;gap:9px;}\n.dls-ref-title span {font:12px/1.55 var(--dls-mono);flex:1;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:var(--dls-muted)}\n.dls-ref-title strong {flex:none;color:var(--dls-brand)}\n.dls-ref-tools {justify-content:space-between;flex-wrap:wrap}\n.dls-ref-card > pre {max-height:5.1em; overflow:auto; margin:9px 0; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; font:12px/1.6 var(--dls-mono);}\n.dls-ref-card > pre.is-open {max-height:18em}\n.dls-ref-card button {color:inherit;cursor:pointer; background:transparent; padding:4px 6px; font:inherit; border:0;border-radius:6px}\n.dls-ref-card button:hover {background:var(--dls-fill)}\n.dls-ref-card button.dls-add-quote {color:var(--dls-brand);border:1px solid var(--dls-line);background:var(--dls-accent);font-weight:600;padding:6px 11px;}\n.dls-ref-card button:disabled {opacity:.52;cursor:default}\n.dls-dock-resize {padding:0;flex:none;width:5px;cursor:col-resize;touch-action:none;background:var(--dls-surface);border:0;border-left:1px solid var(--dls-line)}\n.dls-dock-resize:hover,.dls-dock-resize:focus-visible {background:var(--dls-brand)}\n@container dls-layout (max-width: 990px) {\n  .dls-ai-dock {flex-basis: min(42%,380px)}\n}\n@container dls-layout (max-width: 740px) {\n  .dls-desktop > .dls-root {flex:1 0 56%;width:100%;}\n  .dls-ai-dock {flex:1 1 44%;width:100%;border-left:0;border-top:1px solid var(--dls-line)}\n  .dls-dock-resize {display:none}\n}\n.dls-frame {container:dls-shell / inline-size;}\n@container dls-shell (max-width: 740px) { .dls-desktop {flex-direction:column;} }\n.dls-root {\n  container: studio / inline-size;\n  display: flex;\n  flex-direction: column;\n  width: 100%; height: 100%; min-height: 0; min-width: 0;\n  overflow: auto;\n  background: var(--dls-bg); color: var(--dls-ink);\n  font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;\n  accent-color: var(--dls-brand);\n}\n.dls-root *, .dls-root { box-sizing: border-box; }\n.dls-root [hidden] { display: none; }\n.dls-root :is(button, input, select) {\n  font: inherit; color: inherit; min-width: 0; min-height: 30px;\n  border: 1px solid var(--dls-line); border-radius: 7px;\n  background: var(--dls-surface); padding: 4px 10px;\n}\n.dls-root button, .dls-root summary { cursor: pointer; }\n.dls-root button:hover:enabled, .dls-root summary:hover { background: var(--dls-fill); }\n.dls-root button:disabled, .dls-root input:disabled { opacity: .48; cursor: default; }\n.dls-root :focus-visible { outline: 2px solid var(--dls-brand); outline-offset: -2px; }\n.dls-root button.dls-primary, .dls-root button[aria-pressed=true] {\n  background: var(--dls-accent); color: var(--dls-brand);\n  border-color: color-mix(in srgb, var(--dls-brand) 45%, transparent); font-weight: 600;\n}\n.dls-root button.dls-primary:hover:enabled { background: color-mix(in srgb, var(--dls-brand) 19%, var(--dls-surface)); }\n.dls-root :is(input:not([type=range]), select) { width: 100%; background: var(--dls-bg); border-color: var(--dls-stroke); }\n.dls-root .dls-tools input[type=search] { flex: 1 1 100px; }\n.dls-root .dls-tree > input[type=search] { flex: 0 0 32px; height: 32px; }\n.dls-root input[type=range] { flex: 1 1 100px; padding: 0; border: 0; cursor: pointer; }\n.dls-root progress { flex: 1; height: 6px; }\n.dls-root label { display: grid; gap: 5px; font-weight: 500; }\n.dls-root label input { font: 13px/1.6 var(--dls-mono); padding: 8px 11px; }\n.dls-root small, .dls-hint, .dls-root dt { color: var(--dls-muted); font-size: 12px; }\n.dls-root p, .dls-root dl, .dls-root pre, .dls-root h2 { margin: 0; }\n.dls-root :is(p, li, dd, code, summary, strong, pre, button) { overflow-wrap: anywhere; }\n.dls-root pre, .dls-root code { font: 12px/1.65 var(--dls-mono); }\n.dls-root pre { padding: 12px; background: var(--dls-bg); border: 1px solid var(--dls-line); border-radius: 8px; white-space: pre-wrap; overflow: auto; }\n.dls-root dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding-block: 4px; border-bottom: 1px solid var(--dls-line); }\n.dls-root dt { flex-shrink: 0; }\n.dls-root dd { margin: 0; text-align: right; font: 12px/1.6 var(--dls-mono); }\n.dls-tools, .dls-header, .dls-bar, .dls-tabs, .dls-identity, .dls-status, .dls-zoom { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.dls-header, .dls-bar, .dls-status, .dls-playback, .dls-root > .dls-tools { background: var(--dls-surface); border-bottom: 1px solid var(--dls-line); padding: 8px 14px; }\n.dls-header, .dls-bar { justify-content: space-between; }\n.dls-header { padding-block: 12px; }\n.dls-identity { gap: 12px; flex-wrap: nowrap; min-width: 0; }\n.dls-identity svg, .dls-intro > small { color: var(--dls-brand); }\n.dls-name { display: grid; min-width: 0; font-size: 15px; }\n.dls-name small, .dls-status span, .dls-row button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36cqw; }\n.dls-status { font-size: 12px; color: var(--dls-muted); gap: 6px 16px; }\n.dls-alert, .dls-root b { color: var(--dls-error); }\n.dls-good { color: var(--dls-success); }\n.dls-ok, .dls-warn { display: flex; align-items: center; gap: 12px; justify-content: space-between; overflow-wrap: anywhere; white-space: pre-wrap; padding: 10px 14px; background: var(--dls-accent); }\n.dls-warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, Mark) 12%, var(--dls-surface)); }\n.dls-root > :is(.dls-ok,.dls-warn), .dls-record > .dls-warn { max-height: 130px; overflow: auto; flex-shrink: 0; }\n.dls-root > :is(.dls-ok,.dls-warn) button { flex-shrink: 0; }\n.dls-history { display: grid; padding: 0 12px 12px; background: var(--dls-surface); gap: 4px; max-height: 35%; overflow: auto; flex: none; }\n.dls-history button { text-align: left; }\n.dls-welcome, .dls-canvas { background: radial-gradient(var(--dls-line) .9px, transparent 1px) 0 0 / 19px 19px, var(--dls-bg); }\n.dls-welcome { display: flex; overflow: auto; flex: 1 0 280px; padding: clamp(12px, 4cqw, 52px); }\n.dls-intro { width: min(100%, 640px); min-width: 0; margin: auto; padding: clamp(16px, 4cqw, 36px); border-radius: 16px; border: 1px solid var(--dls-line); background: var(--dls-surface); }\n.dls-intro > small { font-weight: 600; letter-spacing: .12em; }\n.dls-intro h2 { margin-block: 8px; font-size: 23px; font-weight: 600; }\n.dls-intro > .dls-group, .dls-intro > .dls-warn { border-top: 1px solid var(--dls-line); padding-top: 18px; margin-top: 18px; gap: 14px; }\n.dls-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }\n.dls-record, .dls-review, .dls-center, .dls-tree, .dls-inspector, .dls-plot, .dls-graph, .dls-trace {\n  display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1;\n}\n.dls-record { flex: 1 0 460px; }\n.dls-panes { display: flex; min-height: 0; flex: 1; overflow: auto; background: var(--dls-surface); }\n.dls-tree { flex: 0 0 min(var(--dls-left), 27%); padding: 10px; gap: 10px; }\n.dls-tree > .dls-tools { font-size: 12px; }\n.dls-tree > .dls-tools strong { margin-right: auto; }\n.dls-root .dls-tree button { font-size: 12px; padding: 3px 6px; border: 0; min-height: 26px; background: transparent; }\n.dls-row { display: flex; align-items: center; border-radius: 6px; }\n.dls-row[data-active=true], .dls-code span[data-active=true] { background: var(--dls-accent); color: var(--dls-brand); }\n.dls-row button:first-child, .dls-indent { flex: 0 0 22px; }\n.dls-row button:last-child { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 5px; font-family: var(--dls-mono); }\n.dls-root .dls-grip { flex: 0 0 5px; cursor: col-resize; border: 0; border-radius: 0; padding: 0; touch-action: none; background: linear-gradient(to right, transparent 2px, var(--dls-line) 2px 3px, transparent 3px); }\n.dls-root .dls-grip:hover:enabled { background: var(--dls-brand); }\n.dls-center { min-width: 276px; }\n.dls-center > .dls-scroll { padding: 14px; }\n.dls-inspector { flex: 0 0 min(var(--dls-right), 33%); padding: 10px 12px; gap: 10px; }\n.dls-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }\n.dls-tabs { gap: 2px; }\n.dls-tabs button { background: transparent; border-color: transparent; }\n.dls-scroll > .dls-tabs { margin-bottom: 12px; }\n.dls-plot > .dls-tools, .dls-graph > .dls-tools, .dls-trace > .dls-tools { padding: 8px 12px; }\n.dls-plot > .dls-hint, .dls-graph > .dls-hint { padding: 3px 12px; max-height: 60px; overflow: auto; }\n.dls-canvas { flex: 1; position: relative; min-height: 130px; overflow: hidden; border-block: 1px solid var(--dls-line); }\n.dls-canvas svg { position: absolute; inset: 0; touch-action: none; user-select: none; cursor: grab; }\n.dls-canvas svg:active { cursor: grabbing; }\n.dls-edge { fill: none; stroke: var(--dls-muted); stroke-width: 1.4; }\n.dls-edge[data-lit=true] { stroke: var(--dls-brand); stroke-width: 2.2; }\n.dls-node { cursor: pointer; }\n.dls-node rect { fill: var(--dls-surface); stroke: var(--dls-stroke); stroke-width: 1.5; }\n.dls-node text { fill: var(--dls-ink); font: 600 13px var(--dls-mono); }\n.dls-node text:last-child { fill: var(--dls-muted); font: 11px var(--dls-mono); }\n.dls-node:is(:hover, :focus-visible, [aria-pressed=true]) rect { fill: var(--dls-accent); stroke: var(--dls-brand); stroke-width: 2.4; }\n.dls-node[data-alert=true] rect { stroke: var(--dls-error); }\n.dls-zoom { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 100%; border: 1px solid var(--dls-line); border-radius: 10px; padding: 3px; background: var(--dls-surface); font-size: 12px; }\n.dls-zoom button { border: 0; }\n.dls-empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 20px; color: var(--dls-muted); pointer-events: none; }\n.dls-empty button { pointer-events: auto; margin-top: 10px; }\n.dls-trace .dls-scroll button { width: 100%; display: flex; text-align: left; align-items: baseline; gap: 10px; border: 0; border-bottom: 1px solid var(--dls-line); border-radius: 0; }\n.dls-trace button span { flex: 1; font-family: var(--dls-mono); }\n.dls-trace button small { min-width: 34px; }\n.dls-playback { display: grid; gap: 6px; border-top: 1px solid var(--dls-line); font-size: 12px; color: var(--dls-muted); }\n.dls-playback button, .dls-playback strong { color: var(--dls-ink); }\n.dls-tensor { border: 1px solid var(--dls-line); border-radius: 8px; padding: 9px; }\n.dls-tensor > summary { font: 12px/1.6 var(--dls-mono); }\n.dls-tensor > * + * { margin-top: 8px; }\n.dls-stats dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); column-gap: 10px; }\n.dls-code span { display: block; white-space: pre; min-width: max-content; }\n.dls-code small { display: inline-block; width: 5ch; margin-right: 2ch; text-align: right; }\n.dls-pair { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr)); }\n.dls-pair section { min-width: 0; }\n@container studio (max-width: 920px) {\n  .dls-header,.dls-bar {gap:6px}\n  .dls-header .dls-tools {gap:4px}\n  .dls-header .dls-tools button {font-size:12px;padding:3px 6px;}\n  .dls-header .dls-identity {display:none;}\n  .dls-status span:first-of-type {max-width:120px;}\n  .dls-tree {flex-basis:160px;}\n}\n@container studio (max-width: 640px) {\n  .dls-panes { display: grid; grid-template-columns: 1fr; align-content: start; }\n  .dls-root .dls-grip { display: none; }\n  .dls-tree { max-height: 220px; border-bottom: 1px solid var(--dls-line); }\n  .dls-center { min-height: 410px; min-width: 0; max-height: 600px; }\n  .dls-inspector { border-top: 1px solid var(--dls-line); max-height: 550px; }\n  .dls-root .dls-tabs button, .dls-playback button, .dls-bar button { padding-inline: 6px; }\n  .dls-header, .dls-bar, .dls-playback { padding: 6px; }\n  .dls-record { flex-basis: 650px; }\n  .dls-name small, .dls-status span, .dls-row button span { max-width: 68cqw; }\n}\n\n.dls-formula {\n  width: 100%; min-width: 0; padding: 12px;\n  background: var(--dls-surface); color: var(--dls-ink);\n  border: 1px dashed var(--dls-brand); border-radius: 10px;\n  font-size: 13px; line-height: 1.55; text-align: left; white-space: normal;\n  overflow-wrap: anywhere; user-select: text;\n}\n.dls-formula .dls-formula-heading {\n  display: flex; align-items: center; justify-content: space-between; gap: 8px;\n  font-size: 14px;\n}\n.dls-formula .dls-formula-heading button {\n  flex: none; width: 30px; padding: 0; font-size: 18px; line-height: 1;\n}\n.dls-formula .dls-formula-source { color: var(--dls-brand); font-size: 12px; }\n.dls-formula .dls-formula-equations {\n  display: grid; grid-template-columns: minmax(max-content, 1fr); gap: 8px;\n  margin: 9px 0; padding: 12px 8px; overflow-x: auto;\n  background: var(--dls-accent); border-radius: 7px;\n}\n.dls-formula math {\n  font-family: 'Cambria Math', 'STIX Two Math', math;\n  font-size: 17px; text-transform: none; letter-spacing: normal;\n}\n.dls-formula p { color: var(--dls-muted); font-size: 12px; line-height: 1.65; }\n.dls-formula .dls-formula-params {\n  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; font-size: 12px;\n}\n.dls-formula .dls-formula-params span {\n  padding: 2px 6px; border-radius: 5px; background: var(--dls-fill);\n}\n\n.dls-arch {\n  --wire: color-mix(in srgb, var(--dls-ink) 72%, var(--dls-bg));\n  --arch-selected:#ffb51b; --arch-linked:#28def2; --arch-active-ink:#102034;\n  --arch-route:light-dark(#c43c00,#ff942e);\n  display:flex; flex:1; flex-direction:column; min-height:180px; min-width:0;\n  overflow:hidden; color:var(--dls-ink); background:var(--dls-surface);\n}\n.dls-arch .arch-tools, .dls-arch .arch-key {\n  display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:6px 10px;\n  font-size:12px; color:var(--dls-muted);\n}\n.dls-arch .arch-tools button { padding:3px 8px; min-height:27px; color:var(--dls-ink); font-size:12px; }\n.dls-arch .arch-tools button:first-child, .dls-arch .arch-tools button:nth-child(3) { font-size:16px; width:28px; padding:0; line-height:1; }\n.dls-arch .arch-tools span { min-width:39px; text-align:center; font-variant-numeric:tabular-nums; }\n.dls-arch .arch-static { color:var(--dls-brand); border:1px solid var(--dls-line); border-radius:6px; padding:3px 7px; font-weight:600; }\n.dls-arch .arch-tools .arch-location { font:12px var(--dls-mono); margin-left:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1; }\n.dls-arch .arch-flow { min-height:0; max-height:40%; overflow:auto; color:var(--dls-muted); font-size:12px; }\n.dls-arch .arch-actions, .dls-arch .arch-steps { display:flex; align-items:center; gap:6px; padding:0 10px 6px; }\n.dls-arch .arch-actions { flex-wrap:wrap; }\n.dls-arch .arch-table { margin:0 10px 6px; color:var(--dls-ink); }\n.dls-arch .arch-table table { width:100%; border-collapse:collapse; font-size:12px; }\n.dls-arch .arch-table :is(th,td) { padding:4px 6px; text-align:left; vertical-align:top; border-bottom:1px solid var(--dls-line); overflow-wrap:anywhere; }\n.dls-arch .arch-table thead th { position:sticky; top:0; background:var(--dls-surface); }\n.dls-arch .arch-table button { max-width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; }\n.dls-arch .arch-table span { color:var(--dls-muted); }\n.dls-arch .arch-table code { font:12px var(--dls-mono); }\n.dls-arch .arch-parameters { margin-top:4px; padding-top:4px; border-top:1px dashed var(--dls-line); }\n.dls-arch .arch-parameters code { display:block; white-space:normal; overflow-wrap:anywhere; }\n.dls-arch .arch-table [data-selected=true] { background:color-mix(in srgb,var(--dls-brand) 10%,transparent); }\n.dls-arch .arch-actions code { min-width:60px; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--dls-brand); }\n.dls-arch .arch-flow :is(button,select) { min-height:27px; font-size:12px; padding:3px 8px; color:var(--dls-ink); }\n.dls-arch .arch-actions select { max-width:min(100%,250px); background:var(--dls-bg); border:1px solid var(--dls-line); border-radius:6px; }\n.dls-arch .arch-actions input.arch-shape-hint { width:166px; min-height:27px; padding:3px 8px; font-size:12px; }\n.dls-arch .arch-actions [aria-invalid=true] { border-color:var(--dls-error); }\n.dls-arch .arch-actions [role=alert] { color:var(--dls-error); }\n.dls-arch .arch-steps { overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin; }\n.dls-arch .arch-step { display:flex; align-items:center; gap:4px; flex:none; }\n.dls-arch .arch-step button:first-child { display:grid; gap:2px; text-align:left; max-width:310px; white-space:nowrap; }\n.dls-arch .arch-step :is(strong,span) { overflow:hidden; text-overflow:ellipsis; }\n.dls-arch .arch-step span { font:11px var(--dls-mono); }\n.dls-arch .arch-step [aria-current=step] { border-color:var(--dls-brand); color:var(--dls-brand); }\n.dls-arch .arch-gaps { padding:0 10px 6px; overflow:auto; overflow-wrap:anywhere; max-height:7em; }\n.dls-arch .arch-gaps summary { cursor:pointer; }\n.dls-arch .arch-topic-shapes summary {padding:0 10px 6px;cursor:pointer;overflow-wrap:anywhere;}\n.dls-arch .arch-topic-shapes code {color:var(--dls-ink);font:600 12px var(--dls-mono);}\n.dls-arch .arch-card[data-related=false] > .arch-pick:not(:hover,:focus-visible,[aria-pressed=true]) { opacity:.62; }\n.dls-arch .arch-area {\n  position:relative; flex:1; min-height:0; overflow:hidden; border-block:1px solid var(--dls-line);\n  background:radial-gradient(color-mix(in srgb,var(--dls-ink) 10%,transparent) .8px,transparent 1px) 0 0 / 20px 20px,var(--dls-bg);\n}\n.dls-arch .arch-svg { position:absolute; inset:0; user-select:none; touch-action:none; cursor:grab; }\n.dls-arch .arch-svg:active { cursor:grabbing; }\n.dls-arch [data-tone=sky] { --paper:#d8ecff; --rim:#537da9; }\n.dls-arch [data-tone=peach] { --paper:#ffdfc4; --rim:#b37446; }\n.dls-arch [data-tone=mint] { --paper:#cef3e5; --rim:#458a7c; }\n.dls-arch [data-tone=gold] { --paper:#fff0b9; --rim:#ad8430; }\n.dls-arch [data-tone=lilac] { --paper:#e7e0ff; --rim:#8169b3; }\n.dls-arch [data-tone=rose] { --paper:#ffe0e8; --rim:#b65d7c; }\n.dls-arch .arch-pill { fill:#fff;fill-opacity:.74;stroke:var(--rim);stroke-opacity:.58;stroke-width:1; }\n.dls-arch .arch-svg .arch-count { font:700 13px var(--dls-mono); }\n.dls-arch .arch-echo {fill:var(--paper);opacity:.45;stroke:var(--rim);stroke-width:1.6;}\n.dls-arch .arch-svg .arch-op {font-size:16px;font-weight:650;}\n.dls-arch .arch-svg .arch-disclosure {font:600 23px var(--dls-mono);}\n.dls-arch .arch-svg .arch-note {fill:var(--dls-ink);font-size:12px;font-weight:500;}\n.dls-arch .arch-svg .arch-variable {fill:var(--dls-ink);font:italic 15px Georgia,serif;}\n.dls-arch .arch-wires .arch-link { stroke-dasharray:6 3; stroke-width:1.9; }\n.dls-arch .arch-attention-title:hover .arch-body {fill:#f1ecff;}\n.dls-arch .arch-link { stroke:var(--wire); fill:none; stroke-width:1.65; stroke-linejoin:round; }\n.dls-arch .arch-link[data-conditional=true] { stroke-dasharray:1 5; stroke-linecap:round; stroke-width:2.2; }\n.dls-arch .arch-head { fill:var(--wire); }\n.dls-arch .arch-link[data-lit=true] { stroke:var(--arch-route); stroke-width:3.8; stroke-linecap:round; }\n.dls-arch .arch-link[data-lit=true][data-possible=true] { stroke-dasharray:10 5; }\n.dls-arch .arch-link[data-lit=true][data-conditional=true] { stroke-dasharray:2 6; }\n.dls-arch .arch-head[data-lit=true] { fill:var(--arch-route); }\n.dls-arch .arch-frame { fill:color-mix(in srgb,var(--paper) 9%,var(--dls-surface)); stroke:var(--rim); stroke-dasharray:5 4; stroke-width:1.7; }\n.dls-arch .arch-svg [role=button] { cursor:pointer; outline:none; }\n.dls-arch .arch-svg [data-arrange] {cursor:grab;}\n.dls-arch .arch-svg[data-dragging=true] [data-arrange] {cursor:grabbing;}\n.dls-root .dls-arch .arch-tools .arch-align {width:auto;max-width:110px;min-height:27px;padding:3px 5px;font-size:12px;}\n.dls-arch .arch-align:disabled {opacity:.65;}\n.dls-arch .arch-tools .arch-multi[aria-pressed=true] {color:var(--dls-brand);background:var(--dls-accent);border-color:var(--dls-brand);}\n.dls-arch .arch-arrangement :is(rect,line) {vector-effect:non-scaling-stroke;fill:none;stroke:var(--dls-brand);stroke-width:1.6;}\n.dls-arch .arch-arrangement line {stroke-width:1.3;stroke-dasharray:6 3;}\n.dls-arch .arch-arrangement[data-conflict=true] rect {stroke:var(--dls-error);stroke-width:2.5;}\n.dls-arch .arch-layout-status {position:absolute;bottom:10px;left:50%;transform:translateX(-50%);pointer-events:none;\n  max-width:94%;padding:4px 10px;font-size:12px;border-radius:6px;background:var(--dls-surface);border:1px solid var(--dls-stroke);}\n.dls-arch .arch-body, .dls-arch .arch-end rect { fill:var(--paper); stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-pick[data-alert=true] .arch-body { stroke:var(--dls-error); stroke-width:3; }\n.dls-arch .arch-pick[data-containing=true] .arch-body { stroke:var(--dls-brand); stroke-width:3; stroke-dasharray:7 3; }\n.dls-arch .arch-svg [role=button]:is(:hover,:focus-visible,[aria-pressed=true]) > rect {\n  stroke:var(--dls-brand); stroke-width:3; filter:drop-shadow(0 2px 4px color-mix(in srgb,var(--dls-brand) 30%,transparent));\n}\n.dls-arch .arch-svg [role=button]:focus-visible > rect { stroke-dasharray:6 3; }\n.dls-arch .arch-svg text { pointer-events:none; fill:#192940; font-size:13px; }\n.dls-arch .arch-svg .arch-title { font-size:17px; font-weight:680; letter-spacing:.05px; }\n.dls-arch .arch-svg .arch-caption { fill:#41526a; font:12px var(--dls-mono); }\n.dls-arch .arch-svg .arch-detail { fill:#31445e; font-size:12px; font-weight:600; }\n.dls-arch .arch-svg .arch-port-title { font-size:12px; font-weight:650; fill:#42536b; }\n.dls-arch .arch-svg .arch-shape { font:600 13px var(--dls-mono); }\n.dls-arch .arch-svg .arch-fn { font:italic 700 20px Georgia,serif; }\n.dls-arch .arch-ports circle { fill:white; stroke:var(--rim); stroke-width:1.5; }\n.dls-arch .arch-ports .arch-arg-pin {fill:var(--rim);stroke:var(--paper);stroke-width:1;}\n.dls-arch .arch-toggle rect { fill:#ffffffc9; stroke:var(--rim); stroke-width:1.2; }\n.dls-arch .arch-toggle path { fill:none; stroke:#192940; stroke-width:2; stroke-linecap:round; }\n/* A semantic fill replaces each category colour. Scope to the immediate\n   header, otherwise a selected container would tint every nested child. */\n.dls-arch [data-flow=linked] { --paper:var(--arch-linked); --rim:#006e83; }\n.dls-arch [data-flow=selected] { --paper:var(--arch-selected); --rim:#a53b00; }\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) > :is(.arch-body,rect:not([class])) {\n  fill:var(--paper); stroke:var(--rim); stroke-width:2.6; filter:none;\n}\n.dls-arch .arch-svg :is(.arch-card[data-flow=selected]>.arch-pick,.arch-end[data-flow=selected],.arch-part[data-flow=selected]) > :is(.arch-body,rect:not([class])) {\n  stroke-width:4; stroke:var(--rim); filter:drop-shadow(0 0 2px var(--arch-selected));\n}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-frame {stroke:var(--paper); stroke-width:3;}\n.dls-arch .arch-svg :is(.arch-card[data-flow]>.arch-pick,.arch-end[data-flow],.arch-part[data-flow],.arch-attention-title[data-flow]) text {fill:var(--arch-active-ink);}\n.dls-arch .arch-svg .arch-card[data-flow] > .arch-pick[data-alert=true] > .arch-body {stroke:var(--dls-error);stroke-width:4;stroke-dasharray:8 3;}\n.dls-arch .arch-svg [data-flow] > .arch-pick:focus-visible > .arch-body,\n.dls-arch .arch-svg [data-flow]:focus-visible > rect {stroke-dasharray:6 3;}\n.dls-arch .arch-swatch::before {content:'';display:inline-block;vertical-align:-1px;width:12px;height:10px;margin-right:5px;border:1px solid var(--rim);border-radius:3px;background:var(--paper);}\n.dls-arch .arch-key { gap:4px 14px; font-size:11px; }\n.dls-arch .arch-key span:last-child { margin-left:auto; }\n.dls-arch .arch-none { position:absolute; inset:0; display:grid; place-content:center; color:var(--dls-muted); pointer-events:none; }\n.dls-arch .arch-formula {\n  position:absolute; top:8px; right:8px; width:min(390px,100% - 16px); max-height:calc(100% - 16px);\n  overflow:auto; overscroll-behavior:contain; border:1px solid var(--dls-stroke); border-radius:12px;\n  background:var(--dls-surface); box-shadow:0 8px 32px #0002;\n}\n.dls-arch .arch-area { container: archviewport / inline-size; }\n@container archviewport (max-width:1150px) {\n  .dls-arch .arch-formula {width:min(330px,100% - 16px);max-height:45%;}\n}\n@container archviewport (max-width:670px) {\n  .dls-arch .arch-formula {width:calc(100% - 16px);top:auto;bottom:8px;max-height:38%;}\n}\n.dls-arch .arch-tools [aria-expanded=true] {color:var(--dls-brand);border-color:var(--dls-brand);background:var(--dls-accent);}\n.dls-arch .arch-break { color:var(--dls-muted); }\n.dls-arch .arch-break rect { fill:var(--dls-surface); stroke:currentColor; }\n.dls-arch .arch-break circle { stroke:currentColor; fill:none; stroke-width:1.6; }\n.dls-arch .arch-svg .arch-break text { fill:var(--dls-ink); }\n.dls-arch .arch-svg .arch-break[aria-disabled=true] { cursor:default; }\n.dls-arch .arch-svg .arch-break[aria-disabled=true][data-set=false][data-hit=false] { opacity:.55; }\n.dls-arch .arch-break:is([data-set=true],[data-hit=true]) { color:var(--dls-error); }\n.dls-arch .arch-break[data-set=true] circle { fill:currentColor; }\n.dls-arch .arch-svg .arch-break[data-set=true]:not([data-hit=true],:hover,:focus-visible) rect { stroke:currentColor; stroke-width:2.5; filter:none; }\n.dls-arch .arch-svg .arch-break[data-hit=true] rect { stroke-width:4; stroke:var(--arch-route); }\n.dls-arch .arch-svg .arch-card[data-pause] > .arch-pick { opacity:1; }\n.dls-arch .arch-svg .arch-card[data-pause] > .arch-pick[role=button] > rect.arch-body,\n.dls-arch .arch-svg .arch-end[data-pause][role=button] > rect:not([class]) {\n  stroke:var(--dls-error); stroke-width:5; filter:drop-shadow(0 0 4px var(--dls-error));\n}\n.dls-arch .arch-ports [data-live] rect { fill:var(--paper); stroke:var(--rim); stroke-dasharray:3 3; }\n.dls-arch .arch-svg .arch-end[data-live=paired][role=button] > rect:not([class]),\n.dls-arch .arch-ports [data-live=paired] > rect { fill:var(--arch-linked); stroke:var(--arch-active-ink); stroke-dasharray:none; }\n.dls-arch .arch-svg .arch-end[data-live=current][role=button] > rect:not([class]),\n.dls-arch .arch-ports [data-live=current] > rect { fill:var(--arch-active-ink); stroke-dasharray:none; }\n.dls-arch .arch-svg :is(.arch-end,.arch-ports g)[data-live=current] > text:is(.arch-port-title,.arch-shape) { fill:var(--arch-selected); font-weight:750; }\n.dls-arch .arch-ports [data-live=current] circle { stroke:var(--arch-active-ink); fill:var(--arch-selected); stroke-width:2; }\n.dls-arch .arch-ports [data-live=paired] circle { stroke:var(--arch-active-ink); fill:var(--arch-linked); }\n.dls-arch .arch-svg .arch-end:is([data-live=pending],[data-live=missing]) > rect { stroke-dasharray:4 3; }\n\n.dls-codeview {\n  display: flex; flex-direction: column; gap: 9px; min-width: 0;\n  color: var(--dls-ink); background: var(--dls-bg);\n}\n.dls-codeview-bar, .dls-codeview-related {\n  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;\n  color: var(--dls-muted); font-size: 12px;\n}\n.dls-codeview-bar code { color: var(--dls-ink); margin-right: auto; overflow-wrap: anywhere; white-space: normal; }\n.dls-codeview-bar small { font: 11px var(--dls-mono); color: var(--dls-success); }\n.dls-codeview-bar label { min-width: 0; }\n.dls-codeview [role=alert] { color: var(--dls-error); overflow-wrap: anywhere; }\n.dls-codeview-related { max-height: 82px; overflow: auto; flex: none; }\n.dls-codeview-editor { flex: 1 0 auto; display: flex; flex-direction: column; gap: 7px; min-width: 0; min-height: 270px; }\n.dls-codeview-editor [role=status] { margin-left: auto; }\n.dls-codeview-viewport {\n  position: relative; display: flex; align-items: flex-start; flex: 1 1 0; height: 0; min-height: 140px;\n  overflow: auto; overscroll-behavior: contain; border-radius: 8px; border: 1px solid var(--dls-stroke);\n  --dls-code-height: 23px; --dls-code-surface: #121923;\n  --dls-code-target: color-mix(in srgb, var(--dls-brand) 19%, #1d2b40);\n  background: var(--dls-code-surface); color: #dce5f0; direction: ltr;\n  font: 13px/var(--dls-code-height) var(--dls-mono); font-variant-ligatures: none;\n}\n.dls-codeview-gutter {\n  position: sticky; left: 0; z-index: 1; flex: none; min-width: 5ch; padding-block: 8px;\n  background: #17212e; border-right: 1px solid #304156; user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button {\n  display: block; width: 100%; text-align: right; padding: 0 10px; min-height: 0;\n  height: var(--dls-code-height); white-space: nowrap; font: inherit; border: 0; border-radius: 0;\n  color: #97abc2; background: transparent; user-select: none; -webkit-user-select: none;\n}\n.dls-codeview .dls-codeview-gutter button[data-target=true], .dls-codeview-text [data-target=true] { background: var(--dls-code-target); color: #fff; }\n.dls-codeview .dls-codeview-gutter button[data-target=true] { box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview .dls-codeview-gutter button:hover:enabled,\n.dls-codeview .dls-codeview-gutter button[aria-pressed=true] { color: #fff; background: #31577d; }\n.dls-codeview-text { flex: none; width: max-content; min-width: calc(100% - 5ch); padding-block: 8px; }\n.dls-codeview-text, .dls-codeview-text * {\n  -webkit-user-select: text !important; user-select: text !important; cursor: text;\n  white-space: pre; tab-size: 4;\n}\n.dls-codeview-text [data-line] { height: var(--dls-code-height); padding-inline: 14px 28px; }\n.dls-codeview-text [data-selected=true] { background: #203d5c; box-shadow: inset 3px 0 #72bcff; }\n.dls-codeview-text ::selection { color: #fff; background: #315d90; }\n.dls-codeview-text [data-token=keyword] { color: #d4a6ff; font-weight: 600; }\n.dls-codeview-text [data-token=comment] { color: #91a6b7; font-style: italic; }\n.dls-codeview-text [data-token=string] { color: #a9daa0; }\n.dls-codeview-text [data-token=definition] { color: #83ccff; font-weight: 600; }\n.dls-codeview-text [data-token=call] { color: #94c8ff; }\n.dls-codeview-text [data-token=decorator], .dls-codeview-text [data-token=builtin] { color: #ffd68f; }\n.dls-codeview-text [data-token=constant], .dls-codeview-text [data-token=number] { color: #ffb792; }\n.dls-codeview-text [data-token=receiver] { color: #f699bc; }\n.dls-codeview-text [data-token=type], .dls-codeview-text [data-token=operator] { color: #84dcd5; }\n.dls-codeview-text [data-symbol]:hover { text-decoration: underline dotted; text-underline-offset: 3px; }\n.dls-codeview-text [data-match] { background: #514629; outline: 1px solid #bb9747; border-radius: 2px; }\n.dls-codeview-text [data-focus] { color: #111924; background: #ffdb87; outline: 2px solid #ffdb87; border-radius: 2px; }\n.dls-codeview-results {\n  flex: none; min-width: 0; padding: 6px; border: 1px solid var(--dls-stroke); border-radius: 8px;\n  overflow-wrap: anywhere;\n}\n.dls-codeview-results .dls-codeview-bar strong { margin: 0 auto 0 0; color: var(--dls-ink); }\n.dls-codeview-list { max-height: clamp(78px, 20vh, 180px); overflow: auto; overscroll-behavior: contain; }\n.dls-codeview .dls-codeview-list button {\n  display: block; text-align: left; width: 100%; white-space: normal; overflow-wrap: anywhere;\n  font: 12px/1.5 var(--dls-mono); margin-top: 3px;\n}\n.dls-codeview .dls-codeview-list button[data-role=definition] { border-inline-start: 3px solid var(--dls-brand); }\n.dls-codeview .dls-codeview-list button[data-role=same] { color: var(--dls-muted); }\n\n.dls-ws-home {\n  --ws-base:var(--dsw-alias-bg-base,Canvas);\n  --ws-panel:var(--dsw-alias-bg-layer-1,Canvas);\n  --ws-fill:var(--dsw-alias-bg-layer-2,ButtonFace);\n  --ws-ink:var(--dsw-alias-label-primary,CanvasText);\n  --ws-muted:var(--dsw-alias-label-secondary,GrayText);\n  --ws-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --ws-stroke:var(--dsw-alias-border-l2,ButtonBorder);\n  --ws-brand:var(--dsw-alias-brand-primary,LinkText);\n  --ws-wash:color-mix(in srgb,var(--ws-brand) 8%,var(--ws-panel));\n  container:dls-ws / inline-size;\n  flex:1;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;\n  font-size:14px;line-height:1.6;color:var(--ws-ink);background:var(--ws-base);\n}\n.dls-ws-home * {box-sizing:border-box;min-width:0}\n.dls-ws-content {max-width:1040px;margin:auto;padding:clamp(16px,4.5cqi,54px);display:grid;gap:20px}\n.dls-ws-home :is(h1,h2,p) {margin:0}\n.dls-ws-home h1 {font-size:clamp(23px,3.5cqi,31px);line-height:1.3;font-weight:650;letter-spacing:.02em}\n.dls-ws-home h2 {font-size:17px;font-weight:600}\n.dls-ws-home p {color:var(--ws-muted);line-height:1.8;font-size:14px}\n.dls-ws-home small,.dls-ws-home code {font-size:12px;color:var(--ws-muted)}\n.dls-ws-home code {font-family:ui-monospace,'Cascadia Code',Consolas,monospace;display:block;overflow-wrap:anywhere;user-select:text}\n.dls-ws-home svg {flex:none;color:var(--ws-brand)}\n.dls-ws-line,.dls-ws-heading,.dls-ws-actions,.dls-ws-options,.dls-ws-status {display:flex;align-items:center;gap:12px;flex-wrap:wrap}\n.dls-ws-line {justify-content:space-between}\n.dls-ws-heading {font-size:16px;font-weight:600;gap:9px}\n.dls-ws-card {background:var(--ws-panel);border:1px solid var(--ws-edge);border-radius:16px;box-shadow:0 4px 16px color-mix(in srgb,var(--ws-ink) 4%,transparent);overflow:hidden}\n.dls-ws-hero,.dls-ws-form {display:grid;gap:14px;padding:clamp(18px,4cqi,40px)}\n.dls-ws-hero {background:radial-gradient(ellipse at 100% 0%,color-mix(in srgb,var(--ws-brand) 13%,transparent),transparent 68%),var(--ws-panel)}\n.dls-ws-hero p {max-width:54em;text-wrap:pretty}\n.dls-ws-actions {margin-top:6px}\n.dls-ws-home :is(button,input,select) {font:inherit;line-height:1.5;color:inherit;border-radius:9px;border:1px solid var(--ws-stroke);background:var(--ws-panel);padding:8px 12px;max-width:100%}\n.dls-ws-home :is(button,select) {cursor:pointer}\n.dls-ws-home :is(button,input,select):disabled {cursor:default;opacity:.55}\n.dls-ws-home :is(button,input,select):focus-visible {outline:2px solid var(--ws-brand);outline-offset:-2px}\n.dls-ws-home button {display:flex;align-items:center;gap:8px;justify-content:center}\n.dls-ws-home button:hover:enabled {background:var(--ws-wash);border-color:var(--ws-brand)}\n.dls-ws-home .dls-ws-primary {color:var(--ws-base);border-color:var(--ws-ink);background:var(--ws-ink);padding-inline:18px;font-weight:600}\n.dls-ws-home .dls-ws-primary svg {color:inherit}\n.dls-ws-home .dls-ws-primary:hover:enabled {background:color-mix(in srgb,var(--ws-ink) 88%,var(--ws-base));color:var(--ws-base)}\n.dls-ws-home .dls-ws-quiet {font-size:13px;color:var(--ws-brand);border-color:transparent;padding:5px 7px;background:transparent}\n.dls-ws-home .dls-ws-link {flex:1;text-align:left;gap:14px;padding:12px;border:0;background:transparent}\n.dls-ws-link span {flex:1;display:grid;gap:3px}\n.dls-ws-link :is(strong,code) {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}\n.dls-ws-home .dls-ws-current {margin-top:10px;border:1px solid var(--ws-edge);background:var(--ws-base);padding:14px 16px}\n.dls-ws-current small {color:var(--ws-brand);flex:none;font-weight:600}\n.dls-ws-search {position:relative;width:min(100%,310px)}\n.dls-ws-search svg {position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--ws-muted)}\n.dls-ws-search input {width:100%;padding-left:36px;font-size:13px}\n.dls-ws-row {display:flex;align-items:center;gap:12px;padding:7px 14px 7px 7px}\n.dls-ws-row + .dls-ws-row {border-top:1px solid var(--ws-edge)}\n.dls-ws-options {max-width:45%;flex-wrap:nowrap;gap:5px}\n.dls-ws-options select {max-width:230px;font-size:12px;padding:6px;background:var(--ws-base);text-overflow:ellipsis}\n.dls-ws-options button {flex:none}\n.dls-ws-empty {text-align:center;padding:38px 16px}\n.dls-ws-form label {font-weight:600;display:grid;gap:7px}\n.dls-ws-form input {font-weight:400;width:100%}\n.dls-ws-preview {display:grid;gap:9px;background:var(--ws-wash);padding:18px;border-radius:12px}\n.dls-ws-preview code {font-size:14px;color:var(--ws-ink)}\n.dls-ws-status {font-size:13px;color:var(--ws-muted)}\n.dls-ws-status progress {accent-color:var(--ws-brand);width:110px;height:6px}\n.dls-ws-error,.dls-ws-form [role=alert] {color:var(--dsw-alias-state-error-primary,MarkText);overflow-wrap:anywhere;user-select:text}\n@container dls-ws (max-width:640px) {\n  .dls-ws-content {gap:14px}\n  .dls-ws-row {display:grid;gap:0;padding:6px}\n  .dls-ws-options {padding:0 10px 8px 10px;max-width:100%;justify-content:space-between}\n  .dls-ws-options select {flex:1}\n  .dls-ws-home .dls-ws-current {flex-wrap:wrap;gap:6px}\n  .dls-ws-current small {width:100%}\n  .dls-ws-current code {white-space:normal}\n}\n@container dls-ws (max-width:450px) {\n  .dls-ws-search,.dls-ws-actions button {width:100%}\n  .dls-ws-hero,.dls-ws-form {gap:10px}\n  .dls-ws-line {gap:8px}\n}\n\n.dls-current-project:not([hidden]) {display:flex;flex:1;min-height:0;min-width:0;overflow:hidden;}\n.dls-project-models {display:flex;flex:1 0 380px;flex-direction:column;min-width:0;min-height:0;}\n.dls-project-options,.dls-static-status {display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;}\n.dls-project-options,.dls-static-status {padding:10px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-project-options {position:relative;gap:5px 8px;padding:5px 10px;}\n.dls-project-options select {flex:1 1 200px;max-width:740px;font-family:var(--dls-mono);text-overflow:ellipsis;}\n.dls-project-options label {flex:1;}\n.dls-project-options small {margin-right:auto;}\n.dls-static-status {border-top:1px solid var(--dls-line);color:var(--dls-muted);gap:6px 16px;}\n.dls-static-status span:first-child {color:var(--dls-ink);font-weight:600;}\n.dls-static-status span:last-child {margin-left:auto;}\n.dls-position {text-overflow:ellipsis;overflow:hidden;white-space:nowrap;max-width:42%;direction:rtl;}\n.dls-scan-warnings {flex:none;color:var(--dls-muted);font-size:12px;}\n.dls-scan-warnings summary {cursor:pointer;padding:5px;}\n.dls-scan-warnings>div {position:absolute;top:100%;right:6px;z-index:6;max-height:12em;overflow:auto;width:min(490px,98%);padding:8px 12px;background:var(--dls-surface);border:1px solid var(--dls-stroke);border-radius:8px;}\n.dls-scan-warnings p {line-height:1.8;}\n.dls-scan-result {margin:auto;display:flex;flex-direction:column;align-items:center;gap:14px;max-width:min(500px,94%);padding:18px;text-align:center;}\n.dls-scan-result strong {font-size:17px;}\n.dls-scan-result progress {flex:none;width:130px;}\n.dls-analysis-settings {flex:none;min-height:0;max-height:36%;overflow:auto;overscroll-behavior:contain;padding:4px 14px 12px;font-size:12px;background:var(--dls-surface);border-bottom:1px solid var(--dls-stroke);}\n.dls-analysis-settings .dls-project-options {padding:8px 0;}\n.dls-diagram-export {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;}\n.dls-diagram-export code {white-space:normal;overflow-wrap:anywhere;user-select:text;}\n.dls-diagram-export [role=alert] {color:var(--dls-error);}\n.dls-project-options>.dls-diagram-export {margin:0;max-width:100%;}\n.dls-project-options>.dls-diagram-export>button:first-child {color:var(--dls-brand);background:var(--dls-accent);}\n.dls-drawing-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 14px;font-size:12px;color:var(--dls-ink);background:var(--dls-accent);}\n.dls-measured {display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;padding:6px 14px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-measured .dls-diagram-export {margin:0;}\n.dls-measured>code {overflow-wrap:anywhere;}\n.dls-analysis-settings p {margin:8px 0 0;color:var(--dls-muted);}\n.dls-analysis-settings p code {user-select:text;color:var(--dls-ink);}\n.dls-project-nav {background:var(--dls-surface);display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 14px;border-bottom:1px solid var(--dls-line);}\n.dls-project-nav .dls-divider {height:20px;border-left:1px solid var(--dls-stroke);margin-inline:4px;}\n.dls-project-nav button {font-size:12px;}\n.dls-project-nav button:not([aria-pressed=true]) {border-color:transparent;}\n.dls-desktop .dls-project-created {padding:10px 14px;background:var(--dls-accent);line-height:1.65;font-size:12px;}\n.dls-project-created button {margin-inline:6px;}\n\n.dls-method-home {\n  flex:1 1 0;display:flex;flex-direction:column;gap:14px;min-height:0;overflow:auto;\n  padding:clamp(14px,4cqw,46px) max(16px,calc((100% - 760px) / 2));\n  background:radial-gradient(color-mix(in srgb,var(--dls-ink) 9%,transparent) .8px,transparent 1px) 0 0/19px 19px,var(--dls-bg);\n}\n.dls-method-picker {margin-block-start:auto;}\n.dls-method-picker>small {color:var(--dls-brand);font-weight:650;letter-spacing:.09em;}\n.dls-method-picker h2 {margin-block:5px;font-size:clamp(21px,3.2cqw,27px);font-weight:650;line-height:1.4;}\n.dls-method-picker p,.dls-method-footer {color:var(--dls-muted);}\n.dls-method-picker p code {color:var(--dls-ink);}\n.dls-method-options {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-block:24px 14px;}\n.dls-root button.dls-method {\n  display:grid;grid-template-rows:auto auto 1fr auto;gap:9px;align-items:start;min-height:212px;\n  border:1px solid var(--dls-stroke);border-radius:16px;padding:clamp(16px,2.5cqw,24px);\n  text-align:left;background:var(--dls-surface);line-height:1.65;\n}\n.dls-method svg {padding:4px;color:var(--dls-brand);border-radius:10px;background:var(--dls-accent);}\n.dls-method:last-child svg {color:var(--dls-success);background:color-mix(in srgb,var(--dls-success) 12%,transparent);}\n.dls-method strong {font-size:18px;font-weight:650;}\n.dls-method span {color:var(--dls-muted);}\n.dls-method em {margin-top:9px;color:var(--dls-brand);font-weight:600;font-style:normal;}\n.dls-root button.dls-method:is(:hover:enabled,:focus-visible) {border-color:var(--dls-brand);background:color-mix(in srgb,var(--dls-brand) 5%,var(--dls-surface));}\n.dls-method-footer,.dls-ai-wait,.dls-draft-alert,.dls-result-line {\n  display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;font-size:12px;line-height:1.65;\n}\n.dls-method-footer>span,.dls-ai-wait>span,.dls-draft-alert>span {flex:1 1 240px;}\n.dls-method-home>.dls-prepare-run {flex:none;margin-bottom:auto;overflow:hidden;border:1px solid var(--dls-line);border-radius:12px;background:var(--dls-surface);}\n.dls-method-home .dls-forward {border:0;max-height:none;}\n.dls-method-home .dls-forward-body {max-height:none;overflow:visible;}\n.dls-method-home.dls-ai-prepare {background:var(--dls-bg);padding:clamp(14px,4cqw,36px) max(12px,calc((100% - 810px)/2));gap:18px;}\n.dls-ai-prepare .dls-method-picker {margin:0;}\n.dls-ai-prepare .dls-method-picker h2 {font-size:23px;letter-spacing:.015em;}\n.dls-ai-prepare .dls-method-picker p {margin:0;line-height:1.65;}\n.dls-ai-prepare>.dls-prepare-run {overflow:visible;background:none;border:0;}\n.dls-ai-prepare .dls-forward {background:none;font-size:13px;}\n.dls-ai-prepare .dls-forward-body {max-height:none;overflow:visible;padding:0;}\n.dls-ai-prepare [data-problem=true]:is(div) {border-inline-start:2px solid var(--dls-error);padding-inline-start:6px;}\n.dls-root .dls-ai-prepare input[data-problem=true] {border-color:var(--dls-error);}\n.dls-analysis-flow,.dls-analysis-flow>.dls-prepare-run:not([hidden]) {display:contents;}\n.dls-model-content,.dls-debug-workspace .dls-forward.dls-docked {display:contents;}\n.dls-debug-workspace {display:grid;flex:1;min-width:0;min-height:0;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto minmax(0,1fr);}\n.dls-debug-workspace .dls-stepbar {grid-column:1/-1;grid-row:1;}\n.dls-debug-workspace>.dls-result-view {grid-column:1;grid-row:2;}\n.dls-debug-workspace .dls-bar,.dls-debug-workspace .dls-static-status {padding:4px 10px;}\n.dls-debug-workspace .dls-bar button {min-height:26px;padding:2px 8px;font-size:12px;}\n.dls-debug-workspace .dls-static-status {font-size:11px;}\n.dls-result-view {display:flex;min-width:0;min-height:0;flex:1;}\n.dls-stepbar {display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;flex:none;padding:6px 10px;\n  background:var(--dls-surface);border-bottom:1px solid var(--dls-line);font-size:12px;}\n.dls-stepbar:focus-visible {outline:2px solid var(--dls-brand);outline-offset:-2px;}\n.dls-root .dls-stepbar button {display:inline-flex;align-items:center;gap:6px;padding:3px 9px;min-height:28px;white-space:nowrap;}\n.dls-stepbar button[data-action=continue]:enabled {color:var(--dls-success);font-weight:600;}\n.dls-stepbar button[data-action=stop]:enabled {color:var(--dls-error);}\n.dls-stepbar button.dls-primary::before,.dls-stepbar button[data-action=continue]::before {content:'';border:5px solid transparent;border-left:8px solid currentColor;border-right:0;}\n.dls-stepbar button[data-action=stop]::before {content:'';background:currentColor;width:9px;height:9px;border-radius:2px;}\n.dls-stepbar kbd {font:11px var(--dls-mono);color:var(--dls-muted);}\n.dls-stepbar [role=status],.dls-stepbar [role=alert] {flex:1 1 180px;min-width:0;margin-inline-start:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--dls-muted);}\n.dls-stepbar [role=alert] {color:var(--dls-error);white-space:normal;max-height:3.2em;overflow:auto;}\n.dls-stepbar [data-paused=true] {flex-basis:300px;color:var(--dls-ink);font:600 12px/1.6 var(--dls-mono);user-select:text;white-space:normal;overflow-wrap:anywhere;max-height:3.2em;overflow:auto;}\n.dls-stepbar button[aria-expanded=true] {color:var(--dls-brand);background:var(--dls-accent);border-color:var(--dls-brand);}\n@container studio (max-width:900px){.dls-stepbar kbd {display:none;}.dls-stepbar [role=status] {margin-inline-start:0;}}\n@container studio (max-width:600px){.dls-root .dls-stepbar button {padding:2px 6px;gap:3px;}.dls-stepbar {gap:3px;padding:4px 6px;}}\n.dls-ai-wait,.dls-draft-alert,.dls-result-line {padding:8px 14px;background:var(--dls-accent);border-bottom:1px solid var(--dls-line);}\n.dls-method-home .dls-draft-alert {border:1px solid var(--dls-stroke);border-radius:10px;background:var(--dls-surface);}\n.dls-draft-alert [role=alert],.dls-result-line [role=alert] {color:var(--dls-error);overflow-wrap:anywhere;}\n.dls-result-line {max-height:24%;overflow:auto;flex:none;background:var(--dls-surface);}\n.dls-result-line .dls-sample-shapes {flex:1 1 190px;overflow-wrap:anywhere;}\n.dls-result-line details[open] {flex-basis:100%;}\n.dls-result-line details p {padding-block:4px;color:var(--dls-muted);}\n@container studio (max-width:560px){\n  .dls-method-options {grid-template-columns:minmax(0,1fr);margin-block:16px 10px;gap:10px;}\n  .dls-root button.dls-method {min-height:auto;grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto auto auto;gap:4px 13px;}\n  .dls-method svg {grid-row:1/4;}\n  .dls-method em {margin-top:0;}\n}\n\n/* The run decision stays outside the scrollable editor and uses the same\n   status language in AI setup, the ordinary drawer and breakpoint debugging. */\n.dls-forward-decision {\n  --dls-signal:var(--dls-brand);\n  display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px;min-width:0;\n  background:color-mix(in srgb,var(--dls-signal) 7%,var(--dls-surface));\n  border-block:1px solid color-mix(in srgb,var(--dls-signal) 20%,var(--dls-line));padding:12px 14px;\n}\n.dls-forward-decision:is([data-state=ready],[data-state=armed]) {--dls-signal:var(--dls-success);}\n.dls-forward-decision:is([data-state=error],[data-state=permission],[data-state=readonly],[data-state=blocked],[data-state=expired]) {--dls-signal:var(--dls-error);}\n.dls-forward-decision .dls-forward-feedback {display:grid;flex:1 1 220px;min-width:0;gap:3px;color:var(--dls-ink);}\n.dls-forward-feedback strong {font-size:14px;color:var(--dls-signal);font-weight:650;display:flex;align-items:center;gap:8px;}\n.dls-forward-feedback strong::before {content:'';display:block;width:8px;height:8px;border-radius:50%;background:currentColor;flex:none;}\n.dls-forward-feedback span {line-height:1.6;overflow-wrap:anywhere;}\n.dls-forward-decision .dls-forward-actions {margin:0;gap:8px;}\n.dls-root .dls-forward-decision button,.dls-root .dls-review-dialog footer button {font-size:13px;min-height:35px;padding:6px 13px;}\n.dls-root :is(.dls-forward-decision,.dls-review-dialog) button.dls-primary {color:var(--dls-brand);border-color:var(--dls-brand);background:var(--dls-accent);font-weight:650;}\n.dls-root :is(.dls-forward-decision,.dls-review-dialog) button.dls-primary:enabled:hover {background:color-mix(in srgb,var(--dls-brand) 19%,var(--dls-surface));}\n.dls-forward .dls-run-group {margin-block:12px;padding:6px 0 3px;min-inline-size:0;}\n.dls-forward .dls-run-group legend {font-weight:650;font-size:14px;line-height:1.6;color:var(--dls-ink);}\n.dls-run-group legend small {font-weight:400;margin-inline-start:8px;}\n.dls-run-group summary {color:var(--dls-muted);padding:4px 0;font-size:12px;}\n.dls-run-group summary:hover {color:var(--dls-brand);}\n.dls-forward .dls-run-fold {padding:6px 0;border-top:1px solid var(--dls-line);}\n.dls-forward .dls-run-fold>summary {font-size:13px;color:var(--dls-ink);font-weight:600;}\n.dls-run-fold small {font-weight:400;overflow-wrap:anywhere;}\n.dls-forward .dls-run-group .dls-forward-port {padding-block:8px 6px;margin-block:0;}\n.dls-forward .dls-port-heading strong {font:600 13px var(--dls-mono);color:var(--dls-ink);overflow-wrap:anywhere;}\n.dls-forward .dls-port-heading code {font-size:12px;color:var(--dls-muted);}\n.dls-forward .dls-port-fields label {font-size:12px;color:var(--dls-muted);}\n.dls-root .dls-forward .dls-port-fields label :is(input,select) {color:var(--dls-ink);min-width:0;max-width:100%;}\n.dls-port-explanation {color:var(--dls-muted);font-size:12px;}\n.dls-port-explanation p {line-height:1.65;}\n.dls-ai-prepare .dls-forward-decision {border:1px solid color-mix(in srgb,var(--dls-signal) 28%,var(--dls-line));border-radius:13px;padding:16px 18px;}\n.dls-ai-prepare .dls-forward .dls-run-group {position:relative;border:1px solid var(--dls-line);padding:48px 18px 12px;background:var(--dls-surface);border-radius:13px;margin-top:16px;}\n.dls-ai-prepare .dls-run-group legend {position:absolute;inset:15px 18px auto;line-height:1.5;display:flex;align-items:baseline;justify-content:space-between;gap:8px;}\n.dls-ai-prepare .dls-run-group .dls-python {gap:8px;}\n.dls-ai-prepare .dls-forward-body>small {display:block;padding-bottom:10px;}\n.dls-debug-drawer .dls-forward-decision {padding:10px 12px;max-height:42%;overflow:auto;flex:none;}\n.dls-debug-drawer .dls-forward-decision .dls-forward-actions {width:100%;justify-content:flex-end;}\n@container studio (min-width:670px){\n  .dls-ai-prepare .dls-run-group .dls-forward-port {display:grid;grid-template-columns:minmax(110px,21%) minmax(0,1fr);column-gap:12px;align-items:start;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-heading {display:grid;gap:3px;margin:7px 0;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-fields {display:flex;align-items:end;column-gap:12px;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-fields label {display:grid;gap:4px;flex:1 1 90px;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-fields label:last-child {flex:1.4 1 130px;}\n  .dls-ai-prepare .dls-forward-port>.dls-port-fields label:has(.dls-forward-shape) {flex:2 1 146px;}\n  .dls-ai-prepare .dls-forward-port>:is(button,small,details) {grid-column:2;justify-self:start;}\n}\n@container studio (max-width:669px){\n  .dls-ai-prepare .dls-forward .dls-run-group {padding:13px 12px 10px;}\n  .dls-ai-prepare .dls-run-group legend {position:static;display:block;padding-top:10px;}\n  .dls-ai-prepare .dls-run-group legend small {display:block;margin:0;}\n  .dls-ai-prepare .dls-forward-decision {padding:13px;}\n  .dls-ai-prepare .dls-forward-actions {flex:1 1 100%;justify-content:flex-end;}\n  .dls-ai-prepare .dls-port-fields label {flex:1 1 130px;}\n  .dls-ai-prepare .dls-port-fields label:has(.dls-forward-shape) {flex-basis:100%;}\n}\n/* Native dialog handles focus containment and Escape even in a narrow dock. */\n.dls-root .dls-review-dialog {\n  color:var(--dls-ink);background:var(--dls-surface);border:1px solid var(--dls-stroke);border-radius:16px;\n  width:min(540px,calc(100vw - 28px));max-width:none;max-height:calc(100dvh - 32px);padding:0;\n  margin:auto;overflow:hidden;font-size:13px;line-height:1.65;box-shadow:0 22px 72px color-mix(in srgb,var(--dls-ink) 14%,transparent);\n}\n.dls-root .dls-review-dialog[open] {display:flex;flex-direction:column;}\n.dls-review-dialog::backdrop {background:color-mix(in srgb,var(--dsw-alias-bg-base,Canvas) 60%,transparent);backdrop-filter:blur(3px);}\n.dls-review-dialog header,.dls-review-dialog footer {display:flex;align-items:center;gap:8px;padding:16px 20px;flex:none;}\n.dls-review-dialog header {justify-content:space-between;align-items:flex-start;border-bottom:1px solid var(--dls-line);}\n.dls-review-dialog header small {color:var(--dls-brand);font-weight:650;}\n.dls-review-dialog h2 {margin:1px 0 0;font-size:19px;line-height:1.45;font-weight:650;}\n.dls-root .dls-review-dialog header button {background:none;border:0;font-size:20px;line-height:1;padding:3px 8px;}\n.dls-review-scroll {overflow:auto;overscroll-behavior:contain;padding:14px 20px;min-height:0;}\n.dls-review-scroll dl {display:grid;gap:6px;margin:10px 0 14px;}\n.dls-review-scroll dl>div {display:grid;grid-template-columns:5em minmax(0,1fr);gap:10px;}\n.dls-review-scroll dt {color:var(--dls-muted);}\n.dls-review-scroll dd {margin:0;overflow-wrap:anywhere;user-select:text;}\n.dls-review-scroll .dls-review-warning {border-radius:9px;border-inline-start:3px solid var(--dls-error);background:color-mix(in srgb,var(--dls-error) 6%,var(--dls-surface));padding:10px 13px;margin:12px 0;}\n.dls-review-warning p:last-child {margin-bottom:0;}\n.dls-review-scroll .dls-review-warning[data-partial=false] {border-color:var(--dls-brand);background:var(--dls-accent);}\n.dls-review-inputs {display:grid;gap:4px;padding:10px 12px;margin:8px 0 12px;background:var(--dls-fill);border-radius:9px;font-size:12px;user-select:text;}\n.dls-review-scroll details {color:var(--dls-muted);font-size:12px;}\n.dls-review-scroll details pre {white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;color:var(--dls-ink);font:12px/1.7 var(--dls-mono);}\n.dls-review-dialog footer {padding-block:13px;justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--dls-line);}\n@media (max-width:520px){.dls-review-dialog footer {padding:12px;}.dls-review-dialog footer button {flex:1 1 auto;}.dls-review-scroll {padding-inline:14px;}}\n@media (max-height:460px){.dls-review-dialog header,.dls-review-dialog footer {padding-block:7px;}.dls-review-dialog header small {display:none;}}\n\n.dls-forward {flex:none;min-width:0;max-height:52%;display:flex;flex-direction:column;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}\n.dls-forward-head {display:flex;align-items:center;gap:4px 10px;flex-wrap:wrap;padding-right:10px;overflow:auto;flex:none;max-height:12em;}\n.dls-forward-hint {padding:0 14px 6px;}\n.dls-root .dls-forward-line {flex:1 1 300px;min-width:0;display:flex;align-items:center;gap:12px;text-align:left;border:0;border-radius:0;padding:7px 14px;}\n.dls-forward-line strong,.dls-forward-line span:last-child {flex:none;color:var(--dls-brand);}\n.dls-forward code,.dls-forward pre,.dls-forward input {font-family:var(--dls-mono);}\n.dls-forward-summary {min-width:0;flex:1;display:flex;flex-wrap:wrap;gap:2px 14px;white-space:normal;max-height:7em;overflow:auto;overscroll-behavior:contain;}\n.dls-forward-summary code {min-width:0;overflow-wrap:anywhere;white-space:normal;font-size:12px;}\n.dls-forward-line[aria-expanded=true] .dls-forward-summary {max-height:3.4em;}\n@container studio (max-width: 560px) {\n  .dls-forward-head {justify-content:flex-end;gap:0;}\n  .dls-root .dls-forward-line {flex-wrap:wrap;justify-content:space-between;gap:4px 8px;padding:5px 10px;}\n  .dls-forward-summary {order:1;flex-basis:100%;max-height:8.5em;}\n  .dls-forward-line[aria-expanded=true] .dls-forward-summary {display:none;}\n}\n.dls-forward-body {overflow:auto;overscroll-behavior:contain;padding:0 14px 10px;}\n.dls-inline-forward {display:contents;}\n.dls-forward small {font-size:12px;color:var(--dls-muted);}\n.dls-forward fieldset {padding:0;min-width:0;margin:0;border:0;}\n.dls-forward-port {border-top:1px solid var(--dls-line);margin:6px 0;padding-top:2px;}\n.dls-forward-port>div,.dls-forward fieldset>div:not(.dls-forward-port),.dls-forward-actions,.dls-forward label {display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;margin:5px 0;}\n.dls-forward label {margin:0;gap:6px;min-width:0;}\n.dls-forward label:has(input:not([type=checkbox])) {flex:1 1 210px;}\n.dls-root .dls-forward label :is(input:not([type=checkbox]),select) {flex:1;min-width:7em;width:auto;padding:3px 6px;}\n.dls-python {display:flex;flex:1 1 100%;min-width:0;align-items:center;flex-wrap:wrap;gap:6px;}\n.dls-python label {flex:1 1 330px;max-width:100%;}\n.dls-root .dls-python label select {min-width:10em;max-width:100%;text-overflow:ellipsis;}\n.dls-root .dls-python .dls-forward-path {flex:2 1 270px;width:0;min-width:0;padding:3px 6px;}\n.dls-python small {max-width:100%;}\n.dls-root .dls-forward input[type=checkbox] {width:16px;min-height:16px;margin:0;}\n.dls-forward p {margin:5px 0;}\n.dls-forward [role=alert],.dls-forward .dls-field-error {color:var(--dls-error);}\n.dls-forward-actions progress {max-width:110px;}\n.dls-forward-setup {display:grid;gap:3px;margin-block:6px;padding:6px 10px;border-inline-start:3px solid var(--dls-brand);background:var(--dls-fill);}\n.dls-debug-drawer {grid-row:2;grid-column:2;display:flex;flex-direction:column;width:clamp(340px,34cqw,460px);min-width:0;min-height:0;\n  background:var(--dls-surface);color:var(--dls-ink);border-left:1px solid var(--dls-stroke);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}\n.dls-drawer-title {display:flex;flex:none;align-items:center;justify-content:space-between;padding:6px 12px;border-bottom:1px solid var(--dls-line);}\n.dls-drawer-title strong {font-size:13px;}\n.dls-debug-drawer .dls-forward-body {min-height:0;flex:1;scroll-padding-top:10px;}\n.dls-debug-drawer .dls-forward-setup {display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;}\n.dls-debug-drawer .dls-forward-setup [role=alert] {flex-basis:100%;}\n.dls-debug-drawer .dls-python label {flex-basis:230px;}\n.dls-debug-drawer .dls-python .dls-forward-path {flex-basis:100%;}\n.dls-debug-drawer [data-problem=true]:is(div) {border-left:2px solid var(--dls-error);padding-left:6px;}\n.dls-root .dls-debug-drawer input[data-problem=true] {border-color:var(--dls-error);}\n.dls-debug-drawer .dls-forward-port details {font-size:12px;color:var(--dls-muted);}\n.dls-forward-debug,.dls-breakpoints {min-height:0;overflow:auto;overscroll-behavior:contain;padding:10px 12px;}\n.dls-breakpoints {display:flex;flex-direction:column;gap:10px;}\n.dls-breakpoints button {margin-right:4px;}\n.dls-breakpoints button[aria-pressed=true] {border-color:var(--dls-error);color:var(--dls-error);}\n.dls-root .dls-breakpoints input[type=number] {width:74px;}\n.dls-breakpoints .dls-forward-points {display:grid;gap:8px;}\n.dls-breakpoints .dls-forward-points>div {border-top:1px solid var(--dls-line);padding-top:8px;}\n.dls-breakpoints .dls-forward-points code {flex-basis:100%;}\n@container studio (max-width:780px) {\n  .dls-debug-drawer {grid-column:1;justify-self:end;width:min(390px,100%);z-index:4;box-shadow:-6px 0 16px color-mix(in srgb,var(--dls-ink) 8%,transparent);}\n}\n.dls-forward-controls,.dls-forward-points,.dls-forward-points>div,.dls-forward-tensors {display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;min-width:0;}\n.dls-forward-controls {flex:none;padding:5px 12px;border-bottom:1px solid var(--dls-line);}\n.dls-forward-controls strong,.dls-forward-points strong {color:var(--dls-brand);}\n.dls-forward-controls progress {width:4em;}\n.dls-root :is(.dls-forward-controls,.dls-forward-points) button {min-height:26px;padding:2px 8px;}\n.dls-forward-debug-body {min-height:4em;overflow:auto;overscroll-behavior:contain;padding:4px 12px;}\n.dls-forward-debug-body details details {margin-inline-start:12px;}\n.dls-forward-points>div,.dls-forward-tensors code {padding:2px 6px;background:var(--dls-fill);border-radius:4px;}\n.dls-forward-points code,.dls-forward-tensors code {white-space:pre-wrap;user-select:text;overflow-wrap:anywhere;min-width:0;}\n.dls-forward-tensors {margin-block:3px;}\n\n/* dls-experiment-start */\n.dls-exp-page {display:flex;flex:1;height:100%;min-width:0;min-height:0;overflow:hidden;}\n.dls-experiments {\n  --exp-bg:var(--dsw-alias-bg-base,Canvas);\n  --exp-surface:var(--dsw-alias-bg-layer-1,Canvas);\n  --exp-edge:var(--dsw-alias-border-l1,ButtonBorder);\n  --exp-muted:var(--dsw-alias-label-secondary,GrayText);\n  --exp-brand:var(--dsw-alias-brand-primary,LinkText);\n  --exp-wash:color-mix(in srgb,var(--exp-brand) 7%,var(--exp-surface));\n  flex:1;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;\n  background:var(--exp-bg);color:var(--dsw-alias-label-primary,CanvasText);\n  padding:0 12px 16px;font-size:13px;line-height:1.6;overflow-wrap:anywhere;\n}\n.dls-experiments * {box-sizing:border-box;min-width:0}\n.dls-experiments button,.dls-experiments input {font:inherit;color:inherit;border:1px solid var(--exp-edge);background:var(--exp-surface);border-radius:7px;padding:5px 10px}\n.dls-experiments button {cursor:pointer;text-align:left;white-space:normal;height:auto;overflow-wrap:anywhere;max-width:100%}\n.dls-experiments button:hover {color:var(--exp-brand);background:var(--exp-wash)}\n.dls-experiments :is(input,button):focus-visible {outline:2px solid var(--exp-brand);outline-offset:1px}\n.dls-experiments .dls-exp-tools {display:flex;gap:7px;position:sticky;top:0;z-index:1;padding:12px 0 8px;background:var(--exp-bg)}\n.dls-experiments input {flex:1}\n.dls-experiments h3 {display:flex;align-items:center;gap:7px;font-size:13px;margin:6px 0 8px}\n.dls-experiments h3 span {color:var(--exp-brand);background:var(--exp-wash);padding:0 7px;border-radius:20px;font-size:12px;font-variant-numeric:tabular-nums}\n.dls-experiments article {padding:11px 13px;margin-bottom:10px;border:1px solid var(--exp-edge);border-radius:11px;background:var(--exp-surface)}\n.dls-experiments article button {display:block;border:none;padding:0;background:transparent;border-radius:3px}\n.dls-experiments article button:hover {text-decoration:underline;text-underline-offset:3px}\n.dls-experiments .dls-exp-title {font-size:14px;font-weight:600;line-height:1.5}\n.dls-experiments .dls-exp-topic,.dls-experiments .dls-exp-path,.dls-experiments p {font-size:12px;color:var(--exp-muted)}\n.dls-experiments .dls-exp-path {margin-top:8px}\n.dls-experiments .dls-exp-quote {border-inline-start:2px solid var(--exp-edge);padding-inline-start:9px;margin-top:9px}\n.dls-experiments .dls-exp-quote[data-kind=conclusion] {border-color:var(--exp-brand)}\n.dls-experiments .dls-exp-line {color:var(--exp-brand);font-size:12px;font-weight:500;margin-bottom:2px}\n.dls-experiments .dls-exp-related {display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}\n.dls-experiments .dls-exp-link {color:var(--exp-brand);font-size:12px;padding:3px 8px;border-radius:6px;background:var(--exp-wash)}\n/* dls-experiment-end */\n\n/* Anchor the studio to the existing centre track. Slot wrappers may be\n   inserted between the mount and overlay, so grid inheritance is unreliable. */\nbody:has(.dls-platform-mount:not([hidden])) [data-sidebar-right-open][data-sidebar-right-panel=\"push\"] {anchor-name:--dls-push-panel;}\nbody:has(.dls-platform-mount:not([hidden])) [data-rightbar-col] {anchor-name:--dls-right-track;}\n[data-shell-overlay]:has(.dls-platform-mount:not([hidden])) {z-index:auto;}\n.dls-platform-mount {\n  position:fixed;--dls-native-left:280px;\n  top:var(--dsh-frame-chrome-top,0px);bottom:0;\n  left:var(--dsh-windows-sidebar-width,var(--dls-native-left));\n  right:anchor(--dls-push-panel left,anchor(--dls-right-track left,0px));\n  display:flex;\n  z-index:8;pointer-events:none!important;\n}\n[data-sidebar-collapsed] .dls-platform-mount {--dls-native-left:56px;}\nhtml[data-platform=darwin] [data-sidebar-collapsed] .dls-platform-mount,\n[data-sidebar-drawer] .dls-platform-mount {--dls-native-left:0px;}\n.dls-platform-mount > :is(.dls-platform,.dls-platform-failure) {min-width:0;min-height:0;}\n.dls-platform-mount[hidden],.dls-platform [hidden] {display:none!important;}\n.dls-desktop.dls-platform {flex-direction:column;background:transparent;pointer-events:none;overflow:hidden;}\n.dls-platform * {box-sizing:border-box;}\n.dls-platform-nav {pointer-events:auto;display:flex;align-items:center;gap:8px;flex:none;min-height:45px;padding:6px 12px;border-bottom:1px solid var(--dls-line);background:var(--dls-surface);font-size:13px;flex-wrap:wrap;}\n.dls-platform-nav button {font:inherit;color:inherit;border:1px solid transparent;background:transparent;cursor:pointer;white-space:nowrap;border-radius:7px;padding:6px 10px;}\n.dls-platform-nav button:hover {background:var(--dls-fill);}\n.dls-platform-nav .dls-leave {border-color:var(--dls-stroke);}\n.dls-platform-nav .dls-leave:before {content:'←';padding-right:7px;}\n.dls-platform-nav button[aria-pressed=true] {background:var(--dls-accent);color:var(--dls-brand);border-color:var(--dls-stroke);font-weight:600;}\n.dls-platform-title {flex:1;min-width:95px;padding-inline:7px;display:grid;gap:1px;}\n.dls-platform-title :is(strong,small) {text-overflow:ellipsis;white-space:nowrap;overflow:hidden;}\n.dls-platform-title small {font-size:11px;color:var(--dls-muted);}\n.dls-platform-row {flex:1;min-height:0;min-width:0;display:flex;overflow:hidden;}\n.dls-platform-row > :is(div,aside){display:flex;flex:none;flex-direction:column;min-width:0;min-height:0;overflow:hidden;}\n.dls-platform-row > .dls-platform-model {flex:1;background:var(--dls-bg);}\n.dls-platform-model,.dls-platform-preview,.dls-platform-divider {pointer-events:auto;}\n.dls-native-seat {position:relative;flex:1;min-height:0;min-width:0;pointer-events:none;}\n.dls-platform-preview {flex:none;overflow:auto;max-height:35%;padding-top:10px;background:var(--dls-surface);border-bottom:1px solid var(--dls-line);}\n.dls-platform-preview .dls-ref-card {max-height:none;}\n.dls-platform-divider {width:6px;flex:none;cursor:col-resize;padding:0;border:0;background:var(--dls-line);touch-action:none;}\n.dls-platform-divider:is(:hover,:focus-visible){background:var(--dls-brand);}\n.dls-platform-mount>.dls-platform-failure {pointer-events:auto;flex:1;background:var(--dsw-alias-bg-base,Canvas);}\n/* Leave the host's drawer/traffic-light controls outside the painted nav. */\n.dls-platform-mount .dls-platform-nav {margin-left:var(--dsh-frame-leading-clearance,0px);}\n@container dls-layout (max-width:960px){.dls-platform-title small{display:none}.dls-platform-nav{gap:3px;}}\n@container dls-layout (max-width:590px){.dls-platform-title{display:none}.dls-platform-nav button{padding:5px 6px;}}\n\n.dls-overview {\n  container: dls-overview / inline-size;\n  display:flex; flex:1; flex-direction:column; min-width:0; min-height:0;\n  overflow:auto; background:var(--dls-bg); color:var(--dls-ink);\n}\n.dls-overview-tools,.dls-overview-actions,.dls-overview-zoom {\n  display:flex; gap:5px; align-items:center; flex-wrap:wrap; min-width:0;\n}\n.dls-overview-tools,.dls-overview-info {\n  padding:7px 10px; font-size:12px; background:var(--dls-surface);\n}\n.dls-overview-tools { flex:none; border-bottom:1px solid var(--dls-line); }\n.dls-overview-tools > strong,.dls-overview-actions > span {\n  flex:1 1 110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n}\n.dls-root .dls-overview button,.dls-root .dls-overview select { min-height:27px; padding:3px 7px; }\n.dls-root .dls-overview select { flex:1 1 145px; width:auto; max-width:100%; text-overflow:ellipsis; }\n.dls-overview-zoom { gap:1px; margin-inline-start:auto; }\n.dls-overview-zoom button { border-color:transparent; }\n.dls-overview-scroll { flex:0 1 auto; overflow:auto; min-height:140px; overscroll-behavior:contain; padding-block:12px; }\n.dls-overview-drawing { margin-inline:auto; overflow:hidden; border-radius:10px; }\n.dls-overview-drawing > svg { width:100%; height:auto; display:block; }\n.dls-overview-info { flex:none; max-height:max(96px,36%); overflow:auto; border-top:1px solid var(--dls-line); overflow-wrap:anywhere; user-select:text; }\n.dls-overview-info small { display:block; margin-top:3px; }\n.dls-overview-notes { margin-top:5px; }\n.dls-overview-notes summary { color:var(--dls-brand); }\n.dls-overview-notes article { border-top:1px solid var(--dls-line); margin-top:6px; padding-block:7px; }\n.dls-overview-notes p { white-space:pre-wrap; margin:4px 0; }\n.dls-overview-notes button { margin-inline-start:7px; }\n@container dls-overview (max-width:440px) {\n  .dls-overview-tools,.dls-overview-info { padding:5px; }\n  .dls-overview-actions > span { flex-basis:100%; white-space:normal; }\n  .dls-overview-tools > .dls-tabs { flex-basis:100%; }\n  .dls-root .dls-overview button { padding-inline:5px; }\n}\n",["深度学习工作台","已完成","部分记录","失败","已跳过","进入","退出","异常","精确","抽样","未采集","未知","未登记模块","搜索节点","上一页","下一页","依赖图，方向键平移，加减键缩放","异常 · ","没有匹配的节点","清除筛选并定位","缩小","放大","适配","定位","本页节点","页内边","仅连接可见节点，拖动平移，滚轮缩放","模块层级","折叠","展开","筛选路径或类型","没有可显示的模块","加载更多","按源码定义展开 · 未运行项目","按实例去重 · 右侧为记录调用数","无张量","未采集，需重新诊断","空张量","最小值","最大值","均值","标准差","有限值","观测范围内无有限值","观测范围内有限值相同","本地切片，起点","无可用切片","没有调用事件，可检查采集范围和运行错误","记录对照","固定当前记录后，打开历史、导入另一份记录或重新诊断。","设为对照记录","清除对照","基准","当前","输入摘要","无法确认","一致","不同","满足记录对照条件","条件不足，不能直接比较结果","已检查项未发现变化","跨运行调用对照","第","次调用，按路径、类型及次序对齐","没有唯一对应的基准调用，不推测匹配。","输入","输出","同次运行的调用对照","在属性栏固定一次调用，再定位其他调用。","固定","调整层级栏宽度","调整属性栏宽度","单独授权小张量原值","仅适用于刚接入的可信记录。选择同一原始诊断文件在本地核对，默认不开放任何原值。仅完整采集、至多 128 个有限值的根输入或本次输出可选。","核对原始记录","选择原始记录预览","没有可授权的完整小张量。未保存、超限或部分切片无法共享。","授权后，本会话下一次调用工具时将把所示数值写入会话并交给所选 AI。授权限本次调用，采集或接入五分钟后过期，已发送内容无法收回。","仅授权这份原始输入一次","仅授权此完整输出张量一次","授权所选字段","更新扩展","项目扩展","导入可信的维度声明，再为当前项目启用。仅在本次工作台使用，按模型根输入输出及形状匹配，不解释隐藏通道。","扩展声明过大","导入扩展声明","停用","启用","移除声明","形状不符或没有对应证据，未应用标签。","简图","详细数据流","实际传递","属性","FX 符号","依赖图","会话引用","源码","符号节点","操作","目标","符号节点不能证明本次输入经过此处。","按注册路径查看模块","模块类型","注册路径","根模块","别名","直接参数","子树去重","可训练","调用次数","查看源码","请指定调用以查看张量。","本次记录未覆盖该模块。","调用","取消固定","固定调用","对照","未记录退出事件","异常事件","仅表示已观测范围","父调用","已知上游","已知下游","实测参数","显示整次调用的已有证据。推理未采集梯度。","扩展","脱敏预览","请选择一条实际调用事件。","绑定后，当前会话工具可读取该选区。移动游标不会自动更换绑定。","仅限预览，需打开当前会话中的记录才能绑定。","已授权","暂无已核实的授权选区","绑定选区","撤销选区","返回会话","项目","记录","时间","种子","代码","配置","权重文件","参数与缓冲区","当前工作区与记录的版本一致性尚未确认。源码需逐文件核验。","环境与采集预算","覆盖与限制","函数式操作和直接调用 forward 可能缺失。仅显示能确认的依赖。","轨迹","独立符号追踪，分支受追踪条件限制。","本次输入 · 仅显示已证实的张量传递，空白表示关系未知。","无符号节点，可切换到实际传递或轨迹","未记录调用，请检查记录状态","层级","检查器","回放","回放事件","上一步","下一步","进入子调用","跳过调用","移除标记","标记","下一标记","首次可见异常","仅含可见的非有限值和异常事件，不能据此判定根因","下一异常","采集说明","警告","选中模型模块或一段源码，即可在这里预览引用。","当前引用","代码选区","已选模块","移除引用预览","仅本地预览。请用“接入项目记录”核实来源后再加入对话。","收起预览","查看全文","加入对话草稿","核验选区","已加入草稿，尚未发送。可在右侧编辑或移除。","选区过长，请缩短后再试。","正在准备技能草稿…","正在检查目标会话的技能…","已准备 /algorithm-development 草稿，请在右侧补充目标后手动发送。","技能草稿尚未就绪。","已准备","会话未就绪，稍后可重新准备草稿。","正在读取历史","正在恢复记录","仅支持版本 1 的诊断记录","正在执行诊断","导入诊断 JSON","正在校验记录","当前会话","未连接会话 · 本地只读","切换工作区","全屏","项目已创建 · Git 已初始化","项目已创建 · Git 尚未初始化","准备技能草稿","关闭提示","项目模型","推理诊断","历史","返回记录","新建诊断","查询引用授权","未绑定 · 刷新","正在核对授权","此会话没有已绑定选区。","撤销引用授权","导出无切片记录","正在导出","包含模块名、相对路径与统计，请勿直接当作 AI 摘要","取消诊断","关闭","会话历史","此会话还没有诊断记录。","合成前向","本地推理诊断","从一次前向推理开始","检查模型层级、追踪张量传递，逐步回放已记录的调用。","请在上方选择项目会话。未绑定时可导入记录并在本地回放。","快速开始与最小适配示例","导入 weather-fault.json，点击“首次可见异常”。在对照页固定记录，再导入 weather-studio.json。","预检使用当前项目内的配置，如 studio.json。Python 入口必须来自你信任的项目。","本地导入不会绑定会话。需源码与 AI 协作时，在项目目录中准备去掉原值的诊断记录，再选择“接入项目记录”。","Python 解释器绝对路径","项目内配置相对路径","静态预检读取配置和源文件。请只使用可信项目与解释器。","静态预检","正在预检","核对入口、输入、读取范围与预算","未授予执行票据。可接入项目内已完成的离线记录。","本次将执行项目代码和配置中启用的追踪。文件保护不保证网络隔离。","确认执行一次诊断","放弃","离线诊断记录 · 工作区相对路径","项目内的 .json 文件","接入项目记录","正在接入项目记录","由宿主校验后接入当前会话。仅本地查看请使用导入诊断 JSON。","本地导入","合成前向 · 实测记录","会话记录","工作区版本待核验","返回模型修改输入","父目录或会话发生变化，未创建项目。","无法创建视图","工作台暂时无法显示","重试打开","输入末维与声明不符","维数或通道数与声明不符","同一张量有多个来源，已停止该处追踪","推荐 ","所选输入端口不存在","达到追踪上限","窗口注意力的输入维数或通道无法确认","输出未采集或多输出依赖不明确","缺少可确认的算子或端口依赖","达到端口追踪上限","缺少可确认的广播维度","中间表达式改变了值，无法沿用形状","存在无法区分调用的循环依赖","没有可确认的输出端口路径","张量身份缺失或变化，未追踪到模块输出","无法构造此入口，请改用诊断配置","模型入口名称或源码位置无效","预设","预设名称或文件无效","入口不接受预设","必填参数","现有实例不能再传入构造参数","构造参数名称无效","无","入口","输入数量与入口签名不符","布尔值","有限数值","1 至 16","合成输入总计超过 64 MiB，请缩小尺寸","请至少提供一个张量输入","请按 B=1, H=224 填写维度绑定","参数 ","启用时 ","AI 补充 ","专题 ",",i)||shape(entry)||(hint?`推荐 ${hint}`:","布尔开关","标量","未采集形状","维度待核对","阶段","像素","像素 阶段","像素阶段","模块输出","模型输出","输入数据","输出数据","重复层组","多路汇合","处理步骤","模块内部","特征处理","中间特征","虚线为条件依赖 · 含可能路径","模型结构","对话补充 · 非实测","实测调用","源码结构 · 非实测",",refs?`另接 ${refs}`:","展开 ›","选区过长，请缩短后再引用。","源码分析","诊断","模块","（自定义）","请选取更短的代码片段。","请先在右侧连接当前项目会话。","项目、选区或会话已变化，未加入草稿。","当前草稿暂不可编辑，请检查会话状态。","源码声明","指定输入","推荐输入","静态推导","会话补充","静态示意（非实测）","单样本每头，省略附加键值","未核实","缩放","掩码后得分","沿键归一化","权重乘 V","输出投影","拼接各头","注意力权重与 V 相乘","沿键的维度归一化","可选掩码","按每头键维数缩放","Q 与转置后的 K 相乘","查看公式","收起","缩放点积注意力","每头示意","头数未知","数学结构示意 · 仅边界形状来自记录","同名参考结构 · 算子身份未核实","结构路径较多，仅高亮已核对的部分。","该会话尚未在前台挂载。","当前会话目录已变化，请重新加载项目资料。","请选择项目内的相对文件路径。","原文行号必须为正整数。","原生侧栏打开失败，请检查相应的查看器是否可用。","原文预览未能打开。","请先选择项目会话。","对话尚未就绪，请稍后重试。","会话已变化，请重新选择引用内容。","会话已关闭或正在重新连接。","请先选择要引用的内容。","输入框正忙或不可编辑，请稍后重试。","未能追加引用，原草稿已保留。","/algorithm-development 请检查当前新建算法项目的代码、配置、测试、Git 和研发目录。结合我补充的研究目标梳理需求、基线和评价方法，保留现有成果，按规范分阶段确认。不要自动安装依赖、训练、提交或推送。","新项目会话尚未就绪。","新项目会话中没有可用的 algorithm-development 技能，未写入草稿。","目标会话已改变，未写入草稿。","模型入口或本轮编号无效，请重新分析。","当前入口","本轮合成前向已返回，复数统计缺失。请标明这一限制，保留实测形状，不补造统计值。","本轮已完成一次合成前向。","先核对 measurement 的调用、模块路径、形状、依赖与覆盖缺口，再结合源码绘制。区分实测与推导，按原端口索引核对同源分叉，禁止按同形猜边。记录失效时请说明，不要另跑前向。","按真实配置推荐小尺寸输入，保留多输入、多输出和汇合。区分张量与控制参数，核对同源分叉。详细数据流用 portShapes 按原序号补缺。静态分析，无需代运行。","会话或分析目标已改变，请重新选择。","原生输入框尚未就绪，请稍后重试。","暂时无法核对当前会话的技能，请重试。","当前会话没有可用的 dlstudio-model-graph 技能，请重试或切换到程序直出。","输入框有其他轮次的绘图请求。已保留文字和附件，请移除旧绘图指令后重试准备草稿。","草稿中缺少本轮实测关联。请移除旧绘图指令后重试准备草稿。","输入框内容已变化，请核对草稿后重试。","会话输入框已变化，请核对草稿后重试。","未能写入分析草稿，请检查输入框后重试。","图解和本轮分析不一致，请核对入口与版本。","图解输入与本次实测不一致。已保留实测，请按本次输入重新绘图。","本轮前向分析已变化，请重新预检。","本次实测关联无效或已过期，请重新预检，或仅按源码分析。","完成前向","继续","已到模型输出，完成本次前向并保存记录","运行到下一个断点或结束","步过","从输入运行到当前模块的输出，从输出前进到同级或上级边界","步入","停在下一个模块输入或输出，遇到子模块时进入子模块","单步","单步执行到下一个模块输出，查看该层结果","停止","请求终止这次前向","预检并确认启动调试，暂停后才能单步执行","已到根模块输出，请完成本次前向","调试状态与本次运行不匹配。","调试事件顺序或字段异常。","未收到本次暂停的运行端回执。","实测记录与调试入口不匹配。","本次调试已失效。","请在当前模型页面确认调试。","位置太近，请给卡片和连线留出间距。","本机存储不可用，布局仅在本次视图保留。","已自动整理","已撤销","已重做","当前布局的连线冲突更少，已保留。","连线过多，无法完整比较，已保留手动布局。","仅可对齐同一容器的节点，已切换选区。","拖动模块或输入输出框，Shift 多选同组节点，Alt 暂停吸附","多选","左对齐","水平居中","右对齐","顶对齐","垂直居中","底对齐","水平等距","垂直等距","优先减少连线交叉，保留冲突更少的手动布局，可撤销","自动整理","撤销布局调整 (Ctrl+Z)","撤销","重做布局调整 (Ctrl+Y)","重做","位置太近，松开将还原","松开落位 · Alt 暂停吸附 · Esc 取消","导入","类","方法","函数","形参","赋值","同名","引用","线性投影","X 和 Y 分别代表当前投影的输入和输出。W 的每行对应一个输出特征，偏置 b 可省略。","将 n 个注意力头的输出沿最后的特征轴拼接。","查询与转置键相乘","对第 h 个头，查询矩阵乘以键矩阵的转置。结果每行对应一个查询，每列对应一个键。","分数缩放","将原始分数 Rₕ 除以 √dₖ。dₖ 表示每个头的键向量维数。","M 为可选的加性掩码。布尔屏蔽位置等效于加上 −∞，无掩码时 M 取零。","归一化轴 dim","指数归一化","x 表示一个查询对应的分数。i、j 沿最后一轴遍历各键，y 为归一化权重。减去有限的行最大值 m 可避免指数上溢。","与值矩阵相乘","对第 h 个头，用权重矩阵 Aₕ 的每一行加权汇总 Vₕ 中的值向量。若训练时启用 Dropout，Aₕ 表示应用 Dropout 后的权重。","偏置","具体轴未核实","对数归一化","输入特征数","输出特征数","线性映射","对最后一轴做映射。W 的行对应输出特征，列对应输入特征。未启用偏置时省略 b。","整流线性单元","逐元素保留正值，其余置零。","近似方式","高斯误差线性单元","这里采用双曲正切近似。","Φ 是标准正态分布的累积分布函数。","归一化形状","稳定项 ε","层归一化","在 normalized_shape 指定的末尾若干轴求均值和总体方差。ε 稳定分母。无缩放时 γ 取 1，无偏置时 β 取 0。","逻辑函数","逐元素将有限实数映射到 (0, 1)。","双曲正切","逐元素将有限实数映射到 (−1, 1)。","自门控激活","逐元素将输入乘以其 Sigmoid 值。","丢弃概率 p","随机失活","上式用于训练，r 为独立采样的保留标记。训练时 p = 1 则全部置零。评估时直接返回输入。","词表大小","向量维数","嵌入查表","xᵢ 是整数索引，取嵌入表 W 中对应的一整行作为向量。","输入通道","输出通道","分组数","核尺寸","步幅 s","膨胀率 d","填充","二维卷积","PyTorch 计算互相关。p 为输出位置，k 为核内偏移，⊙ 表示逐坐标乘法。X 已按配置填充，c 遍历输出通道 o 所属组的输入通道。b 为可选偏置。","数学表达式","注意力数学示意 · 未执行","源码算子 · 标准数学定义","数学示意 · 不代表独立的实测调用","标准数学定义","同名参考通式 · 算子身份未核实","数学公式","关闭公式","父级模块","路径未知","实测","声明","推荐","推导","给定","专题","AI 补充","未覆盖","可选 None","（共用）","相加","逐元素运算","后换轴","外部模块","外部父类","条件调用","条件路径","参数引用","层","层数未知","头","参数","此容器通常不会直接调用，请在实际调用的子模块或上级模块设置断点。","此处只引用参数，请在实际调用的模块设置断点。","待计算","未对应","仅边界显示本次观测，内部为静态示意","次","每次","移除断点","添加断点","当前暂停","调试期间已锁定","最多 32 个断点","入","出","静态","追踪","选择","静态端口","内含选中模块","内含当前调用","模型边界","条件依赖","可能路径 · 未核实执行","模型","形状表上一页","形状表下一页","模块形状表","全图形状证据不足","专题原形状 · 已更改输入","专题形状 · 非实测","收起形状表","静态形状表","形状表","追踪输入","给定输入形状","按轴顺序填写形状，未知维用 ?。仅作本地推导，不运行模型。","可选形状，如 1×5×8","形状应为整数或 ?，用 × 分隔。当前只用源码声明。","清除输入追踪","清除","步","高亮沿已有依赖延伸。路径中的未知形状仍保留为未知。","含可能路径 · 未确认执行","输入路径与形状变化","调用点","分支","合并","形状或路径证据不足","缩小结构图","放大结构图","适应全部结构","适应","全图","居中结构图","居中","定位选中模块","定位选中调用","展开并定位","收起一级","收起全部模块","收起全部","返回上一级","上一级","返回全图","只看选中模块","只看选中调用","只看内部","追踪与形状","重新定位当前暂停模块","定位暂停处","当前调用未匹配源码模块，请查看实测形状。","端口默认静态推导","静态源码 · 未执行","模型结构图，方向键平移，加减键缩放","未识别到模块","未采集到模块调用","数学定义","拖动排布 · Shift 多选 · Alt 取消吸附","当前选中","关联节点","方点 · 参数连接，悬停或看形状表查参数","实测参数见悬停提示或形状表","↑ 源码依赖","↑ 实际传递","点线箭头 · 条件依赖","┄ 包含子层","虚线箭头 · 数学示意","ƒ 基本算子公式","端口按声明和填写值推导 · ? 表示未知维度","形状来自实测 · 缺少传递证据时留空","缺少可核验的源码或版本信息。","同名项","请选择定义候选","未确定定义，显示同名项","源码超过查找上限。","无法核验该位置，请重新核验源码。","仅支持完整源码，单次最多查找 524288 个 UTF-16 单元、5 万行。","已定位到当前文件","已查","个文件"," · 仅本地已核验文件"," · 部分文件未核验或超限"," · 已达分析或结果上限","正在核验源码…","取消","定义","别名来源","同一绑定引用","仅同名","选择第","行","拖选文字，或点行号后按 Shift 点另一行","取消选择","返回上一处","右键查同名 · Ctrl + 右键转到定义 · Esc 关闭","已核验源码","源码版本不一致。","源码行号不匹配。","重新核验","选择本地源码，仅在浏览器内核验","正在核验源码","请重新核验原始文件。","源码行号不匹配，请重新核验。","前向入口","调用位置","有多处候选位置，请选择","定义行","当前选区没有对应的项目源码位置","同一行的源码节点","同一行的模块与调用","没有匹配的调用","操作已取消","登记目录与所选本地路径不一致，请重新选择。","会话目录已变更或尚未同步，请重新选择工作区。","正在连接项目…","正在选择目录…","请选择本地绝对路径。","正在连接新项目…","正在创建项目…","创建结果与预览路径不一致，请检查目标目录。","载入工作区","正在载入工作区…","项目已创建，可以重试连接。","新建算法项目","父目录","更换目录","选择目录","项目名称","例如 vision-lab","用字母、汉字或数字开头，最多 80 个字符。可含空格、点、下划线和短横线。请避开设备名和末尾的点或空格。","目标目录","选择父目录并填写项目名称后可预览完整路径。","请选择 Git 仓库以外的父目录。新目录将初始化本地 Git 仓库，生成 PyTorch 示例模型、配置、测试、说明和研发目录。已有目录不会被覆盖。","src/model.py · configs/studio.json · 测试/test_model.py","新会话会预备 algorithm-development 技能草稿，待你检查后手动发送。不会自动提交、安装依赖或训练。","重试连接","确认创建","返回工作区","项目会话","连接空白会话","诊断历史","返回当前项目","选择项目工作区","打开本地模型项目，自动从源码提取结构。分析只读取文件，不执行项目代码。","打开本地目录","新建项目","当前项目","已有工作区","搜索工作区","搜索项目、路径或会话","工作区列表加载失败，请重试或直接打开本地目录。","未找到匹配的工作区。请尝试其他名称或路径。","暂无本地工作区。打开目录或新建项目后，可从这里再次进入。","已有诊断记录？可直接离线查看。","离线导入诊断记录","外部声明","源码结构","导出含实测形状的图解","导出图解","在本会话的 .dlstudio 目录另存当前完整图解，保留已有文件","正在处理结构图","查看已导出文件","已导出 ","处候选位置","位置未解析","源码结构 · 已标注本次实测","会话图解 · 可对照本次实测","会话图解 · 非实测","源码分析 · 非实测","个源码节点","条依赖","只在模块的实际输入和输出处暂停。","带实测标记的端口来自本次调试。","条件路径 · 执行情况待实测","通过函数引用参数","需要重绘时，在会话输入 /dlstudio-model-graph 和具体需求。","模型结构分析","选择分析方式","程序直出","本地解析源码与配置，直接查看结构、推荐形状和数据流。无需发送消息。","按预约运行一次","查看程序分析","先用小尺寸输入记录一次前向，再由你编辑并发送绘图草稿。实测仅提供本轮脱敏调用、形状和依赖。","准备一次前向","已预约本次前向。选择分析方式后，预检仍有效时运行一次。","仅在你授权后运行。也可在 AI + Skill 中选择仅按源码分析。","查看已有会话图解","本次实测","原分析","前向完成","前向已返回 · 复数统计缺失","前向失败","采集不完整","输入未采集","输出未采集","正在核对入口和输入约束…","尚无匹配的会话图解，当前显示源码预览。可以重新准备提示词。","上次实测记录无法核实，已保留原分析。","草稿未就绪，请重试。","本次实测关联已过期。可查看实测记录，或仅按源码分析。","未能同步会话重绘，请重新分析。","正在准备原生对话草稿…","当前对话已有草稿或附件。保留原内容并追加分析提示词？","保留并追加","取消追加","重试准备草稿","仅按源码分析","跳过实测，准备不关联运行记录的新草稿","源码模型","选择模型入口","分析范围与提示","提示","切换分析方式","重新扫描","重新分析","解析设置","收到另一份图解。载入会放弃当前编辑和本次预约。","载入新图解","保留当前","本地解析设置","静态分析解释器（自动查找失败时填写）","项目外的 Python 解释器","默认只读分析源码，不执行项目。更换解释器后点“重新分析”。","需要补画或复核时，在会话中输入 ","，再说明希望展开的模块和输入。","AI + Skill · 本次实测","AI + Skill · 仅源码","关联已过期","请在对话栏编辑并发送草稿。收到匹配的图解后将自动更新。","已记录本次前向。准备草稿不会再次运行。","仅按源码准备绘图草稿，不运行项目。","重新准备草稿","取消等待","返回选择","输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。","只读分析，不加载模型或权重。","未找到可识别的模型定义","检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。","请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。","打开诊断","已预约一次前向","选择分析方式后运行，可在运行前撤回。","撤回预约","请核对入口和输入约束","查看约束","请补全运行设置","定位缺项","暂时无法继续","查看并重试","核对运行设置","预检只检查入口、环境和输入，不执行模型。","预检输入","重新检查","当前会话只读","运行需要在项目内保存记录。请在 DSH 当前项目会话的“权限”菜单中手动选择“工作区可写”，再回来点“重新检查”。","宿主仍按旧规则拒绝运行","请核对工作台插件版本，更新并重新加载插件后再点“重新检查”。","未取得有效的前向确认","请重新检查当前入口和权限。仍无法通过时，可返回查看模型结构。","预检已过期","本次未执行，请重新检查输入和权限。","重新预检","有其他操作待处理","请先完成当前操作或处理新图解，再继续。","返回设置","信任并启动调试","信任并预约一次","信任并运行一次","预检通过，等待你确认","本机仅提供部分保护。请核对本次运行的文件和网络风险。","模型尚未执行。请核对本次运行范围和风险。","查看并确认","只读","工作区可写","完全访问","确认前向调试","预约一次前向","确认本次前向","断点调试","一次前向","关闭确认窗口","仅部分保护，请核对项目和入口","只信任本次运行","项目代码可能读写文件或访问网络。请仅在你信任本次项目、入口和解释器时继续。","宿主提供只读文件保护，无法保证网络隔离。请仅对可信项目继续。","记录保存在项目的 .dlstudio 中，不会记住项目信任。","会话","待核对","解释器","合成输入","有效至","核对全部输入","选择分析方式后，预检仍有效时运行一次。","运行一次，使用 CPU 单线程，最长 120 秒。","成功后准备可编辑草稿。由你发送后，AI 才能依据本轮脱敏调用、形状和依赖绘图。","完整预检信息","张量","数值","不传张量（None）","待填写","建议待确认","请选择项目外 Python 环境或手填解释器绝对路径。","输入前","输出后","本轮分析不接受前向执行。","撤销请求失败。","撤销时已无运行中的任务。","前向已完成，已保留本次记录。","前向已返回，复数统计缺失，已保留本次记录。","前向未完成。","选择环境","正在检测环境…","检测失败，可刷新或手填路径。","检测未完成，可刷新或手填路径。","未找到环境，可手填路径。","仅检查包文件，未验证能否导入 PyTorch。","未发现 PyTorch 包文件，请核对所选环境。","项目外 PyTorch 解释器","选择已有 Python 环境"," · 检出 PyTorch 文件","刷新","重新检测本机 Python 环境","刷新 Python 环境","Python 可执行文件的绝对路径","也可手填 Python 可执行文件的绝对路径","根输入","断点命中","深度","累计运行上限 120 秒，不计暂停。每次暂停最多 5 分钟，期间仍占用进程和内存。离开模型页会结束调试，控制页面断连 30 秒后自动停止。","调用序号","删除","删除断点","已命中","未命中","本次未命中","输入断点","输出断点","当前模块","断点","点击卡片的「入」或「出」切换断点。调用序号为 0 时每次都停。","此边界未记录到张量","正在启动","运行中","已暂停","等待暂停回执","正在停止","调试失败","已停止","前向调试","正在发送指令","正在发送控制命令","清除调试标记","仍占用进程和内存 · 暂停最多 5 分钟","截止","离开模型页会停止调试","高频事件已合并","完整调用请在运行后查看本次实测","当前实测","最近实测","未命中可能因未调用该模块、调用次数不足或路径绕过模块钩子。","最近事件","从入口单步","运行到断点","正在发送指令…","正在启动调试…","运行中，等待下一个停点…","正在停止…","调试完成","个断点未命中","前向单步调试","调试设置","调试详情","静态维度约束冲突","预约已过期，本次不会自动运行。请重新预检。","预检已过期，请重新预检。","会话形状与预检不符。已保留填写的输入，请核对后重新预检。","本轮分析或输入已变化，预检已失效。请重新预检。","已跳过一次前向","正在执行一次前向…","正在预约…","正在预检…","已放弃预检结果，未运行前向","预约无效，请重新预检。","已预约，选择分析方式后运行一次","前向已返回，复数统计缺失。","采集不完整，请查看调用记录和采集说明。","已放弃本次请求","正在结束重新检查…","正在取消…","已撤回预约","任务已结束，正在核对结果…","等待任务结束…","正在重新核对入口和输入…","已放弃重新检查，未运行前向。","本次预检已失效，请重新检查。","仅限关键字参数","会话指定形状","建议补全","建议形状","请核对轴数与尺寸","本次省略","可更改类型","类型","形状","请填写各轴尺寸","数据类型","全零","全一","小随机数 0.01～0.1","标准正态","确认形状和数据类型建议","确认形状建议","确认数据类型建议","形状依据","字节","本会话在此项目中已通过预检","复用上次解释器","已预约，等待分析完成","请先完成当前操作或处理新图解。","已就绪，请预检输入。","个断点","个输入","在详细图点击「入」或「出」设断点","断点管理","关闭侧栏","必填，整数或 true / false","确认后先停在根模块输入。","确认后运行到所设断点。","可在当前项目会话输入 /permission 查看可用权限。","跳过实测，准备不关联运行记录的绘图草稿","跳过","提前设置一次前向","入口输入","查看错误","查看预检","编辑输入","运行环境","必填构造参数","模型入口","入口约束与处理方法","核对入口和共享维度。至少启用一个张量输入。若源码中的维度约束冲突，请核对当前模型配置后重新分析。","个必填","个可选","可选输入","维度绑定与输入建议","维度绑定","建议小尺寸输入","批次优先取 1，序列参考 8，空间轴参考 32。请核对固定轴、整除要求和掩码。","将形状用于静态图","CPU 单线程 · 种子 17 · 仅合成输入限 64 MiB，不含模型内存","未解析到入口签名，请重新扫描或使用诊断配置。","实验资料/","报告/实验/","报告/工程/","实验资料索引无效。","实验资料路径无效。","实验计划","报告与结论","请在本地项目会话中查看实验资料。","规范计划","实验报告","工程报告","结论原文","原文摘要","进度","无法打开原文，请检查会话和文件位置后刷新。","文件已变化或不可读，请刷新后核对原文。","…（摘录未完，点此行号核对原文）","未找到单列结论，可打开原文核对。","搜索主题、标题或摘录","部分目录或文档超出读取范围或不可访问。","正在核对实验资料…","无法读取实验资料，请确认当前工作区后刷新。","已扫描范围内暂无匹配资料。","未找到匹配资料。","未找到实验计划或规范计划。","未找到实验或工程报告。","检查“实验资料”及其一级主题目录中的计划文档，也会列出 specs 下的规范计划。","检查“报告/实验”及其一级主题目录，还有“报告/工程”目录下的 Markdown 文档。","当前会话的原生侧栏尚未就绪","在当前会话打开深度学习平台","平台模式","调整会话宽度","深度学习平台模式","平台视图","会话模式","返回会话模式","对话","模型简图","程序概览","返回专题","会话图解","会话专题","全网","实测调用概览","原尺寸","适应宽度","同组模块","进入原模块","查看范围内的数据流","模块数据流","模块源码","会话专题 · 选择步骤查看对应模块","实测调用 · 点击分组展开","静态推导 · 点击分组展开"," · 旧版图解"," · 步骤依据","会话说明","暂无可显示的模块"])
   }
 })

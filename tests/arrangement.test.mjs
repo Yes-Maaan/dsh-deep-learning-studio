@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { archPort, architectureLayout, architecturePausePoint } from '../client/architecture.mjs'
 import { studioSourceIndex } from '../client/source-index.mjs'
-import { studioLayoutKey, readStudioLayout, saveStudioLayout, studioArrangeScene, shiftStudioNodes, alignStudioNodes } from '../client/arrangement.mjs'
+import { studioLayoutKey, readStudioLayout, saveStudioLayout, studioArrangeScene, shiftStudioNodes, alignStudioNodes, studioLayoutConflicts, studioPreferManual } from '../client/arrangement.mjs'
 import { studioLayoutChange, studioLayoutSelection } from '../client/diagram-editor.mjs'
 
 function fixture(){
@@ -95,6 +95,25 @@ test('六种对齐及横纵等距按真实卡片边界计算，不交换调用�
     else assert.equal(new Set(next.nodes.map(n=>n[axis]+k*n[size])).size,1)
   }
   assert.equal(alignStudioNodes(scene,new Map(),keys.slice(0,2),'spaceX'),null)
+})
+
+test('整理按最终线段保护交叉更少的手动布局，忽略同源分叉和合法汇合',()=>{
+  const wire=(x,path)=>({a:{y:100},b:{},x1:x,x2:x,output:0,input:0,path:`M${x} 100${path}`})
+  const v=wire(50,'V50H50V10'),h=wire(10,'V50H90V10')
+  h.x2=90
+  const crossed={nodes:[],links:[v,h]},clear={nodes:[],links:[wire(10,'V10'),wire(90,'V10')]}
+  assert.deepEqual(studioLayoutConflicts(crossed),{crossings:1,contacts:0})
+  assert.equal(studioPreferManual(clear,crossed),true)
+  assert.equal(studioPreferManual(crossed,clear),false)
+  assert.equal(studioPreferManual(clear,clear),false)
+  assert.equal(studioPreferManual({...clear,collision:true},crossed),false)
+  const nest=inside=>({nodes:[{inside}],links:[]})
+  assert.equal(studioPreferManual(nest(clear),nest(crossed)),true)
+  const fork={...wire(50,'V50H90V10'),a:v.a,x2:90}
+  assert.deepEqual(studioLayoutConflicts({nodes:[],links:[v,fork]}),{crossings:0,contacts:0})
+  const join={...wire(10,'V50H50V10'),b:v.b,x2:50}
+  assert.deepEqual(studioLayoutConflicts({nodes:[],links:[v,join]}),{crossings:0,contacts:0})
+  assert.ok(studioLayoutConflicts({nodes:[],links:[v,{...join,input:1}]}).contacts>0)
 })
 
 test('整理可撤销重做，重复操作不占历史，最多保留 20 步',()=>{

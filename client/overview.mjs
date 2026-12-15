@@ -40,7 +40,7 @@ export function createStudioOverview(React,api) {
 
   function OverviewPage({view,shapes,selected,onScope,onTopic,select,onDetail,onSource,active,measuredFlow,trail}) {
     const {current,topics,diagram,steps,scope,root,modules,groups,location}=view
-    const [stepId,setStep]=useState(()=>trail.steps.get(diagram)), [zoom,setZoom]=useState(null)
+    const [stepId,setStep]=useState(()=>trail.steps.get(diagram)), [zoom,setZoom]=useState('auto')
     const [boundary,mark]=useState(null)
     const [width,setWidth]=useState(720), viewport=useRef(null), keyboard=useRef(null)
     useLayoutEffect(()=>{
@@ -113,7 +113,8 @@ export function createStudioOverview(React,api) {
       else select(id)
       keyboard.current=key && id!==selectedId ? id : null
     }
-    const scale=zoom ?? Math.min(1.25,width/scene.width)
+    const fit=Math.min(1.25,width/scene.width)
+    const scale=zoom==='auto'?Math.max(.8,fit):zoom??fit
     const percent=Math.round(100*scale)
     const heading=diagram?.title || name(scope)
     return h('section',{className:'dls-overview','aria-label':t('模型简图')},
@@ -131,7 +132,7 @@ export function createStudioOverview(React,api) {
           button('−',()=>setZoom(Math.max(.1,scale/1.25)),{'aria-label':t('缩小'),disabled:scale<=.1}),
           h('button',{type:'button',title:t('原尺寸'),onClick:()=>setZoom(1)},`${percent}%`),
           button('+',()=>setZoom(Math.min(3,scale*1.25)),{'aria-label':t('放大'),disabled:scale>=3}),
-          button('适应宽度',()=>setZoom(null),{'aria-pressed':zoom===null}))),
+          button('适应宽度',()=>setZoom(null),{'aria-pressed':zoom===null||zoom==='auto'&&fit===scale}))),
       h('div',{className:'dls-overview-scroll',ref:viewport,tabIndex:0,'aria-label':heading},
         h('div',{className:'dls-overview-drawing',style:{width:scene.width*scale},
           onClick:activate,onKeyDown:activate,dangerouslySetInnerHTML:markup})),

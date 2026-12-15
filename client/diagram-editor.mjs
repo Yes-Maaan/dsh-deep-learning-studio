@@ -1,4 +1,4 @@
-import { studioNodeKey, studioLayoutKey, readStudioLayout, saveStudioLayout, studioArrangeScene, shiftStudioNodes, alignStudioNodes } from './arrangement.mjs'
+import { studioNodeKey, studioLayoutKey, readStudioLayout, saveStudioLayout, studioArrangeScene, shiftStudioNodes, alignStudioNodes, studioPreferManual } from './arrangement.mjs'
 
 export function studioLayoutSelection(scene,keys,key,extend){
   const item=scene.entries.get(key)
@@ -82,7 +82,16 @@ export function useStudioArrangement(React,{base,record,graph,scopeId,opened,act
     update({base,scene:layout,history:next,keys:selection,message:t(note)})
     if(action!=='edit')fit(true,layout)
   }
-  function tidy(){cancel();setMulti(false);commit(new Map(),'tidy',[])}
+  function tidy(){
+    cancel();setMulti(false)
+    const keep=history.points.size?studioPreferManual(state.scene,base):false
+    if(keep!==false){
+      update({...state,keys:[],message:t(keep?'当前布局的连线冲突更少，已保留。':'连线过多，无法完整比较，已保留手动布局。')})
+      fit(true,state.scene)
+      return
+    }
+    commit(new Map(),'tidy',[])
+  }
   function align(mode){
     const points=alignStudioNodes(state.scene,history.points,keys,mode)
     if(points)commit(points)
@@ -189,7 +198,7 @@ export function useStudioArrangement(React,{base,record,graph,scopeId,opened,act
       h('option',{value:'',disabled:true},keys.length>1?`${t('对齐')} (${keys.length})`:t('对齐')),
       ...[['left','左对齐'],['centerX','水平居中'],['right','右对齐'],['top','顶对齐'],['centerY','垂直居中'],['bottom','底对齐'],['spaceX','水平等距'],['spaceY','垂直等距']]
         .map(([id,label])=>h('option',{key:id,value:id,disabled:id.startsWith('space')&&keys.length<3},t(label)))),
-    h('button',{type:'button',onClick:tidy,title:t('恢复当前视图的自动布局，可撤销')},t('自动整理')),
+    h('button',{type:'button',onClick:tidy,title:t('优先减少连线交叉，保留冲突更少的手动布局，可撤销')},t('自动整理')),
     h('button',{type:'button',onClick:()=>commit(null,'undo'),disabled:!history.past.length,title:t('撤销布局调整 (Ctrl+Z)')},t('撤销')),
     history.future.length>0&&h('button',{type:'button',onClick:()=>commit(null,'redo'),title:t('重做布局调整 (Ctrl+Y)')},t('重做')))
   const feedback=current?(scene.collision?t('位置太近，松开将还原'):t('松开落位 · Alt 暂停吸附 · Esc 取消')):state.message

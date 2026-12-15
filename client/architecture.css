@@ -69,6 +69,7 @@
 .dls-arch .arch-link[data-conditional=true] { stroke-dasharray:1 5; stroke-linecap:round; stroke-width:2.2; }
 .dls-arch .arch-head { fill:var(--wire); }
 .dls-arch .arch-link[data-lit=true] { stroke:var(--arch-route); stroke-width:3.8; stroke-linecap:round; }
+.dls-arch .arch-link[data-lit=true][data-possible=true] { stroke-dasharray:10 5; }
 .dls-arch .arch-link[data-lit=true][data-conditional=true] { stroke-dasharray:2 6; }
 .dls-arch .arch-head[data-lit=true] { fill:var(--arch-route); }
 .dls-arch .arch-frame { fill:color-mix(in srgb,var(--paper) 9%,var(--dls-surface)); stroke:var(--rim); stroke-dasharray:5 4; stroke-width:1.7; }
