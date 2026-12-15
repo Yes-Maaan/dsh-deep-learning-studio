@@ -9,6 +9,8 @@ import {apply} from '../plugin/host/index.js'
 import {studioBridge} from '../client/bridge.mjs'
 import {studioDebugDriver,studioDebugActions,studioDebugStartAtEntry,studioDebugKey} from '../client/debug.mjs'
 import {studioSourceIndex} from '../client/source-index.mjs'
+import {studioPauseSummary} from '../client/forward.mjs'
+import {architectureObservation,architectureLivePorts} from '../client/architecture.mjs'
 
 // Opt-in real CPU test for the plugin's whole client/command/process chain.
 // This adapter exercises only the toy model below. It does not test OS isolation.
@@ -99,6 +101,7 @@ test('真实 Python 控制链贯通预检、暂停、单步、受控取消及脱
   let state=await expect('paused')
   assert.equal(state.current.path,target.path);assert.equal(state.current.occurrence,2)
   assert.deepEqual(state.current.tensors[0].shape,[2,3]);assert.equal(state.current.tensors[0].dtype,'torch.float32')
+  assert.match(studioPauseSummary(state),/stage #2 · 输入前.*2×3 → 待计算/)
   assert.equal(state.byPath.get('stage').exit,undefined)
   await assert.rejects(api.debugControl(id,'into',1),/过期/)
   await assert.rejects(api.debugControl('b'.repeat(32),'stop',0),/会话/)
@@ -110,6 +113,11 @@ test('真实 Python 控制链贯通预检、暂停、单步、受控取消及脱
     assert.deepEqual([state.current.path,state.current.kind],[name,kind])
   }
   assert.deepEqual(state.current.tensors[0].shape,[2,2])
+  assert.match(studioPauseSummary(state),/end #1 · 输出后.*2×3 → 2×2/)
+  const end=graph.nodes.find(n=>n.path==='end'),pair=architectureObservation(state,end.path)
+  const call={id:end.id,m:end,inputs:end.inputs,outputs:end.outputs}
+  assert.equal(architectureLivePorts(call,'inputs',pair)[0].value,'2×3')
+  assert.equal(architectureLivePorts(call,'outputs',pair)[0].value,'2×2')
   await driver.control('continue');const done=await expect('completed')
   assert.equal(done.hit.length,2);assert.equal(host.runs,1);assert.equal(proc.size,0)
   assert.equal(record.status,'completed');assert.equal(record.events.at(-1).outputs.length,2)

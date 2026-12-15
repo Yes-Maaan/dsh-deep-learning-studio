@@ -58,6 +58,83 @@ function inspectRoutes(scene){
   return {crossings:crossings.size,ink:Math.round(ink),edges:scene.links.length,width:scene.width,height:scene.height}
 }
 
+// Synthetic branches use deliberately different declaration, execution and
+// port orders. Tuples address a specific output slot of a multi-output stage.
+function branching(inputs,stages,results){
+  const root={id:1,path:'',type:'Model',inputs,outputs:results.map((_,i)=>`result${i}`),inRefs:[],outRefs:[],portEdges:[]}
+  const graph={nodes:[root],edges:[],warnings:[]},expected=[]
+  const ids=new Map(stages.map(([name],i)=>[name,i+2]))
+  function connect(value,to,toPort){
+    const [name,port=0]=Array.isArray(value)?value:[value]
+    const from=ids.get(name)??1,fromPort=from===1?inputs.indexOf(name):port
+    assert.ok(fromPort>=0)
+    root.portEdges.push({from,fromPort,to,toPort})
+    if(from===1)root.inRefs.push([fromPort,to])
+    else if(to===1)root.outRefs.push([toPort,from])
+    else graph.edges.push({from,to})
+    expected.push([from===1?`inputs${fromPort}`:from,from===1?0:fromPort,to===1?`outputs${toPort}`:to,to===1?0:toPort])
+  }
+  for(const [name,sources,outputs=['features']] of stages){
+    const id=ids.get(name)
+    graph.nodes.push({id,parent:1,path:name,type:'Stage',inputs:sources.map((_,i)=>`input${i}`),outputs})
+    sources.forEach((value,i)=>connect(value,id,i))
+  }
+  results.forEach((value,i)=>connect(value,1,i))
+  const {record,ix}=studioSourceIndex(graph),scene=architectureLayout(record,ix)
+  assert.deepEqual(scene.links.map(e=>[e.a.id,e.output,e.b.id,e.input]).sort(),expected.sort())
+  for(const e of scene.links)for(const f of scene.links){
+    if(e.lane==null||e.lane!==f.lane||e.b.rank<f.a.rank||f.b.rank<e.a.rank)continue
+    assert.equal(e.a,f.a)
+    assert.equal(e.output,f.output)
+    assert.equal(e.conditional,f.conditional)
+  }
+  assert.deepEqual(architectureLayout(record,ix).links.map(e=>e.path),scene.links.map(e=>e.path))
+  return inspectRoutes(scene)
+}
+
+function checkImprovement(t,routes,before){
+  t.diagnostic(`${routes.edges} 条边，交叉 ${before.crossings} → ${routes.crossings}，总线长 ${before.ink} → ${routes.ink}`)
+  assert.ok(routes.crossings<=before.crossings/2)
+  assert.ok(routes.ink<before.ink*.75)
+}
+
+test('图像主干、时间和条件嵌入逐层注入，保留双输出端口及长分支',t=>{
+  const routes=branching(['image','step','mask','context'],[
+    ['time_embed',['step']],['context_embed',['context']],['patch_embed',['image']],
+    ['condition',['context_embed','time_embed'],['scale','shift']],['stem',['patch_embed','mask']],
+    ['first',['stem',['condition',1]]],['second',['first',['condition',0],'context_embed']],
+    ['third',['second',['condition',1]]],['head',['third','stem',['condition',0]]]
+  ],['head'])
+  checkImprovement(t,routes,{crossings:13,ink:7147})
+})
+
+test('多尺度双流编码、瓶颈和反向跳连的线长与交叉数量',t=>{
+  const routes=branching(['signal','context','position_input'],[
+    ['right',['context']],['left',['signal']],['position',['position_input']],
+    ['left_down',['left']],['right_down',['right']],['fusion',['left_down','position','right_down']],
+    ['latent',['fusion']],['right_up',['latent','right_down']],['left_up',['left_down','latent']],
+    ['project_right',['right_up','right']],['project_left',['left','left_up']],
+    ['merge',['project_left','project_right']]
+  ],['merge','latent'])
+  checkImprovement(t,routes,{crossings:8,ink:7142})
+})
+
+test('超出精排范围的多分支帧仍保留全部节点和跳连',t=>{
+  const root={id:1,type:'Net',path:'',inputs:['a','b','c'],outputs:['out'],inRefs:[[0,2],[1,3],[2,4]],outRefs:[[0,601]]}
+  const graph={nodes:[root],edges:[],warnings:[]}
+  for(let id=2;id<=601;id++){
+    graph.nodes.push({id,parent:1,type:'Layer',path:`branch${id%3}.block${id}`})
+    if(id>=5)graph.edges.push({from:id-3,to:id})
+    if(id>12&&id%4===0)graph.edges.push({from:id-11,to:id})
+  }
+  const {record,ix}=studioSourceIndex(graph),start=performance.now()
+  const scene=architectureLayout(record,ix)
+  t.diagnostic(`600 张卡片，${scene.links.length} 条边，布局 ${(performance.now()-start).toFixed(1)} 毫秒`)
+  assert.equal(scene.positions.size,600)
+  assert.equal(scene.links.length,graph.edges.length+4)
+  for(const e of scene.links)assert.doesNotMatch(e.path,/NaN|undefined|Infinity/)
+})
+
 function recorded(){
   const record=JSON.parse(readFileSync(new URL('../verification/stacked/demo.json',import.meta.url),'utf8'))
   const calls=new Map(), modules=new Map(record.modules.map(m=>[m.id,{...m,instances:[]}]))

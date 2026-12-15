@@ -32,8 +32,15 @@ export function studioDebugActions(debug){
 }
 
 export function studioDebugKey(event,debug){
-  if(!debug?.active||event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.isComposing||
+  if(!debug||event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.isComposing||
      event.target?.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(event.target?.tagName))return
+  if(!debug.active){
+    if(event.key==='F5'&&!event.shiftKey&&debug.open){
+      event.preventDefault();event.stopPropagation()
+      if(!event.repeat&&!debug.locked)debug.open(debug.stopOnEntry)
+    }
+    return
+  }
   const item=studioDebugActions(debug).find(a=>a.key===(event.shiftKey?'Shift+':'')+event.key)
   if(!item)return
   event.preventDefault();event.stopPropagation()
@@ -150,7 +157,7 @@ export function studioDebugDriver(api,graph,id,points,change,finish){
 
 export function useStudioDebug(React,api,graph,enabled,visible,locked,onPending,onStart,onFinish){
   const {useState,useRef,useEffect}=React
-  const [points,setPoints]=useState([]),[openToken,openForm]=useState(0),[detailToken,focusDetail]=useState(0)
+  const [points,setPoints]=useState([]),[selected,selectModule]=useState(null),[detailToken,focusDetail]=useState(0)
   const [preference,preferEntry]=useState(null),[preflightToken,requestCheck]=useState(0)
   const [state,show]=useState(studioDebugState),live=useRef(null)
   const scope=JSON.stringify([graph?.id,graph?.revision,graph?.drawing?.id,enabled])
@@ -160,7 +167,7 @@ export function useStudioDebug(React,api,graph,enabled,visible,locked,onPending,
     live.current=null;current.dispose();onPending(false)
   }
   useEffect(()=>{
-    setPoints([]);show(studioDebugState());openForm(0);focusDetail(0);preferEntry(null);requestCheck(0)
+    setPoints([]);show(studioDebugState());focusDetail(0);preferEntry(null);requestCheck(0)
     const leave=()=>live.current?.control('stop')
     window.addEventListener('pagehide',leave)
     return ()=>{
@@ -170,18 +177,17 @@ export function useStudioDebug(React,api,graph,enabled,visible,locked,onPending,
   useEffect(()=>{if(!visible)live.current?.control('stop')},[visible])
   const dismiss=()=>{if(!live.current)show(studioDebugState())}
   const stopOnEntry=studioDebugStartAtEntry(points,preference)
-  return {...state,locked:locked||state.active,breakpoints:points,openToken,detailToken,preflightToken,stopOnEntry,
+  return {...state,locked:locked||state.active,breakpoints:points,selected,selectModule,detailToken,preflightToken,stopOnEntry,
     preferEntry(value){if(!live.current&&!locked)preferEntry(value)},
     enterDetail(){focusDetail(n=>n+1)},
     open(fromEntry){
       if(!enabled||live.current||locked)return
-      dismiss();preferEntry(fromEntry);openForm(n=>n+1);requestCheck(n=>n+1)
+      dismiss();preferEntry(fromEntry);focusDetail(n=>n+1);requestCheck(n=>n+1)
     },
     setBreakpoints(next){
       if(live.current||locked||next.length>32)return
       dismiss();setPoints(next)
-      if(next.length>points.length)openForm(n=>n+1)
-      if(!next.length)preferEntry(null)
+      if(next.length!==points.length)preferEntry(null)
     },
     async start(ticket,trustPartial){
       if(live.current||!graph||!enabled||!visible||document.hidden||locked||!api.modelPaneActive?.())throw Error('请在当前模型页面确认调试。')

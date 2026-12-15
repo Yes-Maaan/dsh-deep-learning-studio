@@ -14,6 +14,7 @@
   .dls-forward-line[aria-expanded=true] .dls-forward-summary {display:none;}
 }
 .dls-forward-body {overflow:auto;overscroll-behavior:contain;padding:0 14px 10px;}
+.dls-inline-forward {display:contents;}
 .dls-forward small {font-size:12px;color:var(--dls-muted);}
 .dls-forward fieldset {padding:0;min-width:0;margin:0;border:0;}
 .dls-forward-port {border-top:1px solid var(--dls-line);margin:6px 0;padding-top:2px;}
@@ -36,15 +37,30 @@
 .dls-forward-body {scroll-padding-bottom:72px;}
 @media (max-height:660px) { .dls-forward-body>.dls-forward-actions {position:static;} }
 .dls-forward-setup {display:grid;gap:3px;margin-block:6px;padding:6px 10px;border-inline-start:3px solid var(--dls-brand);background:var(--dls-fill);}
-.dls-forward[data-preparing=true] {max-height:min(42%,370px);}
-.dls-forward[data-preparing=true] .dls-forward-setup {grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 12px;}
-.dls-forward-setup .dls-forward-points {grid-column:1/-1;grid-row:2;max-height:6em;overflow:auto;}
-.dls-forward[data-preparing=true] .dls-forward-setup>span {grid-column:1/-1;}
-.dls-forward[data-preparing=true] .dls-forward-setup>label {grid-row:1;grid-column:2;}
-@container studio (max-width:690px) {
-  .dls-forward[data-preparing=true] .dls-forward-setup {display:flex;flex-direction:column;align-items:flex-start;}
+.dls-debug-drawer {grid-row:2;grid-column:2;display:flex;flex-direction:column;width:clamp(340px,34cqw,460px);min-width:0;min-height:0;
+  background:var(--dls-surface);color:var(--dls-ink);border-left:1px solid var(--dls-stroke);font-size:12px;line-height:1.55;overflow-wrap:anywhere;}
+.dls-drawer-title {display:flex;flex:none;align-items:center;justify-content:space-between;padding:6px 12px;border-bottom:1px solid var(--dls-line);}
+.dls-drawer-title strong {font-size:13px;}
+.dls-debug-drawer .dls-forward-body {min-height:0;flex:1;scroll-padding-top:10px;}
+.dls-debug-drawer .dls-forward-body>.dls-forward-actions {position:sticky;bottom:-10px;}
+.dls-debug-drawer .dls-forward-setup {display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;}
+.dls-debug-drawer .dls-forward-setup [role=alert] {flex-basis:100%;}
+.dls-debug-drawer .dls-python label {flex-basis:230px;}
+.dls-debug-drawer .dls-python .dls-forward-path {flex-basis:100%;}
+.dls-debug-drawer [data-problem=true]:is(div) {border-left:2px solid var(--dls-error);padding-left:6px;}
+.dls-root .dls-debug-drawer input[data-problem=true] {border-color:var(--dls-error);}
+.dls-debug-drawer .dls-forward-port details {font-size:12px;color:var(--dls-muted);}
+.dls-forward-debug,.dls-breakpoints {min-height:0;overflow:auto;overscroll-behavior:contain;padding:10px 12px;}
+.dls-breakpoints {display:flex;flex-direction:column;gap:10px;}
+.dls-breakpoints button {margin-right:4px;}
+.dls-breakpoints button[aria-pressed=true] {border-color:var(--dls-error);color:var(--dls-error);}
+.dls-root .dls-breakpoints input[type=number] {width:74px;}
+.dls-breakpoints .dls-forward-points {display:grid;gap:8px;}
+.dls-breakpoints .dls-forward-points>div {border-top:1px solid var(--dls-line);padding-top:8px;}
+.dls-breakpoints .dls-forward-points code {flex-basis:100%;}
+@container studio (max-width:780px) {
+  .dls-debug-drawer {grid-column:1;justify-self:end;width:min(390px,100%);z-index:4;box-shadow:-6px 0 16px color-mix(in srgb,var(--dls-ink) 8%,transparent);}
 }
-.dls-forward.dls-forward-debug {max-height:min(34%,20em);overflow:auto;overscroll-behavior:contain;}
 .dls-forward-controls,.dls-forward-points,.dls-forward-points>div,.dls-forward-tensors {display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;min-width:0;}
 .dls-forward-controls {flex:none;padding:5px 12px;border-bottom:1px solid var(--dls-line);}
 .dls-forward-controls strong,.dls-forward-points strong {color:var(--dls-brand);}

@@ -430,6 +430,26 @@ function archColumns(nodes, inputs, links, streams, widths) {
   }
   return {nodes,links,width:width+2*pad,height:height+(far?26:0)}
 }
+// Pack boundary cards in port order. Balance a crowded cluster around its
+// targets without moving the well-separated inputs to either side of it.
+function archPack(plan){
+  const packs=[]
+  let x=0
+  for(const item of plan){
+    item.x=x
+    const pack={total:item.aim-x-item.n.width/2,count:1}
+    x+=item.n.width+26
+    while(packs.length && packs.at(-1).mean>pack.total/pack.count){
+      const last=packs.pop();pack.total+=last.total;pack.count+=last.count
+    }
+    pack.mean=pack.total/pack.count;packs.push(pack)
+  }
+  let i=0
+  for(const pack of packs)for(let k=0;k<pack.count;k++){
+    const {n,x}=plan[i++];n.x=x+pack.mean
+  }
+}
+
 // Keep cards in model order for tracing and keyboard navigation. Only their
 // coordinates change. A late external input belongs beside its first producer
 // row, just below the port that reads it. Other rows keep a common centreline.
@@ -490,25 +510,8 @@ function archPlaceInputs(rows,inputs,outputs,links) {
   for(const [rank,plan] of placements){
     const row=rows[rank],fixed=row.items.filter(n=>!n.field || (n.field==='outputs'&&!returns.get(n)?.length))
     plan.sort((a,b)=>a.aim-b.aim)
-    // Pack simultaneous boundary inputs in receiver order, shifting a crowded
-    // cluster evenly rather than pushing every following input to one side.
-    if(!fixed.length){
-      const packs=[]
-      let x=0
-      for(const item of plan){
-        item.x=x
-        const pack={total:item.aim-x-item.n.width/2,count:1}
-        x+=item.n.width+26
-        while(packs.length && packs.at(-1).mean>pack.total/pack.count){
-          const last=packs.pop();pack.total+=last.total;pack.count+=last.count
-        }
-        pack.mean=pack.total/pack.count;packs.push(pack)
-      }
-      let i=0
-      for(const pack of packs)for(let k=0;k<pack.count;k++){
-        const {n,x}=plan[i++];n.x=x+pack.mean
-      }
-    }else{
+    if(!fixed.length)archPack(plan)
+    else{
       let left=Math.min(...fixed.map(n=>n.x)),right=Math.max(...fixed.map(n=>n.x+n.width))
       const mid=(left+right)/2
       for(const {n,aim} of plan.filter(v=>v.aim<mid).reverse()){
@@ -566,7 +569,37 @@ function archTracks(row) {
   row.tracks=tracks.length
 }
 
-function archRoute(nodes,rows,links){
+// Keep a skip connection in a free vertical corridor across just the rows
+// it spans. A connection spanning several rows needs the *same* gap in all
+// of them. Distinct trunks with overlapping lifetimes need separate lanes.
+function archCorridor(route,nodes,links,lanes,fallback){
+  if(route.feedback)return fallback
+  const blocked=[]
+  for(const n of nodes)if(n.rank>route.lo&&n.rank<route.hi)blocked.push([n.x-12,n.x+n.width+12])
+  for(const lane of lanes)if(lane.hi>=route.lo&&lane.lo<=route.hi)blocked.push([lane.x-12,lane.x+12])
+  const start=route.edges[0]
+  for(const e of links){
+    // A free gap between cards is not free if it continues another port's
+    // vertical stem in the first or last channel.
+    if(e.a.rank===route.lo && (e.a!==start.a||e.output!==start.output||!!e.conditional!==!!start.conditional))
+      blocked.push([e.x1-10,e.x1+10])
+    if(e.b.rank===route.hi&&!route.edges.includes(e))blocked.push([e.x2-10,e.x2+10])
+  }
+  const points=route.edges.flatMap(e=>[e.x1,e.x2]).sort((a,b)=>a-b)
+  const middle=points[Math.floor(points.length/2)]
+  let low=middle,high=middle
+  blocked.sort((a,b)=>a[0]-b[0])
+  for(const [l,r] of blocked)if(l<high&&high<r)high=r
+  for(let i=blocked.length-1;i>=0;i--){
+    const [l,r]=blocked[i]
+    if(l<low&&low<r)low=l
+  }
+  const cost=x=>points.reduce((total,p)=>total+Math.abs(x-p),0)
+  const delta=cost(low)-cost(high)
+  return delta<0||delta===0&&route.side==='left'?low:high
+}
+
+function archRoute(nodes,rows,links,local=false){
   const sides={left:[],right:[]}
   let left=Infinity,right=-Infinity
   for(const n of nodes){left=Math.min(left,n.x);right=Math.max(right,n.x+n.width)}
@@ -586,18 +619,25 @@ function archRoute(nodes,rows,links){
     const key=`${origin(e,i)}/${side}`
     if(!routes.has(key))routes.set(key,{side,edges:[],lo:e.a.rank,hi:e.a.rank})
     const route=routes.get(key)
+    if(e.feedback)route.feedback=true
     route.lo=Math.min(route.lo,e.b.rank);route.hi=Math.max(route.hi,e.b.rank);route.edges.push(e)
   }
-  for(const route of [...routes.values()].sort((a,b)=>a.lo-b.lo||a.hi-b.hi)){
+  const occupied=[]
+  for(const route of [...routes.values()].sort((a,b)=>
+    (local&&Number(!!b.feedback)-Number(!!a.feedback))||a.lo-b.lo||a.hi-b.hi)){
     const lanes=sides[route.side]
     let i=lanes.length>256?-1:lanes.findIndex(last=>last<route.lo)
     if(i<0)i=lanes.length
     lanes[i]=route.hi
-    const x=route.side==='left'?left-22-i*15:right+22+i*15
+    const outer=route.side==='left'?left-22-i*15:right+22+i*15
+    const x=local?archCorridor(route,nodes,links,occupied,outer):outer
+    if(local)occupied.push({x,lo:route.lo,hi:route.hi})
     for(const e of route.edges)e.lane=x
   }
   const margin=lanes=>lanes.length?30+(lanes.length-1)*15:0
-  const dx=margin(sides.left)-left,width=right-left+margin(sides.left)+margin(sides.right)
+  if(local)for(const {x} of occupied){left=Math.min(left,x-8);right=Math.max(right,x+8)}
+  else {left-=margin(sides.left);right+=margin(sides.right)}
+  const dx=-left,width=right-left
   for(const n of nodes)n.x+=dx
   // A cycle closing at a first or last rank needs its own outer gutter.
   const bottom={tracks:0},top=rows.at(-1)
@@ -634,6 +674,93 @@ function archRoute(nodes,rows,links){
     e.path=`M${e.x1} ${e.a.y}V${bend}${via}H${e.x2}V${e.b.y+e.b.height+3}`
   }
   return {nodes,links,width,height}
+}
+
+// Evaluate the routed geometry, not just inversions of card centres. Shared
+// fan-outs cost no crossing, and crossings at a common position count once.
+function archRouteCost(scene,rows){
+  const horizontal=[],vertical=[],crossings=new Set()
+  let length=0
+  function bar(x,z,y,i){
+    if(x!==z)horizontal.push([Math.min(x,z),Math.max(x,z),y,i])
+    length+=Math.abs(z-x)
+  }
+  function stem(x,y,z,i){
+    if(y!==z)vertical.push([x,Math.min(y,z),Math.max(y,z),i])
+    length+=Math.abs(y-z)
+  }
+  for(const [i,e] of scene.links.entries()){
+    const turn=rows[e.a.rank].top-20-14*(e.track||0)
+    const end=e.lane==null?turn:(rows[e.b.rank-1]?.top??scene.height)-20-14*(e.endTrack||0)
+    stem(e.x1,e.a.y,turn,i)
+    bar(e.x1,e.lane??e.x2,turn,i)
+    if(e.lane!=null){stem(e.lane,turn,end,i);bar(e.lane,e.x2,end,i)}
+    stem(e.x2,end,e.b.y+e.b.height+3,i)
+  }
+  for(const [l,r,y,i] of horizontal)for(const [x,t,b,j] of vertical){
+    if(x<=l||x>=r||y<=t||y>=b||i===j)continue
+    const a=scene.links[i],other=scene.links[j]
+    if(a.a===other.a && a.output===other.output && (a.output!=null||a.a.outputs.length===1) && !!a.conditional===!!other.conditional)continue
+    crossings.add(`${x}/${y}`)
+  }
+  return {crossings:crossings.size,length}
+}
+
+// Sort coordinates, never the calls or their ports. Account for both ends
+// of each wire so a multi-output producer can guide the next row as well.
+function archSweep(rows,links,forward){
+  const adjacent=new Map()
+  for(const e of links)if(!e.feedback){
+    const n=forward?e.b:e.a
+    if(!adjacent.has(n))adjacent.set(n,[])
+    adjacent.get(n).push(e)
+  }
+  for(const row of forward?rows:[...rows].reverse()){
+    if(row.items.length<2)continue
+    const ranked=row.items.map(n=>{
+      let sum=0,total=0
+      for(const e of adjacent.get(n)||[]){
+        const shift=archPort(e.a,true,e.output)-archPort(e.b,false,e.input)
+        const weight=1/(e.b.rank-e.a.rank)
+        sum+=shift*weight;total+=weight
+      }
+      return {n,aim:n.x+n.width/2+(total?(forward?sum:-sum)/total:0)}
+    })
+    ranked.sort((a,b)=>a.aim-b.aim||a.n.x-b.n.x)
+    if(row.items.every(n=>n.field)){archPack(ranked);continue}
+    let x=Math.min(...row.items.map(n=>n.x))
+    for(const {n} of ranked){
+      n.x=x;x+=n.width+26
+    }
+  }
+}
+
+function archSelectRoute(nodes,rows,links){
+  // Bound the pairwise crossing check and reserve the fast path for chains.
+  if(links.length>120||nodes.length>96||!rows.some(row=>row.items.length>1&&row.items.some(n=>!n.field)))return archRoute(nodes,rows,links)
+  let best,score,initial
+  function consider(local){
+    const copies=new Map(nodes.map(n=>[n,{...n}]))
+    const trialRows=rows.map(row=>({...row,items:row.items.map(n=>copies.get(n))}))
+    const trialLinks=links.map(e=>({...e,a:copies.get(e.a),b:copies.get(e.b)}))
+    const trial=archRoute([...copies.values()],trialRows,trialLinks,local)
+    const cost=archRouteCost(trial,trialRows)
+    initial??=cost
+    if(cost.length<=initial.length && (!score || cost.crossings<score.crossings ||
+      cost.crossings===score.crossings&&cost.length<score.length)){
+      best=trial;score=cost
+    }
+  }
+  consider(false)
+  // A straight residual chain with one delayed input can already have a
+  // single aligned rail and zero crossings. Keep that rail continuous.
+  if(!initial.crossings&&!rows.some(row=>row.items.filter(n=>!n.field).length>1))return best
+  consider(true)
+  for(const forward of [true,false]){
+    archSweep(rows,links,forward)
+    consider(true)
+  }
+  return best
 }
 
 function archArrange(inputs, cards, outputs, links) {
@@ -691,7 +818,7 @@ function archArrange(inputs, cards, outputs, links) {
     }
   }
   archPlaceInputs(rows,inputs,outputs,links)
-  return archRoute(nodes,rows,links)
+  return columns?archRoute(nodes,rows,links):archSelectRoute(nodes,rows,links)
 }
 
 // Collapse parallel evidence at frame boundaries. Multiple descendants may

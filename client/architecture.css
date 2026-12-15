@@ -121,19 +121,7 @@
 @container archviewport (max-width:670px) {
   .dls-arch .arch-formula {width:calc(100% - 16px);top:auto;bottom:8px;max-height:38%;}
 }
-.dls-arch .arch-condition, .dls-arch .arch-condition label { display:inline-flex; align-items:center; gap:4px; }
-.dls-arch .arch-actions code.arch-break-path {flex:0 1 auto;max-width:clamp(100px,30%,420px);min-width:0;}
-.dls-arch .arch-points-count {font-variant-numeric:tabular-nums;white-space:nowrap;}
-.dls-arch .arch-condition input { width:72px; padding:3px 4px; min-height:27px; font:12px var(--dls-mono); }
-.dls-arch .arch-condition [aria-pressed=true] { border-color:var(--dls-error); color:var(--dls-error); font-weight:600; }
-.dls-arch .arch-measured {
-  display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 12px; margin:0 10px 6px; padding:4px 8px;
-  border-left:3px solid var(--dls-line); overflow-wrap:anywhere;
-}
-.dls-arch .arch-measured:has(strong) { color:var(--dls-ink); border-color:var(--dls-success); }
-.dls-arch .arch-measured[data-hit=true] { border-color:var(--dls-error); background:color-mix(in srgb,var(--dls-error) 7%,transparent); }
-.dls-arch .arch-measured [data-current=true] b { color:var(--dls-error); text-decoration:underline; }
-.dls-arch .arch-measured code { display:inline-block; max-width:100%; margin-right:8px; white-space:normal; font:12px var(--dls-mono); }
+.dls-arch .arch-tools [aria-expanded=true] {color:var(--dls-brand);border-color:var(--dls-brand);background:var(--dls-accent);}
 .dls-arch .arch-break { color:var(--dls-muted); }
 .dls-arch .arch-break rect { fill:var(--dls-surface); stroke:currentColor; }
 .dls-arch .arch-break circle { stroke:currentColor; fill:none; stroke-width:1.6; }
@@ -149,3 +137,12 @@
 .dls-arch .arch-svg .arch-end[data-pause][role=button] > rect:not([class]) {
   stroke:var(--dls-error); stroke-width:5; filter:drop-shadow(0 0 4px var(--dls-error));
 }
+.dls-arch .arch-ports [data-live] rect { fill:var(--paper); stroke:var(--rim); stroke-dasharray:3 3; }
+.dls-arch .arch-svg .arch-end[data-live=paired][role=button] > rect:not([class]),
+.dls-arch .arch-ports [data-live=paired] > rect { fill:var(--arch-linked); stroke:var(--arch-active-ink); stroke-dasharray:none; }
+.dls-arch .arch-svg .arch-end[data-live=current][role=button] > rect:not([class]),
+.dls-arch .arch-ports [data-live=current] > rect { fill:var(--arch-active-ink); stroke-dasharray:none; }
+.dls-arch .arch-svg :is(.arch-end,.arch-ports g)[data-live=current] > text:is(.arch-port-title,.arch-shape) { fill:var(--arch-selected); font-weight:750; }
+.dls-arch .arch-ports [data-live=current] circle { stroke:var(--arch-active-ink); fill:var(--arch-selected); stroke-width:2; }
+.dls-arch .arch-ports [data-live=paired] circle { stroke:var(--arch-active-ink); fill:var(--arch-linked); }
+.dls-arch .arch-svg .arch-end:is([data-live=pending],[data-live=missing]) > rect { stroke-dasharray:4 3; }

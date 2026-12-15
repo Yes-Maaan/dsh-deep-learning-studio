@@ -188,6 +188,26 @@ function archColumns(nodes, inputs, links, streams, widths) {
   }
   return {nodes,links,width:width+2*pad,height:height+(far?26:0)}
 }
+// Pack boundary cards in port order. Balance a crowded cluster around its
+// targets without moving the well-separated inputs to either side of it.
+function archPack(plan){
+  const packs=[]
+  let x=0
+  for(const item of plan){
+    item.x=x
+    const pack={total:item.aim-x-item.n.width/2,count:1}
+    x+=item.n.width+26
+    while(packs.length && packs.at(-1).mean>pack.total/pack.count){
+      const last=packs.pop();pack.total+=last.total;pack.count+=last.count
+    }
+    pack.mean=pack.total/pack.count;packs.push(pack)
+  }
+  let i=0
+  for(const pack of packs)for(let k=0;k<pack.count;k++){
+    const {n,x}=plan[i++];n.x=x+pack.mean
+  }
+}
+
 // Keep cards in model order for tracing and keyboard navigation. Only their
 // coordinates change. A late external input belongs beside its first producer
 // row, just below the port that reads it. Other rows keep a common centreline.
@@ -248,25 +268,8 @@ function archPlaceInputs(rows,inputs,outputs,links) {
   for(const [rank,plan] of placements){
     const row=rows[rank],fixed=row.items.filter(n=>!n.field || (n.field==='outputs'&&!returns.get(n)?.length))
     plan.sort((a,b)=>a.aim-b.aim)
-    // Pack simultaneous boundary inputs in receiver order, shifting a crowded
-    // cluster evenly rather than pushing every following input to one side.
-    if(!fixed.length){
-      const packs=[]
-      let x=0
-      for(const item of plan){
-        item.x=x
-        const pack={total:item.aim-x-item.n.width/2,count:1}
-        x+=item.n.width+26
-        while(packs.length && packs.at(-1).mean>pack.total/pack.count){
-          const last=packs.pop();pack.total+=last.total;pack.count+=last.count
-        }
-        pack.mean=pack.total/pack.count;packs.push(pack)
-      }
-      let i=0
-      for(const pack of packs)for(let k=0;k<pack.count;k++){
-        const {n,x}=plan[i++];n.x=x+pack.mean
-      }
-    }else{
+    if(!fixed.length)archPack(plan)
+    else{
       let left=Math.min(...fixed.map(n=>n.x)),right=Math.max(...fixed.map(n=>n.x+n.width))
       const mid=(left+right)/2
       for(const {n,aim} of plan.filter(v=>v.aim<mid).reverse()){
@@ -324,7 +327,37 @@ function archTracks(row) {
   row.tracks=tracks.length
 }
 
-function archRoute(nodes,rows,links){
+// Keep a skip connection in a free vertical corridor across just the rows
+// it spans. A connection spanning several rows needs the *same* gap in all
+// of them. Distinct trunks with overlapping lifetimes need separate lanes.
+function archCorridor(route,nodes,links,lanes,fallback){
+  if(route.feedback)return fallback
+  const blocked=[]
+  for(const n of nodes)if(n.rank>route.lo&&n.rank<route.hi)blocked.push([n.x-12,n.x+n.width+12])
+  for(const lane of lanes)if(lane.hi>=route.lo&&lane.lo<=route.hi)blocked.push([lane.x-12,lane.x+12])
+  const start=route.edges[0]
+  for(const e of links){
+    // A free gap between cards is not free if it continues another port's
+    // vertical stem in the first or last channel.
+    if(e.a.rank===route.lo && (e.a!==start.a||e.output!==start.output||!!e.conditional!==!!start.conditional))
+      blocked.push([e.x1-10,e.x1+10])
+    if(e.b.rank===route.hi&&!route.edges.includes(e))blocked.push([e.x2-10,e.x2+10])
+  }
+  const points=route.edges.flatMap(e=>[e.x1,e.x2]).sort((a,b)=>a-b)
+  const middle=points[Math.floor(points.length/2)]
+  let low=middle,high=middle
+  blocked.sort((a,b)=>a[0]-b[0])
+  for(const [l,r] of blocked)if(l<high&&high<r)high=r
+  for(let i=blocked.length-1;i>=0;i--){
+    const [l,r]=blocked[i]
+    if(l<low&&low<r)low=l
+  }
+  const cost=x=>points.reduce((total,p)=>total+Math.abs(x-p),0)
+  const delta=cost(low)-cost(high)
+  return delta<0||delta===0&&route.side==='left'?low:high
+}
+
+function archRoute(nodes,rows,links,local=false){
   const sides={left:[],right:[]}
   let left=Infinity,right=-Infinity
   for(const n of nodes){left=Math.min(left,n.x);right=Math.max(right,n.x+n.width)}
@@ -344,18 +377,25 @@ function archRoute(nodes,rows,links){
     const key=`${origin(e,i)}/${side}`
     if(!routes.has(key))routes.set(key,{side,edges:[],lo:e.a.rank,hi:e.a.rank})
     const route=routes.get(key)
+    if(e.feedback)route.feedback=true
     route.lo=Math.min(route.lo,e.b.rank);route.hi=Math.max(route.hi,e.b.rank);route.edges.push(e)
   }
-  for(const route of [...routes.values()].sort((a,b)=>a.lo-b.lo||a.hi-b.hi)){
+  const occupied=[]
+  for(const route of [...routes.values()].sort((a,b)=>
+    (local&&Number(!!b.feedback)-Number(!!a.feedback))||a.lo-b.lo||a.hi-b.hi)){
     const lanes=sides[route.side]
     let i=lanes.length>256?-1:lanes.findIndex(last=>last<route.lo)
     if(i<0)i=lanes.length
     lanes[i]=route.hi
-    const x=route.side==='left'?left-22-i*15:right+22+i*15
+    const outer=route.side==='left'?left-22-i*15:right+22+i*15
+    const x=local?archCorridor(route,nodes,links,occupied,outer):outer
+    if(local)occupied.push({x,lo:route.lo,hi:route.hi})
     for(const e of route.edges)e.lane=x
   }
   const margin=lanes=>lanes.length?30+(lanes.length-1)*15:0
-  const dx=margin(sides.left)-left,width=right-left+margin(sides.left)+margin(sides.right)
+  if(local)for(const {x} of occupied){left=Math.min(left,x-8);right=Math.max(right,x+8)}
+  else {left-=margin(sides.left);right+=margin(sides.right)}
+  const dx=-left,width=right-left
   for(const n of nodes)n.x+=dx
   // A cycle closing at a first or last rank needs its own outer gutter.
   const bottom={tracks:0},top=rows.at(-1)
@@ -392,6 +432,93 @@ function archRoute(nodes,rows,links){
     e.path=`M${e.x1} ${e.a.y}V${bend}${via}H${e.x2}V${e.b.y+e.b.height+3}`
   }
   return {nodes,links,width,height}
+}
+
+// Evaluate the routed geometry, not just inversions of card centres. Shared
+// fan-outs cost no crossing, and crossings at a common position count once.
+function archRouteCost(scene,rows){
+  const horizontal=[],vertical=[],crossings=new Set()
+  let length=0
+  function bar(x,z,y,i){
+    if(x!==z)horizontal.push([Math.min(x,z),Math.max(x,z),y,i])
+    length+=Math.abs(z-x)
+  }
+  function stem(x,y,z,i){
+    if(y!==z)vertical.push([x,Math.min(y,z),Math.max(y,z),i])
+    length+=Math.abs(y-z)
+  }
+  for(const [i,e] of scene.links.entries()){
+    const turn=rows[e.a.rank].top-20-14*(e.track||0)
+    const end=e.lane==null?turn:(rows[e.b.rank-1]?.top??scene.height)-20-14*(e.endTrack||0)
+    stem(e.x1,e.a.y,turn,i)
+    bar(e.x1,e.lane??e.x2,turn,i)
+    if(e.lane!=null){stem(e.lane,turn,end,i);bar(e.lane,e.x2,end,i)}
+    stem(e.x2,end,e.b.y+e.b.height+3,i)
+  }
+  for(const [l,r,y,i] of horizontal)for(const [x,t,b,j] of vertical){
+    if(x<=l||x>=r||y<=t||y>=b||i===j)continue
+    const a=scene.links[i],other=scene.links[j]
+    if(a.a===other.a && a.output===other.output && (a.output!=null||a.a.outputs.length===1) && !!a.conditional===!!other.conditional)continue
+    crossings.add(`${x}/${y}`)
+  }
+  return {crossings:crossings.size,length}
+}
+
+// Sort coordinates, never the calls or their ports. Account for both ends
+// of each wire so a multi-output producer can guide the next row as well.
+function archSweep(rows,links,forward){
+  const adjacent=new Map()
+  for(const e of links)if(!e.feedback){
+    const n=forward?e.b:e.a
+    if(!adjacent.has(n))adjacent.set(n,[])
+    adjacent.get(n).push(e)
+  }
+  for(const row of forward?rows:[...rows].reverse()){
+    if(row.items.length<2)continue
+    const ranked=row.items.map(n=>{
+      let sum=0,total=0
+      for(const e of adjacent.get(n)||[]){
+        const shift=archPort(e.a,true,e.output)-archPort(e.b,false,e.input)
+        const weight=1/(e.b.rank-e.a.rank)
+        sum+=shift*weight;total+=weight
+      }
+      return {n,aim:n.x+n.width/2+(total?(forward?sum:-sum)/total:0)}
+    })
+    ranked.sort((a,b)=>a.aim-b.aim||a.n.x-b.n.x)
+    if(row.items.every(n=>n.field)){archPack(ranked);continue}
+    let x=Math.min(...row.items.map(n=>n.x))
+    for(const {n} of ranked){
+      n.x=x;x+=n.width+26
+    }
+  }
+}
+
+function archSelectRoute(nodes,rows,links){
+  // Bound the pairwise crossing check and reserve the fast path for chains.
+  if(links.length>120||nodes.length>96||!rows.some(row=>row.items.length>1&&row.items.some(n=>!n.field)))return archRoute(nodes,rows,links)
+  let best,score,initial
+  function consider(local){
+    const copies=new Map(nodes.map(n=>[n,{...n}]))
+    const trialRows=rows.map(row=>({...row,items:row.items.map(n=>copies.get(n))}))
+    const trialLinks=links.map(e=>({...e,a:copies.get(e.a),b:copies.get(e.b)}))
+    const trial=archRoute([...copies.values()],trialRows,trialLinks,local)
+    const cost=archRouteCost(trial,trialRows)
+    initial??=cost
+    if(cost.length<=initial.length && (!score || cost.crossings<score.crossings ||
+      cost.crossings===score.crossings&&cost.length<score.length)){
+      best=trial;score=cost
+    }
+  }
+  consider(false)
+  // A straight residual chain with one delayed input can already have a
+  // single aligned rail and zero crossings. Keep that rail continuous.
+  if(!initial.crossings&&!rows.some(row=>row.items.filter(n=>!n.field).length>1))return best
+  consider(true)
+  for(const forward of [true,false]){
+    archSweep(rows,links,forward)
+    consider(true)
+  }
+  return best
 }
 
 function archArrange(inputs, cards, outputs, links) {
@@ -449,7 +576,7 @@ function archArrange(inputs, cards, outputs, links) {
     }
   }
   archPlaceInputs(rows,inputs,outputs,links)
-  return archRoute(nodes,rows,links)
+  return columns?archRoute(nodes,rows,links):archSelectRoute(nodes,rows,links)
 }
 
 // Collapse parallel evidence at frame boundaries. Multiple descendants may
@@ -723,13 +850,15 @@ export function architectureBreakpoint(debug,path,kind,occurrence){
 export function architectureObservation(debug,path){
   if(!debug || typeof path!=='string')return null
   const hit=debug.status==='paused' && debug.current?.paused && debug.current.path===path ? debug.current : null
-  const pair=debug.byPath.get(path)
+  const pair=debug.byPath?.get(path)
   const enter=hit?.kind==='enter' ? hit : pair?.enter
   const exit=hit?.kind==='exit' ? hit : pair?.exit
   const call=hit || enter || exit
   if(!call || call.path!==path)return null
-  const matches=e=>e?.path===path && e.callId===call.callId && e.occurrence===call.occurrence
-  return {call,hit,enter:matches(enter)?enter:null,exit:hit?.kind!=='enter' && matches(exit)?exit:null}
+  const matches=(e,kind)=>e?.kind===kind && e.path===path && e.callId===call.callId && e.occurrence===call.occurrence
+  const ordered=!enter || !exit || enter.seq<exit.seq
+  return {call,hit,enter:matches(enter,'enter') && (call===enter || ordered)?enter:null,
+    exit:hit?.kind!=='enter' && matches(exit,'exit') && (call===exit || ordered)?exit:null}
 }
 
 export function architectureMeasuredLabel(event,width,t=text=>text){
@@ -743,15 +872,92 @@ export function architectureMeasuredLabel(event,width,t=text=>text){
   return `${t('实测')} ${first}${first===shapes[0]?'':'…'}${suffix}`
 }
 
-// Root modules can be flattened into boundary ports. For a large expanded
-// frame keep its header visible instead of fitting a tiny copy of the graph.
-export function architecturePausePoint(scene,id,kind){
+// The recorder flattens tensors only. A positional gap may be a scalar or
+// optional argument, so neither array position nor equal shapes identify a port.
+export function architectureLivePorts(call,field,observed,flow,t=text=>text){
+  if(!observed?.hit || observed.hit.path!==call.m.path)return null
+  const input=field==='inputs',kind=input?'enter':'exit',event=observed[kind]
+  const known=flow?.nodes[call.id]?.[field], names=call[field] || []
+  const attention=call.m.operator?.kind==='MultiheadAttention'
+  const count=known?.length || Math.max(names.length,input&&attention?3:1)
+  const labels=Array.from({length:count},(_,i)=>known?.[i]?.name || names[i] ||
+    (input&&attention&&['query','key','value'][i]) || `${t(input?'输入':'输出')} ${i+1}`)
+  const bound=new Map()
+  for(const tensor of event?.tensors || []){
+    if(count===1 && event.tensors.length>1 && !attention)break
+    const path=tensor.path
+    const index=(input?/^args\[(\d+)\]$/:/^outputs\[(\d+)\]$/).exec(path)
+    const kw=input && /^kwargs\[(['"])([^'"]+)\1\]$/.exec(path)
+    let i=-1
+    if(index && (input || count>1 || attention))i=Number(index[1])
+    else if(!input && count===1 && path==='outputs')i=0
+    else if(kw && labels.indexOf(kw[2])===labels.lastIndexOf(kw[2]))i=labels.indexOf(kw[2])
+    if(i<0 || i>=count || known?.[i]?.control || known?.[i]?.isNone)continue
+    bound.set(i,bound.has(i)?null:tensor)
+  }
+  return labels.map((name,i)=>{
+    const tensor=bound.get(i), pending=!input && observed.hit.kind==='enter'
+    const state=pending?'pending':!tensor?'missing':observed.hit.kind===kind?'current':'paired'
+    const value=pending?t('待计算'):tensor?archShape(tensor):!event?t('未采集'):event.tensors.length?t('未对应'):t('无张量')
+    const title=[name,tensor&&t('实测'),value,tensor?.path,tensor?.dtype].filter(Boolean).join(' · ')
+    return {name,state,value,title}
+  })
+}
+
+function archLiveFit(label,width){
+  if(archExtent(label)<=width)return label
+  let short='',remaining=width-archExtent('…')
+  for(const ch of label){
+    remaining-=archExtent(ch)
+    if(remaining<0)break
+    short+=ch
+  }
+  return short+'…'
+}
+
+export function architectureLiveLabel(port,width,t=text=>text){
+  const {name,state,value}=port
+  const measured=state==='current'||state==='paired'
+  const full=`${name} · ${measured?t('实测')+' ':''}${value}`
+  if(archExtent(full)<=width)return full
+  const available=width-archExtent(value+' ')
+  if(available>=archExtent(name)||available>=25)return `${archLiveFit(name,available)} ${value}`
+  return archLiveFit(value,width)
+}
+
+// The expanded attention illustration has fixed Q/K/V and primary output
+// slots. Its mathematical internals remain static even while paused.
+export function architectureLiveAttention(model,observed,flow,t=text=>text){
+  const inputs=architectureLivePorts(model.call,'inputs',observed,flow,t)
+  if(!inputs)return model
+  const outputs=architectureLivePorts(model.call,'outputs',observed,flow,t)
+  const ports={Q:inputs[0],K:inputs[1],V:inputs[2],out:outputs[0]}
+  const nodes=model.nodes.map(node=>{
+    const port=ports[node.id]
+    if(!port)return node
+    const measured=port.state==='current'||port.state==='paired'
+    return {...node,title:measured?`${node.title} · ${t('实测')}`:node.title,subtitle:port.value,
+      origin:port.title,tone:port.state==='current'?'gold':measured?'mint':'sky'}
+  })
+  return {...model,nodes,note:t('仅边界显示本次观测，内部为静态示意')}
+}
+
+// In expanded frames the boundary can be several screens from the header.
+export function architecturePausePoint(scene,id,kind,observed,flow){
   const point=scene.positions.get(id)
-  if(point)return point
-  if(scene.root?.id!==id)return null
+  const group=point?.node.inside || (scene.root?.id===id?scene:null)
+  if(!group)return point||null
+  const left=point?point.x-group.width/2:0,top=point?point.y+point.node.header/2+4:0
+  if(group.attention){
+    const port=group.attention.nodes.find(n=>n.id===(kind==='enter'?'K':'out'))
+    return port?{x:left+port.x,y:top+port.y,node:{width:port.w,height:port.h}}:point
+  }
   const field=kind==='enter'?'inputs':'outputs'
-  const node=scene.nodes.find(n=>n.field===field && n.port===0)
-  return node ? {x:node.x+node.width/2,y:node.y+node.height/2,node} : null
+  const ends=group.nodes.filter(n=>n.field===field)
+  if(!ends.length)return point||null
+  const live=architectureLivePorts(ends[0].call,field,observed,flow)
+  const node=ends.find(n=>live?.[n.port]?.state==='current')||ends[0]
+  return {x:left+node.x+node.width/2,y:top+node.y+node.height/2,node}
 }
 
 export function createArchitecture(React, api, Formula) {
@@ -790,6 +996,7 @@ export function createArchitecture(React, api, Formula) {
     const activePort=portFocus?.atSelection===selected ? portFocus : null
     useLayoutEffect(()=>{if(portFocus && portFocus.atSelection!==selected)markPort(null)},[portFocus,selected])
     const [table,setTable]=useState(false)
+    const [showTools,setShowTools]=useState(false)
     const [page,setPage]=useState(0)
     const [formula,show] = useState(null)
     const [view,move] = useState({x:0,y:0,z:1})
@@ -938,7 +1145,7 @@ export function createArchitecture(React, api, Formula) {
       focus.current = null
       function position({w,h}) {
         if(pendingPause.current?.id===target){
-          const hit=architecturePausePoint(scene,target,pendingPause.current.kind)
+          const hit=architecturePausePoint(scene,target,pendingPause.current.kind,architectureObservation(debug,pause?.path),flow)
           pendingPause.current=null
           if(hit)return revealPause(hit)
         }
@@ -991,10 +1198,10 @@ export function createArchitecture(React, api, Formula) {
       locate()
     },[record,ix,active,locateToken,selected,scene.root])
     function followPause(){
-      markPort(null);show(null);setTable(false)
+      markPort(null);pickInput(null);show(null);setTable(false);setShowTools(false)
       previousSelection.current=pausedId
       select(pausedId)
-      const point=architecturePausePoint(scene,pausedId,pause.kind)
+      const point=architecturePausePoint(scene,pausedId,pause.kind,architectureObservation(debug,pause.path),flow)
       if(point)revealPause(point)
       else {
         pendingPause.current={id:pausedId,kind:pause.kind}
@@ -1052,34 +1259,54 @@ export function createArchitecture(React, api, Formula) {
         h('title',null,label),h('rect',{width:28,height:24,rx:8}),
         h('circle',{cx:7,cy:12,r:4}),text(19,16,t(kind==='enter'?'入':'出'),'arch-port-title'))
     }
+    // A paused invocation owns exactly one pair of boundaries. Reuse its
+    // mapping across every visible port, including the ends of expanded groups.
+    const liveBoundaries={}
+    function livePorts(call,field,observed){
+      if(!observed?.hit)return null
+      return liveBoundaries[field]??=architectureLivePorts(call,field,observed,flow,t)
+    }
     function ends(n,colour) {
-      const name=debug && (debug.active||debug.id)?`${n.name} · ${t('静态')}`:n.name
-      const label = `${name} ${n.shape}`
+      const observed=architectureObservation(debug,n.call.m?.path)
+      const live=livePorts(n.call,n.field,observed)?.[n.port]
+      const withMarker=debug && n.port===0 && n.call===scene.root
+      const width=n.width-(withMarker?32:16),x=n.width/2+(withMarker?8:0)
+      const name=live?archLiveFit(live.name,width):debug && (debug.active||debug.id)?`${n.name} · ${t('静态')}`:n.name
+      const measured=live?.state==='current'||live?.state==='paired'
+      const value=live?archLiveFit(measured && archExtent(`${t('实测')} ${live.value}`)<=width?`${t('实测')} ${live.value}`:live.value,width):n.shape
+      const label=live?`${n.name} · ${live.title}`:`${name} ${n.shape}`
       const canTrace=n.field==='inputs' && (n.port<n.call.inputs?.length ||
         (record.static && !!traceStudioInput(record,ix,n.call.id,null,undefined,flow).inputs[n.port]))
       const pressed=colour==='selected'
       const end=h('g',{key:n.id,className:'arch-end',transform:at(n.x,n.y),'data-tone':n.tone,'data-flow':colour,
-        'data-pause':debug && n.call.id===pausedId && n.field===(pause.kind==='enter'?'inputs':'outputs') || undefined,
+        'data-pause':live?.state==='current'||undefined,'data-live':live?.state,
         ...action(`${t(canTrace?'追踪':'选择')}${label}`,()=>{
           if(pressed)return chooseInput(null,null)
           if(canTrace)return chooseInput(n.call.id,n.port)
           pickInput(null);show(null)
           markPort({scopeId:n.call.id,index:n.port,field:n.field,atSelection:n.call.id});select(n.call.id)
         },{'aria-pressed':pressed})},
-        h('title',null,`${name} · ${portTitle(n.call,n.field,n.port,n.shape)}`),
-        h('rect',{width:n.width,height:n.height,rx:20}),text(n.width/2,18,name,'arch-port-title'),text(n.width/2,35,n.shape,'arch-shape'))
-      if(!debug || n.port!==0 || n.call!==scene.root)return end
-      return h('g',{key:n.id},end,h('g',{transform:at(n.x,n.y)},marker(n,n.field==='inputs'?'enter':'exit',architectureObservation(debug,n.call.m.path))))
+        h('title',null,live?label:`${name} · ${portTitle(n.call,n.field,n.port,n.shape)}`),
+        h('rect',{width:n.width,height:n.height,rx:20}),text(x,18,name,'arch-port-title'),text(x,35,value,'arch-shape'))
+      if(!withMarker)return end
+      return h('g',{key:n.id},end,h('g',{transform:at(n.x,n.y)},marker(n,n.field==='inputs'?'enter':'exit',observed)))
     }
     function ports(n,out,observed) {
       const y = out ? 16 : n.height-8
-      const event=out?observed?.exit:observed?.enter
+      const field=out?'outputs':'inputs'
+      const live=livePorts(n.call,field,observed),width=(n.width-30)/n[field].length-10
       return h('g',{className:'arch-ports'},!debug && text(14,y,out?t('出'):t('入'),'arch-port-title'),
-        observed && text(n.width/2,y,architectureMeasuredLabel(event,n.width-48,t),'arch-shape'),
-        (out?n.outputs:n.inputs).map((s,i)=>{
+        n[field].map((s,i)=>{
           const x = archPort(n,out,i)-n.x
-          return h('g',{key:i},h('title',null,portTitle(n.call,out?'outputs':'inputs',i,s)),
-            h('circle',{cx:x,cy:out?0:n.height,r:3}),!observed && text(x,y,s,'arch-shape'))
+          const port=live?.[i]
+          if(port){
+            const label=architectureLiveLabel(port,width,t),w=Math.min(width,archExtent(label))+8
+            return h('g',{key:i,'data-live':port.state},h('title',null,port.title),
+              h('rect',{x:x-w/2,y:y-13,width:w,height:18,rx:5}),
+              h('circle',{cx:x,cy:out?0:n.height,r:4}),text(x,y,label,'arch-shape'))
+          }
+          return h('g',{key:i},h('title',null,portTitle(n.call,field,i,s)),
+            h('circle',{cx:x,cy:out?0:n.height,r:3}),text(x,y,s,'arch-shape'))
         }))
     }
     function card(n,colour) {
@@ -1103,7 +1330,7 @@ export function createArchitecture(React, api, Formula) {
         n.inside && h('rect',{className:'arch-frame',width:n.width,height:n.height,rx:16}),
         h('g',{className:'arch-pick',...action(`${t('选择')} ${n.name}`,pick,{'aria-pressed':colour==='selected','data-containing':!activePort&&n.id===ancestor,'data-alert':!!n.call.alert})},
           h('title',null,[`${n.type} · ${n.name}${record.static?'':` · #${n.id}`}`,...n.details,record.static && n.call.m?.external,
-            observed && `${t('实测')} · ${condition(observed.call)} · ${architectureMeasuredLabel(observed.enter,Infinity,t)} → ${architectureMeasuredLabel(observed.exit,Infinity,t)}`,
+            observed && `${t('实测')} · ${condition(observed.call)} · ${architectureMeasuredLabel(observed.enter,Infinity,t)} → ${observed.hit?.kind==='enter'?t('待计算'):architectureMeasuredLabel(observed.exit,Infinity,t)}`,
             `${debug?t('静态端口')+' · ':''}${n.inputs.join('  ')} → ${n.outputs.join('  ')}`].filter(Boolean).join('\n')),
           h('rect',{className:'arch-body',width:n.width,height:header,rx:12}),
           !n.inside && ports(n,true,observed),
@@ -1132,8 +1359,9 @@ export function createArchitecture(React, api, Formula) {
     }
     function draw(group) {
       if(group.attention){
-        const id=group.attention.call.id
-        return drawStudioAttention(group.attention,{h,t,action,arrow,current:formula?.callId===id?formula?.leaf?.id:null,
+        const {call}=group.attention,id=call.id
+        const model=architectureLiveAttention(group.attention,architectureObservation(debug,call.m?.path),flow,t)
+        return drawStudioAttention(model,{h,t,action,arrow,current:formula?.callId===id?formula?.leaf?.id:null,
           onDetail:()=>toggle(id,true),openLeaf:leaf=>{
             markPort(null);pickInput(null)
             previousSelection.current=id
@@ -1202,53 +1430,14 @@ export function createArchitecture(React, api, Formula) {
             disabled:!architectureDestination(ix,scopeId,row.id),onClick:()=>{chooseStep(row.step);jump(row.id)}},
             h('strong',null,row.title),h('span',null,row.text))))))
     }
-    function debugBar(){
-      const module=chosen?.m ?? scene.boundary?.m
-      const path=module?.path, observed=architectureObservation(debug,path)
-      const reason=limits.get(path)
-      const full=debug.breakpoints.length>=32
-      function control(kind){
-        const point=pointAt(path,kind), name=boundaryName(kind)+t('断点')
-        const label=reason ? `${name} · ${reason}` : [t(point?'移除':'添加')+name,t(kind==='enter'?'模块计算前':'返回调用方前'),point&&condition(point)].filter(Boolean).join(' · ')
-        return h('span',{className:'arch-condition'},
-          h('button',{type:'button',disabled:!!reason||debug.locked||(!point&&full),'aria-label':label,title:label,'aria-pressed':!!point,
-            onClick:()=>change(path,kind,point?null:0)},point?'● ':'○ ',name),
-          point && h('label',null,t('调用序号'),h('input',{type:'number',min:0,max:10000,step:1,disabled:!!reason||debug.locked,
-            'aria-label':name+t('调用序号，0 表示每次'),title:t('0 表示每次，或指定第 1 至 10000 次调用'),
-            value:point.occurrence,onFocus:e=>e.target.select(),onChange:e=>change(path,kind,Number(e.target.value))})))
-      }
-      function tensors(kind){
-        const event=observed[kind]
-        return h('span',{'data-current':observed.hit?.kind===kind},h('b',null,boundaryName(kind)),' ',
-          !event?t('未采集'):event.tensors.length?event.tensors.map((tensor,i)=>h('code',{key:i},
-            [tensor.path,archShape(tensor),tensor.dtype,tensor.device].join(' '))):t('无张量'))
-      }
-      return h('div',{className:'arch-debug',role:'group','aria-label':t('模块断点与实测形状')},
-        h('div',{className:'arch-actions'},
-          h('span',{className:'arch-points-count'},`${t('断点')} ${debug.breakpoints.length}/32`),
-          pausedId!=null && btn('重新定位当前暂停模块','定位暂停处',followPause),
-          pause && pausedId==null && h('span',{role:'status'},t('当前调用未能映射到静态节点，请查看上方实测形状。')),
-          module && h('code',{className:'arch-break-path',title:callName(module.id)},path||t('根模块')),
-          typeof path==='string' && control('enter'),typeof path==='string' && control('exit'),
-          (pointAt(path,'enter')||pointAt(path,'exit')) && h('span',null,t('0 = 每次')),
-          full && h('span',{role:'status'},t('已达 32 个断点上限')),
-          reason && h('span',{role:'status'},reason)),
-        observed ? h('div',{className:'arch-measured','data-hit':!!observed.hit},
-          h('strong',null,t(observed.hit?'当前暂停':'最近实测'),' · ',condition(observed.call),` · ${t('深度')} ${observed.call.depth}`),
-          tensors('enter'),tensors('exit')) : (debug.id||debug.active) && h('div',{className:'arch-measured'},t('所选模块尚无执行记录，端口显示静态信息')))
-    }
     function tracePanel() {
       const options=candidates.flatMap(({id,inputs})=>inputs.map(({name,shape,control,isNone},index)=>({id,index,
         value:`${id}/${index}`,label:[candidates.length>1 && callName(id),name || `${t('输入')} ${index+1}`,
           control || isNone ? archPortShape(inputs[index]) : Array.isArray(shape) && shapeLabel(shape,inputEvidence(id,index,inputs[index].evidence))].filter(Boolean).join(' · ')})))
       return h('div',{className:'arch-flow',ref:flowPanel},
-        debug && debugBar(),
         topicPanel(),
         h('div',{className:'arch-actions'},
-          scope && btn('返回上一级','上一级',()=>back(history.length-1)),
-          scope && btn('返回全图','返回全图',()=>back(0)),
           scope && h('code',{title:callName(scopeId)},callName(scopeId)),
-          btn(record.static?'只看选中模块':'只看选中调用','只看内部',enter,!chosen || scopeId===selected),
           h('button',{type:'button','aria-expanded':table,onClick:()=>setTable(!table)},t(table?'收起形状表':debug?'静态形状表':'形状表')),
           h('select',{'aria-label':t('追踪输入'),value:input?`${input.scopeId}/${input.index}`:'',disabled:!options.length,
             onChange:e=>{const item=options.find(o=>o.value===e.target.value);chooseInput(item?.id,item?.index)}},
@@ -1285,9 +1474,18 @@ export function createArchitecture(React, api, Formula) {
         btn(record.static?'定位选中模块':'定位选中调用',ancestor?'展开并定位':'定位',()=>locate(),!chosen||selected===scene.root?.id),
         btn('收起一级','收起一级',()=>toggle(lastOpen,opened.has(`dot:${lastOpen}`)),!lastGroup),
         btn('收起全部模块','收起全部',()=>{show(null);setOpened(new Set())},!lastGroup&&!current),
-        record.static && h('span',{className:'arch-static'},t(debug?'源码结构 · 端口默认静态推导':'静态源码 · 未执行')),
+        scope && btn('返回上一级','上一级',()=>back(history.length-1)),
+        scope && btn('返回全图','返回全图',()=>back(0)),
+        btn(record.static?'只看选中模块':'只看选中调用','只看内部',enter,!chosen || scopeId===selected),
+        debug && h('button',{type:'button','aria-expanded':showTools||!!trace,onClick:()=>{
+          if(trace)chooseInput(null,null)
+          setShowTools(!showTools&&!trace)
+        }},t('追踪与形状')),
+        pausedId!=null && btn('重新定位当前暂停模块','定位暂停处',followPause),
+        pause && pausedId==null && h('span',{role:'status'},t('当前调用未匹配源码模块，请查看实测形状。')),
+        record.static && !pause && h('span',{className:'arch-static'},t(debug?'端口默认静态推导':'静态源码 · 未执行')),
         lastGroup && h('code',{className:'arch-location',title:lastGroup.name},lastGroup.name,opened.has(`dot:${lastOpen}`)?'  /  Scaled Dot-Product Attention':'')),
-      tracePanel(),
+      (!debug||showTools||trace) && tracePanel(),
       h('div',{className:'arch-area'},
         h('svg',{className:'arch-svg',ref:canvas,width:'100%',height:'100%',tabIndex:0,'aria-label':t('模型结构图，方向键平移，加减键缩放'),
           onPointerDown:e=>{

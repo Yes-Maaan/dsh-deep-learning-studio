@@ -1,5 +1,6 @@
 import { studioDtypes, studioPortKind, studioPortShape, resolveStudioDraft, studioSmallShapes, studioInputBytes } from '../plugin/core/input-spec.js'
-import { studioStepAvailability } from './debug.mjs'
+import { studioStepAvailability, studioDebugActions } from './debug.mjs'
+import { architectureBreakpoint, architectureBreakpointLimit, architectureObservation } from './architecture.mjs'
 
 const forwardShape = dims => dims ? `[${dims.map(n=>n??'?').join(', ')}]` : ''
 const forwardKinds = port => {
@@ -57,6 +58,22 @@ export function studioForwardSummary(port,row,concrete,t=s=>s){
 export function studioForwardGate(preview,trust){
   return preview?.allowed===true && typeof preview.ticket==='string' && !!preview.ticket &&
     (preview.expires===undefined || preview.expires>Date.now()) && (preview.partial===false || (preview.partial===true && trust===true))
+}
+export function studioLaunchStep(resolved,validPath,preview){
+  if(resolved.error)return {field:resolved.field||'summary',message:resolved.error}
+  if(!validPath)return {field:'python',message:'请选择项目外 Python 环境或手填解释器绝对路径。'}
+  if(preview?.ticket && preview.expires>Date.now())return {field:'confirmation'}
+  return {field:'preview'}
+}
+function studioPauseShapes(debug){
+  return studioStepAvailability(debug).paused?architectureObservation(debug,debug.current.path):null
+}
+export function studioPauseSummary(debug,t=s=>s){
+  const pair=studioPauseShapes(debug)
+  if(!pair)return ''
+  const shape=event=>event?event.tensors.map(item=>item.shape.join('×')||t('标量')).join(' + ')||t('无张量'):t('未采集')
+  const hit=debug.current
+  return `${hit.path||t('根模块')} #${hit.occurrence} · ${t(hit.kind==='enter'?'输入前':'输出后')}　${shape(pair.enter)} → ${pair.exit?shape(pair.exit):t('待计算')}`
 }
 const debugReady=analysis=>analysis?.phase==='ready' || analysis?.phase==='idle'
 export function studioDebugGate({debug,analysis,permit,preview,trust,scope,live}){
@@ -122,7 +139,7 @@ export function createForward(React,api){
   const showError=e=>String(e?.message || e)
   let trustedPython=null
 
-  function EnvironmentPicker({active,path,onPath,inputRef}){
+  function EnvironmentPicker({active,path,onPath}){
     const [result,setResult]=useState(null),[loading,setLoading]=useState(false)
     const [refresh,requestRefresh]=useState(0),lastRefresh=useRef(0)
     useEffect(()=>{
@@ -153,7 +170,7 @@ export function createForward(React,api){
             `${item.name} · ${item.source}${item.torch?t(' · 检出 PyTorch 文件'):''} · ${item.path}`)))),
       button('刷新',()=>requestRefresh(n=>n+1),
         {disabled:loading,title:t('重新检测本机 Python 环境'),'aria-label':t('刷新 Python 环境')}),
-      h('input',{ref:inputRef,value:path,onChange:e=>onPath(e.target.value),autoComplete:'off',className:'dls-forward-path',
+      h('input',{value:path,onChange:e=>onPath(e.target.value),autoComplete:'off',className:'dls-forward-path',
         'aria-label':t('Python 可执行文件的绝对路径'),placeholder:t('也可手填 Python 可执行文件的绝对路径'),title:path}),
       h('small',{role:'status'},status))
   }
@@ -162,14 +179,35 @@ export function createForward(React,api){
   const reasons={entry:'根输入',breakpoint:'断点命中',step:'单步'}
   const eventTitle=event=>`#${event.seq}  ${boundary(event)} · ${t('深度')} ${event.depth}${event.reason?` · ${t(reasons[event.reason])}`:''}`
   const debugLimit='累计运行上限 120 秒，不计暂停。每次暂停最多 5 分钟，期间仍占用进程和内存。离开模型页会结束调试，控制页面断连 30 秒后自动停止。'
-  function Points({debug,editing=false,disabled=false}){
+  function Points({debug,editing=false}){
     const points=studioDebugPoints(debug)
     return h('div',{className:'dls-forward-points'},points.map((point,i)=>{
       const label=boundary(point)
-      return h('div',{key:label},h('code',null,label),editing?
-        button('删除',()=>debug.setBreakpoints(debug.breakpoints.filter((_,j)=>j!==i)),{disabled,'aria-label':`${t('删除断点')} ${label}`}):
+      return h('div',{key:`${point.path}/${point.kind}`},h('code',null,label),editing?
+        h(React.Fragment,null,h('label',null,t('调用序号'),h('input',{type:'number',min:0,max:10000,step:1,value:point.occurrence,
+          'aria-label':`${label} ${t('调用序号')}`,disabled:debug.locked,onFocus:e=>e.target.select(),onChange:e=>{
+            const next=architectureBreakpoint(debug,point.path,point.kind,Number(e.target.value))
+            if(next!==debug.breakpoints)debug.setBreakpoints(next)
+          }})),button('删除',()=>debug.setBreakpoints(debug.breakpoints.filter((_,j)=>j!==i)),{disabled:debug.locked,'aria-label':`${t('删除断点')} ${label}`})):
         h('strong',null,t(point.hit?'已命中':debug.active?'未命中':'本次未命中')))
     }))
+  }
+  function Breakpoints({debug,graph}){
+    const node=graph.nodes.find(item=>item.id===debug.selected) || graph.nodes[0]
+    const reason=architectureBreakpointLimit(node),path=node.path
+    const control=kind=>{
+      const point=debug.breakpoints.find(item=>item.path===path&&item.kind===kind)
+      return button(kind==='enter'?'输入断点':'输出断点',()=>{
+        debug.setBreakpoints(architectureBreakpoint(debug,path,kind,point?null:0))
+      },{disabled:!!reason||debug.locked||(!point&&debug.breakpoints.length>=32),'aria-pressed':!!point})
+    }
+    return h('div',{className:'dls-breakpoints'},
+      h('strong',null,t('当前模块'),' · ',path||t('根模块')),
+      h('div',null,control('enter'),control('exit')),
+      reason&&note(t(reason)),
+      h('strong',null,`${t('断点')} ${debug.breakpoints.length}/32`),
+      note(t('点击卡片的「入」或「出」切换断点。调用序号为 0 时每次都停。')),
+      h(Points,{debug,editing:true}))
   }
   function Tensors({event}){
     return h('div',{className:'dls-forward-tensors'},event.tensors.length?
@@ -179,28 +217,62 @@ export function createForward(React,api){
     const [open,expand]=useState(false)
     return h('details',{onToggle:e=>expand(e.currentTarget.open)},h('summary',null,eventTitle(event)),open && h(Tensors,{event}))
   }
-  function DebugPanel({debug}){
+  function DebugPanel({debug,close}){
     const {current,events,status,active,expires,breakpoints}=debug
     const {paused}=studioDebugControls(debug)
     const body=useRef(null)
     useEffect(()=>{if(paused && body.current)body.current.scrollTop=0},[paused,current?.seq])
     const states={starting:'正在启动',running:'运行中',paused:paused?'已暂停':'等待暂停回执',stopping:'正在停止',completed:'已完成',failed:'调试失败',stopped:'已停止'}
     const misses=studioDebugPoints(debug).filter(point=>!point.hit).length
-    return h('section',{className:'dls-forward dls-forward-debug'},
+    const pair=studioPauseShapes(debug)
+    return h('section',{className:'dls-forward-debug'},
       h('div',{className:'dls-forward-controls'},
         h('strong',{role:'status'},t('前向调试'),' · ',t(debug.pending&&status==='running'?'正在发送指令':states[status])),
         active?(!paused || debug.pending) && h('progress',{'aria-label':t(debug.pending?'正在发送控制命令':states[status])}):
-          button('收起调试结果',()=>debug.dismiss()),
+          button('清除调试标记',()=>{debug.dismiss();close()}),
         active && note(paused?`${t('仍占用进程和内存 · 暂停最多 5 分钟')}${expires?` · ${t('截止')} ${new Date(expires).toLocaleTimeString()}`:''}`:t('运行上限 120 秒，不计暂停')),
         active && note(t('离开模型页会停止调试'))),
       h('div',{className:'dls-forward-debug-body',ref:body},
         debug.error && h('p',{role:'alert'},debug.error),
         debug.skipped>0 && note(`${t('高频事件已合并')} ${debug.skipped} · ${t('完整调用请在运行后查看本次实测')}`),
-        current && h('div',{key:current.seq},h('strong',null,t(paused?'当前实测':'最近实测'),' · ',eventTitle(current)),h(Tensors,{event:current})),
+        current && h('div',{key:current.seq},h('strong',null,t(paused?'当前实测':'最近实测'),' · ',eventTitle(current)),
+          pair?h('div',null,h('b',null,t('输入')),pair.enter?h(Tensors,{event:pair.enter}):note(t('未采集')),
+            h('b',null,t('输出')),pair.exit?h(Tensors,{event:pair.exit}):note(t('待计算'))):h(Tensors,{event:current})),
         !!breakpoints.length && h('details',null,h('summary',null,`${t('断点')} ${breakpoints.length} · ${t('未命中')} ${misses}`),h(Points,{debug})),
         !active && misses>0 && note(t('未命中可能因未调用该模块、调用次数不足或路径绕过模块钩子。')),
         !!events.length && h('details',null,h('summary',null,`${t('最近事件')} · ${events.length}`),
           [...events].sort((a,b)=>b.seq-a.seq).map(event=>h(RecentEvent,{key:event.seq,event})))))
+  }
+
+  function DebugToolbar({debug,visible,section,toggle,message,alert,pending,cancel,locked,controls}){
+    const lastAction=useRef(null),{active,current,status,breakpoints}=debug
+    const paused=studioDebugControls(debug).paused
+    React.useLayoutEffect(()=>{
+      if(!paused||!visible||document.activeElement!==document.body)return
+      const button=lastAction.current
+      const target=button?.isConnected&&!button.disabled?button:controls.current
+      target?.focus({preventScroll:true})
+    },[paused,visible,current?.seq])
+    const result=status!=='idle',count=breakpoints.length
+    const launch=(fromEntry,primary)=>button(fromEntry?'从入口单步':'运行到断点',()=>debug.open(fromEntry),{
+      disabled:locked,className:primary?'dls-primary':'',title:t(fromEntry?'预检并确认后，先停在根模块输入':'预检并确认后，运行到首个命中断点'),
+      'aria-keyshortcuts':primary?'F5':undefined})
+    const panel=(id,label)=>button(label,()=>toggle(id),{'aria-expanded':section===id,disabled:!!pending||(locked&&id!=='events'&&section!==id)})
+    const info=studioPauseSummary(debug,t)
+    const state=debug.error || (debug.pending?t('正在发送指令…'):paused?`${t('已暂停')} · ${info}`:
+      t(({starting:'正在启动调试…',running:'运行中，等待下一个停点…',stopping:'正在停止…',failed:'调试失败',stopped:'已停止',completed:'调试完成'})[status]||''))
+    const misses=result&&!active&&studioDebugPoints(debug).filter(point=>!point.hit).length
+    const text=result?state+(misses?` · ${misses} ${t('个断点未命中')}`:''):message
+    return h('div',{className:'dls-stepbar',role:'group','aria-label':t('前向单步调试'),ref:controls,tabIndex:-1},
+      !active&&count>0&&launch(false,!debug.stopOnEntry),!active&&launch(true,debug.stopOnEntry),
+      active&&studioDebugActions(debug).map(({action,label,key,enabled,help})=>h('button',{type:'button',key:action,
+        'data-action':action,'aria-keyshortcuts':key,disabled:!enabled,title:`${t(help)} (${key})`,
+        onClick:e=>{lastAction.current=e.currentTarget;debug.control(action)}},t(label),h('kbd',{'aria-hidden':true},key))),
+      !active&&panel('points',`${t('断点')} ${count}`),
+      !active&&panel('debug','调试设置'),!active&&panel('forward','一次前向'),
+      pending&&button('取消',cancel),
+      result&&panel('events','调试详情'),
+      h('span',{role:debug.error||(!result&&alert)?'alert':'status',title:text,'data-paused':paused},text))
   }
 
   function Editor({graph,visible,modelPane=true,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes,analysis,onArmed,debug}){
@@ -216,7 +288,9 @@ export function createForward(React,api){
     const [open,expand]=useState(false),[preview,show]=useState(null),[trust,accept]=useState(false)
     const [pending,wait]=useState(''),[error,report]=useState(''),[status,say]=useState('')
     const request=useRef(null),resultPanel=useRef(null),live=useRef(null),touched=useRef(false)
-    const interpreterBox=useRef(null),setupBox=useRef(null),handledCheck=useRef(0),handledOpen=useRef(0)
+    const drawer=useRef(null),controls=useRef(null)
+    const handledCheck=useRef(debug?.preflightToken||0),[attempt,refocus]=useState(0)
+    const [aux,inspect]=useState('')
     const [permit,arm]=useState(null)
     const [debugMode,setDebugMode]=useState(false)
     const canDebug=debugReady(analysis) && !!debug && !debug.locked && !debug.active && !debug.pending && !permit && !pending
@@ -228,7 +302,7 @@ export function createForward(React,api){
         const conflict=signature.warnings?.find(text=>text.includes('静态维度约束冲突'))
         if(conflict)return {error:conflict}
         return resolveStudioDraft(signature,rows,bindings,params)
-      }catch(e){return {error:showError(e)}}
+      }catch(e){return {error:showError(e),field:e.field}}
     },[signature,rows,bindings,params])
     const inputShapes=resolved.inputs?.map(row=>row.shape??null)
     const shapes=JSON.stringify(((adopted || !small) && inputShapes) || suppliedShapes || [])
@@ -287,44 +361,57 @@ export function createForward(React,api){
       }
       else if(next!==permit)arm(next)
     },[visible,modelPane,permit,analysis,scope,preview,pending,early,ready])
-    useEffect(()=>{if(visible && (preview || error))resultPanel.current?.scrollIntoView({block:'nearest'})},[preview,error,visible])
+    const launch=studioLaunchStep(resolved,validPath,preview)
+    const result=debug&&debug.status!=='idle'
+    const section=aux==='events'&&!result?'':aux||(open&&!result?(debugging?'debug':'forward'):'')
+    function closeDrawer(){
+      inspect('');expand(false);controls.current?.focus({preventScroll:true})
+    }
+    function toggle(id){
+      if(pending)return
+      if(section===id){closeDrawer();return}
+      if(id==='points'||id==='events'){
+        if(id==='points')debug.enterDetail()
+        inspect(id);expand(false);return
+      }
+      switchDebug(id==='debug')
+    }
+    React.useLayoutEffect(()=>{
+      if(!visible||!modelPane||!open)return
+      if(preview||error){resultPanel.current?.scrollIntoView({block:'nearest'});return}
+      if(!debugging||!attempt||!drawer.current)return
+      const issue=drawer.current.querySelector('[data-problem=true]')
+      const target=issue?.matches('input,select,button')?issue:issue?.querySelector('[data-confirm],.dls-forward-shape,.dls-forward-path')||
+        issue?.querySelector('input:enabled,select:enabled,button:enabled')||drawer.current.querySelector('[role=alert]')
+      target?.focus({preventScroll:true});target?.scrollIntoView({block:'center'})
+    },[attempt,preview,error,visible,modelPane,open,debugging])
     function reset(){release();arm(null);show(null);accept(false);report('');say('')}
     function switchDebug(next){
       if(!canDebug || request.current || live.current?.armed)return
       if(debug.status!=='idle')debug.dismiss()
       if(next)debug.enterDetail()
-      setDebugMode(next);expand(true);accept(false);say('')
+      inspect('');setDebugMode(next);expand(true);accept(false);say('')
     }
+    // Only an explicit launch request opens the drawer and attempts a read-only preflight.
+    // A repeat click must direct the user to the blocker even when the drawer was already open.
     useEffect(()=>{
-      if(debug?.openToken>0 && visible && modelPane){
-        if(!debugging)switchDebug(true)
-        else expand(true)
-      }
-    },[debug?.openToken])
-    // Adding a breakpoint only prepares the editor. The two launch buttons
-    // can also request a read-only preflight, never a forward or a trust grant.
-    useEffect(()=>{
-      if(!debugging||!open||!visible||!modelPane||debug.openToken===handledOpen.current)return
-      handledOpen.current=debug.openToken
-      if(debug.preflightToken===handledCheck.current){
-        if(setupBox.current)setupBox.current.parentElement.scrollTop=0
-        return
-      }
+      if(!debug){handledCheck.current=0;return}
+      if(debug.preflightToken===handledCheck.current)return
       handledCheck.current=debug.preflightToken
-      if(preview?.ticket){resultPanel.current?.scrollIntoView({block:'nearest'});return}
-      if(resolved.error){setupBox.current?.scrollIntoView({block:'start'});return}
-      if(!validPath){interpreterBox.current?.focus();return}
-      if(!pending&&!request.current&&!debug.locked)submit('preview')
-    },[debugging,open,visible,modelPane,debug?.openToken,debug?.preflightToken])
+      if(!debug.preflightToken||!visible||!modelPane||!canDebug||request.current||document.hidden)return
+      if(!debugging)accept(false)
+      inspect('');setDebugMode(true);expand(true);refocus(n=>n+1);say('');report('')
+      if(launch.field==='preview')submit('preview')
+    },[debug?.preflightToken])
     const debugState={debug,analysis,permit,preview,trust,scope}
     async function startDebug(event){
       if(!debugging || debug.locked || !visible || !modelPane || document.hidden || request.current || resolved.error || !validPath)return
       const confirmation=studioConsumeDebugTicket(debugState,live,event.isTrusted)
       if(!confirmation)return
       const token=request.current={run:true,action:'debug'}
-      reset();expand(false);setDebugMode(false)
+      reset();closeDrawer();setDebugMode(false)
       try{await debug.start(confirmation.ticket,confirmation.trustPartial)}
-      catch(e){if(request.current===token)report(showError(e))}
+      catch(e){if(request.current===token){report(showError(e));setDebugMode(true);expand(true)}}
       finally{if(request.current===token)request.current=null}
     }
     function change(set,value){reset();onInvalidate(null);onDirty?.(true);set(value)}
@@ -392,7 +479,8 @@ export function createForward(React,api){
       const tensor=kinds.includes('tensor'), pendingAdvice=row.suggestedShape || row.suggestedDtype
       const source=[formatSource(port.source),Array.isArray(port.evidence)?port.evidence.join(' · '):port.evidence,port.recommendation].filter(Boolean).join(' · ')
       const suggestion=tensor && forwardTemplate(port,rows,i).suggestedShape
-      return h('div',{key:port.name,className:'dls-forward-port'},
+      const problem=launch.field===`input:${i}`
+      return h('div',{key:port.name,className:'dls-forward-port','data-problem':problem||undefined},
         h('div',null,h('strong',null,port.name),port.optional && note(t(kinds.includes('none')?'可选 · 默认 None':'可选')),port.keywordOnly && note(t('仅限关键字参数')),
           note(t(studioPortKind(port)==='unknown'?'建议张量，可更改类型':forwardTypes[studioPortKind(port)])),
           dims && h('code',null,forwardShape(dims)),suggestion && note(`${t(dims?'建议补全':'建议形状')} ${suggestion}`),
@@ -400,13 +488,13 @@ export function createForward(React,api){
           row.supplied && row.kind==='tensor' && note(t('会话指定形状')),
           port.whenNone && note(`${port.whenNone.param}=None 时 ${forwardShape(port.whenNone.shape)}`),
           constraints.length>0 && note(constraints.join(' · '))),
-        source && note(source),
+        source && (debug?h('details',null,h('summary',null,t('形状依据')),note(source)):note(source)),
         h('div',null,kinds.length>1 && select('类型',row.kind,kinds.map(k=>[k,forwardTypes[k]]),kind=>edit(i,{kind,value:''})),
           row.kind==='none' && tensor && button(`${t('启用张量')} ${row.dtype} ${row.shape}`,()=>edit(i,{kind:'tensor'})),
           row.kind==='tensor' && field('形状',row.shape,shape=>edit(i,{shape}),{className:'dls-forward-shape',placeholder:t('请填写各轴尺寸'),maxLength:512}),
           row.kind==='tensor' && select('数据类型',row.dtype,Object.keys(studioDtypes).map(k=>[k,k]),dtype=>edit(i,{dtype,fill:['randn','small'].includes(row.fill) && !dtype.includes('float')?'zeros':row.fill})),
           row.kind==='tensor' && select('填充',row.fill,[['zeros','全零'],['ones','全一'],...(row.dtype.includes('float')?[['small','小随机数 0.01～0.1'],['randn','标准正态']]:[])],fill=>edit(i,{fill})),
-          row.kind==='tensor' && pendingAdvice && button(row.suggestedShape?(row.suggestedDtype?'确认形状和数据类型建议':'确认形状建议'):'确认数据类型建议',()=>edit(i,{suggestedShape:null,suggestedDtype:null})),
+          row.kind==='tensor' && pendingAdvice && button(row.suggestedShape?(row.suggestedDtype?'确认形状和数据类型建议':'确认形状建议'):'确认数据类型建议',()=>edit(i,{suggestedShape:null,suggestedDtype:null}),{'data-confirm':true}),
           row.kind==='bool' && select('布尔值',String(row.value),[['','请选择'],['true','True'],['false','False']],v=>edit(i,{value:v===''?'':v==='true'})),
           row.kind==='scalar' && field('数值',row.value,value=>edit(i,{value})),
           row.kind==='tensor' && Array.isArray(port.example) && button(`使用示例 ${forwardShape(port.example)}`,()=>edit(i,{shape:forwardShape(port.example)}))))
@@ -414,33 +502,51 @@ export function createForward(React,api){
     const summary=rows.map((row,i)=>h('code',{key:row.name,title:[ports[i].recommendation,ports[i].evidence,formatSource(ports[i].source)].filter(Boolean).join(' · ')},
       studioForwardSummary(ports[i],row,resolved.inputs?.[i]?.shape,t),row.kind==='tensor' && ` · ${{small:'0.01～0.1',randn:'标准正态',zeros:'全零',ones:'全一'}[row.fill]}`))
     const estimate=inputShapes?`${studioInputBytes(resolved.inputs).toLocaleString()} ${t('字节')}`:''
-    const missing=resolved.error || (!validPath && t('请选择项目外 Python 环境或手填解释器绝对路径。'))
-    const interpreterField=()=>h('div',null,
-      h(EnvironmentPicker,{key:project,active:visible&&modelPane,path,onPath:v=>change(setPath,v),inputRef:interpreterBox}),
+    const missing=launch.message&&t(launch.message)
+    const interpreterField=()=>h('div',{'data-problem':launch.field==='python'||undefined},
+      h(EnvironmentPicker,{key:project,active:visible&&modelPane,path,onPath:v=>change(setPath,v)}),
       reused && (path===reused?note(t('本会话在此项目中已通过预检')):button('复用上次解释器',()=>change(setPath,reused))))
-    const preflight=()=>button(small?'预检小尺寸输入':'预检输入',()=>submit('preview'),{disabled:!!missing})
+    const preflight=()=>button(small?'预检小尺寸输入':'预检输入',()=>missing?refocus(n=>n+1):submit('preview'),{disabled:!!missing&&!debugging})
     const withdraw=()=>button('撤回预约',()=>{reset();say('已撤回预约')})
-    if(debug && (debug.active || debug.status!=='idle'))return h(DebugPanel,{debug})
-    return h('section',{className:'dls-forward','data-preparing':debugging&&open},
-      h('div',{className:'dls-forward-head'},
+    const docked=!!debug&&!early&&!permit
+    const alert=!!error||!!(debugging&&open&&(missing||preview&&!preview.allowed))
+    const message=pending||error||status||(permit?t('已预约，等待分析完成'):debug?.locked?t('请先完成当前操作或处理新图解。'):
+      preview&&!preview.allowed?t('预检未通过，当前权限不允许运行。'):
+      preview? t(preview.partial&&!trust?'预检完成，请核对风险并确认信任。':'预检完成，等待本人确认启动。'):
+      debugging&&open?missing||t('已就绪，请预检输入。'):
+      debug?.breakpoints.length?`${debug.breakpoints.length} ${t('个断点')} · F5 ${t(debug.stopOnEntry?'从入口单步':'运行到断点')}`:
+      `${ports.length} ${t('个输入')} ${estimate} · ${t('在详细图点击「入」或「出」设断点')}`)
+    const titles={debug:'调试设置',points:'断点管理',events:'调试详情',forward:'一次前向'}
+    const heading=docked&&section&&h('div',{className:'dls-drawer-title'},
+      h('strong',null,t(titles[section])),button('关闭',closeDrawer,{'aria-label':t('关闭侧栏'),disabled:!!pending}))
+    const keyDown=e=>{if(e.key==='Escape'&&!pending){e.stopPropagation();closeDrawer()}}
+    const panelProps={className:'dls-debug-drawer',onKeyDown:keyDown,'aria-label':t(titles[section]||'调试设置')}
+    const paramFields=Object.keys(params).map(key=>{
+      const problem=launch.field===`param:${key}`
+      return h('div',{key},field(key,params[key],v=>change(setParams,{...params,[key]:v}),
+        {placeholder:t('必填，整数或 true / false'),'data-problem':problem||undefined,'aria-invalid':problem||undefined}))
+    })
+    return h('section',{className:`dls-forward${docked?' dls-docked':''}`},
+      docked?h(DebugToolbar,{debug,visible,section,toggle,message,alert,pending,cancel,locked:!canDebug,controls}):h('div',{className:'dls-forward-head'},
         h('button',{type:'button',className:'dls-forward-line','aria-expanded':open,disabled:!!pending,onClick:()=>expand(!open)},
           h('strong',null,t(debugging?'前向调试':early?'提前设置一次前向':ready?'一次前向':'入口输入')),
           h('span',{className:'dls-forward-summary'},summary.length?summary:t('未解析输入'),estimate && note(estimate)),
           h('span',null,t(pending || (open?'收起':status || (error?'查看错误':preview?'查看预检':'编辑输入'))),open?' ▴':' ▾')),
         !open && permit && withdraw(),
         pending && button('取消',cancel),
-        canDebug && button(debugging?'切回普通前向':'前向调试',()=>switchDebug(!debugging),{className:debugging?'':'dls-primary'}),
         !open && ready && !debugging && !pending && !permit && !status && h('div',{className:'dls-forward-actions'},
           missing || preview?button(missing?'补全输入':'查看预检',()=>expand(true)):preflight(),button('跳过',skip))),
-      !open && !status && (error || (ready&&missing)) && h('small',{className:'dls-forward-hint',role:'status'},error || missing),
-      open && h('div',{className:'dls-forward-body'},
-        debugging && h('div',{className:'dls-forward-setup',ref:setupBox},
-          h('strong',{role:'status'},t('调试尚未启动'),' · ',t(debug.stopOnEntry?'先停在根模块输入，可从第一层步入':'启动后运行到第一个命中的断点')),
-          debug.breakpoints.length>0&&h(Points,{debug,editing:true,disabled:!!pending}),
-          h('span',null,t(missing||(!preview?'请预检输入，再确认启动。':'请核对下方预检结果。'))),
-          debug.breakpoints.length>0&&h('label',null,h('input',{type:'checkbox',checked:debug.stopOnEntry,disabled:!!pending,
-            onChange:e=>debug.preferEntry(e.target.checked)}),t('从入口单步，保留已设断点'))),
-        debugging && h('fieldset',{disabled:!!pending},interpreterField()),
+      docked&&(section==='points'||section==='events')&&h('aside',panelProps,heading,section==='points'?
+        h(Breakpoints,{debug,graph}):h(DebugPanel,{debug,close:closeDrawer})),
+      !docked&&!open && !status && (error || (ready&&missing)) && h('small',{className:'dls-forward-hint',role:'status'},error || missing),
+      open && !result && h('div',docked?{...panelProps,ref:drawer}:{className:'dls-inline-forward'},heading,
+      h('div',{className:'dls-forward-body'},
+        debugging&&h('div',{className:'dls-forward-setup'},
+          h('strong',null,t(debug.stopOnEntry?'从入口单步':'运行到断点')),
+          debug.breakpoints.length>0&&note(`${debug.breakpoints.length} ${t('个断点')}`),
+          missing && h('span',{role:'alert',tabIndex:-1},missing)),
+        h('fieldset',{disabled:!!pending},paramFields.length>0&&h('legend',null,t('解释器与必填构造参数')),
+          interpreterField(),...paramFields),
         note([entry.name,entry.preset?.name,formatSource(entry),entry.reason].filter(Boolean).join(' · ')),
         ...(signature.warnings || []).map((text,i)=>h('p',{key:i},text)),
         h('fieldset',{disabled:!!pending},
@@ -448,10 +554,8 @@ export function createForward(React,api){
             small && note(t('批次优先取 1，序列参考 8，空间轴参考 32，按示例、共享维和整除要求调整。请核对窗口、步长、最小尺寸和掩码语义。')),
             small && !adopted && !resolved.error && button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)})),
           ...ports.map(portEditor),
-          h('div',null,field('维度绑定',bindings,value=>{touched.current=true;change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048}),note(t('可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。'))),
-          ...Object.keys(params).map(key=>h('div',{key},field(key,params[key],v=>change(setParams,{...params,[key]:v}),{placeholder:t('构造参数，整数或 true / false')}))),
-          !debugging && interpreterField()),
-        estimate && note(`${t('预计合成输入')} ${estimate} · `),missing && note(missing),
+          h('div',null,field('维度绑定',bindings,value=>{touched.current=true;change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048,'data-problem':launch.field==='bindings'||undefined}),note(t('可直接修改建议，或将符号替换为正整数。待确认建议不会自动用于预检。')))),
+        estimate && note(`${t('预计合成输入')} ${estimate}`),!debugging&&missing && note(missing),
         preview && h('div',{className:'dls-forward-preview',ref:resultPanel},h('strong',null,t(permit?'已预约 · 分析完成后运行一次':'预检结果 · 尚未执行')),h('pre',null,preview.summary),
           debugging && h('div',null,h('strong',null,t(debug.stopOnEntry?'确认后先停在根模块输入。':'确认后运行到所设断点。')),t(debugLimit)),
           preview.ticket && note(`${t('有效至')} ${new Date(preview.expires).toLocaleTimeString()}`),
@@ -463,7 +567,7 @@ export function createForward(React,api){
           !pending && !permit && preview && (debugging?button('确认启动一次前向调试',startDebug,{className:'dls-primary',disabled:debug.locked||!studioDebugGate({...debugState,live:live.current})}):
             button(early?'分析完成后运行一次':'确认运行一次前向',()=>submit(early?'arm':'run'),{className:'dls-primary',disabled:!studioForwardGate(preview,trust)})),
           !pending && !early && !debugging && button('跳过',skip),
-          note(t(pending || status || (debugging?(missing || (preview?.partial&&!trust?'核对项目后请手动确认信任，再启动调试。':debug.stopOnEntry?'从入口单步 · 等待确认':'运行到断点 · 等待确认')):'CPU 单线程 · 种子 17 · 限时 120 秒 · 64 MiB 仅限制合成输入，不含模型内存'))))))
+          !debugging&&note(t(pending || status || 'CPU 单线程 · 种子 17 · 限时 120 秒 · 64 MiB 仅限制合成输入，不含模型内存'))))))
   }
   return function Forward(props){
     const {graph,displayId}=props, signature=graph?.nodes?.[0]?.signature

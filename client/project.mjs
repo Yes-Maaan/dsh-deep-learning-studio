@@ -1,5 +1,5 @@
 import { observedEdges } from '../plugin/core/shape-flow.js'
-import { useStudioDebug, studioDebugActions, studioDebugKey } from './debug.mjs'
+import { useStudioDebug, studioDebugKey } from './debug.mjs'
 import { studioAnalysisPreferences, studioAnalysisRound, studioAnalysisMatch, studioAnalysisView, studioAnalysisResume, studioRunSummary } from './analysis.mjs'
 
 // Source views have no event stream. Never feed a static node into the inference
@@ -90,35 +90,6 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       error&&h('span',{role:'alert'},error))
   }
 
-  function DebugToolbar({debug,visible}){
-    const controls=ref(null),lastAction=ref(null)
-    const paused=debug.active&&debug.status==='paused'&&debug.current?.paused
-    const end=paused&&debug.current.depth===0&&debug.current.kind==='exit'
-    const count=debug.breakpoints.length
-    const lastOnly=count&&debug.breakpoints.every(p=>p.path===''&&p.kind==='exit')
-    React.useLayoutEffect(()=>{
-      if(!paused||!visible)return
-      const target=document.activeElement
-      if(target===document.body){
-        const button=lastAction.current
-        const next=button?.isConnected&&!button.disabled?button:controls.current
-        next?.focus({preventScroll:true})
-      }
-    },[paused,visible,debug.current?.seq])
-    const start=(label,fromEntry,primary)=>btn(label,()=>debug.open(fromEntry),{disabled:debug.locked,
-      className:primary?'dls-primary':'',title:t(fromEntry?'先核对输入并确认，暂停在根模块输入':'先核对输入并确认，执行到第一个命中断点')})
-    const idle=count?(lastOnly?'模型输出是最后一步。点「从入口单步」从头调试。':'断点已设置。点「运行到断点」预检并确认启动。'):'点「从入口单步」预检，也可以先设断点。'
-    const label=debug.active?(end?'已到模型输出，请完成本次前向。':paused?'已暂停 · 显式断点优先':debug.status==='stopping'?'正在停止…':'等待运行端暂停…'):
-      debug.locked?'请先完成当前操作。':debug.status!=='idle'?'本次调试已结束，可重新预检。':idle
-    return h('div',{className:'dls-stepbar',role:'group','aria-label':t('前向单步调试'),ref:controls,tabIndex:-1},
-      !debug.active&&start('从入口单步',true,debug.stopOnEntry),
-      !debug.active&&count>0&&start('运行到断点',false,!debug.stopOnEntry),
-      studioDebugActions(debug).map(({action,label,key,enabled,help})=>h('button',{type:'button',key:action,
-        'data-action':action,'aria-keyshortcuts':key,disabled:!enabled,title:`${t(help)} (${key})`,
-        onClick:e=>{lastAction.current=e.currentTarget;debug.control(action)}},t(label),h('kbd',{'aria-hidden':true},key))),
-      h('span',{role:'status'},t(label)))
-  }
-
   function SourceGraph({view,visible,setReference,shapes,topic,onTopic,debug}) {
     const {ix,record,graph}=view
     const [active,setActive]=state(graph.nodes[0].id),[source,code]=state(false)
@@ -132,6 +103,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       if(debug?.active||debug?.detailToken){mode(true);code(false);setReference(null)}
     },[debug?.active,debug?.detailToken,debug?.status==='paused'&&debug.current?.seq])
     const current=ix.calls.get(active),m=current?.m
+    React.useLayoutEffect(()=>{debug?.selectModule(active)},[active,debug?.selectModule])
     const select=id=>{
       if(!ix.calls.has(id))return
       setActive(id); setReference(source ? null : studioStaticReference(record,ix.calls.get(id)))
@@ -156,7 +128,6 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         btn('详细数据流',()=>detail?code(false):showDetail(topic?active:overviewScope??graph.nodes[0].id),{'aria-pressed':!source&&detail}),
         btn('源码',()=>showSource(active),{'aria-pressed':source})),
       h('small',{className:'dls-position',title:location?.file},location?`#${active} · ${location.file} · L${location.line}`:t('位置未解析'))),
-      debug&&(detail||debug.active)&&h(DebugToolbar,{debug,visible}),
       h('div',{className:'dls-panes',style:{'--dls-left':width+'px'}},
         tree && h(Tree,{ix,current:m,select:pick,scopeId:detail?scopeId:overviewScope}),tree && h(Resize,{side:'left',set:resize}),
         div('center',h('div',{className:'dls-model-stage',hidden:source},
@@ -361,12 +332,14 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         btn('保留并追加',()=>prepareDraft(true),{disabled:busy}),btn('取消',()=>setDraft(''))):
       draftError?div('draft-alert',h('span',{role:'alert'},draftError),btn('重试准备草稿',()=>prepareDraft(),{disabled:busy})):null
     return h('section',{className:'dls-project-models',hidden:!visible,
-      onKeyDownCapture:e=>{if(visible&&modelPane&&enabled)studioDebugKey(e,debug)}},
+      onKeyDownCapture:e=>{if(visible&&modelPane&&enabled&&!showingRun)studioDebugKey(e,debug)}},
       div('project-options',
         h('strong',null,t('源码模型')),view?.graph.nodes[0].framework&&note(view.graph.nodes[0].framework),
         !!catalog?.models?.length && h('select',{'aria-label':t('选择模型入口'),value:choice,disabled:busy,
           onChange:e=>start(e.target.value,false,round.mode==='program'?'program':'choose')},catalog.models.map(x=>h('option',{key:x.id,value:x.id},`${x.name}   ·   ${x.file}  L${x.line}`))),
         catalog && note(`${catalog.models.length} 个候选 · ${catalog.scanned} 个文件`),
+        warnings.length>0 && h('details',{className:'dls-scan-warnings'},h('summary',{title:t('分析范围与提示')},`${t('提示')} ${warnings.length}`),
+          h('div',null,warnings.slice(0,25).map((msg,i)=>h('p',{key:i},msg)))),
         view&&!choosing&&btn('切换分析方式',switchMode,{disabled:busy}),
         !waiting&&btn(choosing?'重新扫描':'重新分析',()=>start(choice,true,round.mode==='program'?'program':'choose'),{disabled:busy}),
         btn('解析设置',()=>advanced(!manual),{'aria-expanded':manual,disabled:busy||armed}),
@@ -383,6 +356,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         h('span',{role:'status'},t('提示词已放入对话栏。请修改或直接发送，收到匹配的图解后自动更新。当前为源码预览。')),
         btn('重新准备草稿',()=>prepareDraft(),{disabled:busy||armed||!!incoming}),btn('取消等待',switchMode,{disabled:busy})),
       view&&!choosing&&!waiting&&observed&&h(RunStatus,{record:observed,measured:showingRun,switchTo:showResult}),
+      h('div',{className:enabled&&!showingRun&&!armed?'dls-debug-workspace':'dls-model-content'},
       view&&h('div',{className:choosing?'dls-method-home':'dls-analysis-flow'},
         choosing&&h(MethodPicker,{graph,armed,disabled:busy||!!incoming,program:useProgram,ai:()=>prepareDraft(),existing:useExisting}),
         (choosing||waiting)&&handoff,
@@ -390,14 +364,12 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
           h(Forward,{graph,debug:enabled?debug:null,visible:visible&&!showingRun,modelPane,python,onShapes:fill,onDirty,analysis:round,onArmed,
             suppliedShapes:round.mode==='ai'&&!waiting?graph.drawing?.shapes:undefined,displayId:graph.drawing?.id,
             onInvalidate:clearResult,onPending,onRecord:record=>{latest(record);onDirty(false);showResult(true)}})))),
-      warnings.length>0 && h('details',{className:'dls-scan-warnings'},h('summary',null,`${t('分析范围与提示')} · ${warnings.length}`),
-        warnings.slice(0,25).map((msg,i)=>h('p',{key:i},msg))),
       loading && div('scan-result',h('progress',{'aria-label':loading}),h('strong',null,loading),note('只读分析，不加载模型或权重。')),
       !loading&&!view && div('scan-result',h('strong',null,error || t('未找到可识别的模型定义')),
         note(error?'检查本地 Python 和所选目录后重新分析，也可以打开已有诊断。':'请确认模型定义位于当前项目，动态构造的模型可使用推理记录查看。'),
         div('tools',btn('切换工作区',api.goHome),btn('打开诊断',diagnose))),
       view&&!choosing&&h('div',{hidden:showingRun,className:'dls-result-view'},h(SourceGraph,{key:`graph-${graph.drawing?.id||graph.revision}`,view,visible:visible&&!showingRun,setReference,shapes,topic,onTopic,debug:enabled?debug:null})),
-      showingRun&&h(api.panelBoundary,{key:observed.runId},renderMeasured(observed)))
+      showingRun&&h(api.panelBoundary,{key:observed.runId},renderMeasured(observed))))
   }
 
   return {ProjectModels,DiagramExport}

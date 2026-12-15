@@ -1,9 +1,52 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {studioConsumeDebugTicket,studioDebugGate,studioDebugControls,studioDebugPoints,studioDebugTensors} from '../client/forward.mjs'
+import {studioConsumeDebugTicket,studioDebugGate,studioDebugControls,studioDebugPoints,studioDebugTensors,studioLaunchStep,studioPauseSummary,studioForwardRows} from '../client/forward.mjs'
+import {resolveStudioDraft} from '../plugin/core/input-spec.js'
+import {studioDebugKey} from '../client/debug.mjs'
 
 const preview={allowed:true,partial:true,ticket:'once',expires:Date.now()+300000,scope:'same'}
 const state={analysis:{phase:'ready'},debug:{status:'idle',pending:false,active:false},scope:'same',preview,trust:true,permit:null}
+
+test('运行到断点定位缺失的构造参数，不根据通道数擅自填值',()=>{
+  const signature={entry:{name:'Sample',kind:'class',file:'model.py',line:1,required:['n_env']},
+    inputs:[{name:'environment',kind:'tensor',shape:['B',3,70,8,8],dtype:'float32'}]}
+  const rows=studioForwardRows(signature.inputs,[[1,3,70,8,8]])
+  function resolve(value,bindings=''){
+    try{return resolveStudioDraft(signature,rows,bindings,{n_env:value})}
+    catch(e){return {field:e.field,error:e.message}}
+  }
+  assert.deepEqual(studioLaunchStep(resolve(''),true,null),{field:'param:n_env',message:'请填写必需的构造参数 n_env'})
+  assert.equal(studioLaunchStep(resolve('3.5'),true,null).field,'param:n_env')
+  assert.equal(studioLaunchStep(resolve('7','B=abc'),true,null).field,'bindings')
+  assert.equal(studioLaunchStep(resolve('7'),false,null).field,'python')
+  assert.equal(studioLaunchStep(resolve('7'),true,null).field,'preview')
+  assert.equal(studioLaunchStep(resolve('7'),true,preview).field,'confirmation')
+  assert.equal(studioLaunchStep(resolve('7'),true,{...preview,expires:0}).field,'preview')
+  rows[0].shape='[1, 3, 70, 0, 8]'
+  assert.equal(studioLaunchStep(resolve('7'),true,null).field,'input:0')
+})
+
+test('调试区 F5 只请求启动前预检，保留编辑和单次确认',()=>{
+  const launches=[]
+  const debug={active:false,stopOnEntry:true,breakpoints:[],open:entry=>launches.push(entry)}
+  const key=patch=>studioDebugKey({key:'F5',preventDefault(){},stopPropagation(){},...patch},debug)
+  key();debug.breakpoints.push({path:'',kind:'exit'});key()
+  debug.stopOnEntry=false;key()
+  for(const patch of [{repeat:true},{target:{tagName:'INPUT'}},{shiftKey:true},{ctrlKey:true}])key(patch)
+  debug.locked=true;key()
+  assert.deepEqual(launches,[true,true,false])
+})
+
+test('暂停工具栏仅显示当前调用的实测变化，输入前不借用上一次输出',()=>{
+  const enter={path:'block',callId:6,occurrence:2,kind:'enter',seq:7,paused:true,tensors:[{shape:[1,8,8]}]}
+  const exit={...enter,kind:'exit',seq:10,tensors:[{shape:[1,4,16]}]}
+  const pair={enter,exit},debug={current:enter,status:'paused',active:true,byPath:new Map([['block',pair]])}
+  assert.match(studioPauseSummary(debug),/block #2 · 输入前.*1×8×8 → 待计算/)
+  debug.current=exit
+  assert.match(studioPauseSummary(debug),/输出后.*1×8×8 → 1×4×16/)
+  pair.enter={...enter,callId:5};assert.match(studioPauseSummary(debug),/未采集 → 1×4×16/)
+  debug.status='running';assert.equal(studioPauseSummary(debug),'')
+})
 
 test('部分保护须本人信任且点击确认，仅消费一次已核对的票',()=>{
   const live={current:{ticket:'once'}}

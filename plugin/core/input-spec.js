@@ -5,7 +5,13 @@ const studioName = s => typeof s==='string' && s.length<=128 && /^[_\p{ID_Start}
 const studioFile = s => typeof s==='string' && s.length<=1024 && s.endsWith('.py') && !/[:\\\x00-\x1f]/.test(s) &&
   s.split('/').every(part=>part && !/[. ]$/.test(part) && part.toLowerCase()!=='.dlstudio')
 const studioPositive = n => Number.isSafeInteger(n) && n>0
-function studioRequire(ok,message){ if(!ok)throw new Error(message) }
+function studioRequire(ok,message,field){ if(!ok)throw Object.assign(new Error(message),{field}) }
+// Preserve the failing form field without parsing a translated error message.
+function studioInputMap(items,validate){
+  return items.map((item,i)=>{
+    try{return validate(item,i)}catch(error){error.field??=`input:${i}`;throw error}
+  })
+}
 function studioList(value,max,label){
   studioRequire(Array.isArray(value) && value.length<=max && Reflect.ownKeys(value).length===value.length+1 &&
     Object.keys(value).length===value.length && Object.keys(value).every((key,index)=>key===String(index)),`${label}列表无效，最多 ${max} 项`)
@@ -30,7 +36,7 @@ function studioEntry(raw,params){
   studioFields(params,required,`构造参数（${required.join('、') || '无'}）`)
   for(const key of required){
     const n=params[key]
-    studioRequire(typeof n==='boolean' || (Number.isInteger(n) && Math.abs(n)<=2147483647),`构造参数 ${key} 仅支持布尔值或范围 ±2147483647 内的整数`)
+    studioRequire(typeof n==='boolean' || (Number.isInteger(n) && Math.abs(n)<=2147483647),`构造参数 ${key} 仅支持布尔值或范围 ±2147483647 内的整数`,`param:${key}`)
   }
   if(raw.required)entry.required=[...required]
   return entry
@@ -113,7 +119,7 @@ export function validateStudioInputs(signature,inputs,params){
   studioList(inputs,128,'输入')
   studioRequire(inputs.length===ports.length,'输入数量与入口签名不符')
   let bytes=0
-  const concrete=inputs.map((item,i)=>{
+  const concrete=studioInputMap(inputs,(item,i)=>{
     const port=ports[i], name=port?.name
     studioRequire(studioName(name) && !names.has(name) && item?.name===name,`第 ${i+1} 个输入名称或顺序不符`)
     names.add(name)
@@ -161,10 +167,10 @@ export function resolveStudioDraft(signature,rows,bindingsText,params){
   const bindings=new Map(), used=new Set()
   if(bindingsText.trim())for(const pair of bindingsText.trim().replace(/\s*=\s*/g,'=').split(/[,，\s]+/u)){
     const [key,n,...extra]=pair.split('=')
-    studioRequire(studioName(key) && /^\d+$/.test(n) && !extra.length,'请按 B=1, H=224 填写维度绑定')
-    studioBind(bindings,key,Number(n),key)
+    studioRequire(studioName(key) && /^\d+$/.test(n) && !extra.length,'请按 B=1, H=224 填写维度绑定','bindings')
+    try{studioBind(bindings,key,Number(n),key)}catch(error){error.field='bindings';throw error}
   }
-  const values=rows.map((row,i)=>{
+  const values=studioInputMap(rows,(row,i)=>{
     const {name,kind,dtype,fill}=row
     if(kind==='none')return {name,kind,value:null}
     if(kind==='bool')return {name,kind,value:row.value}
@@ -190,14 +196,15 @@ export function resolveStudioDraft(signature,rows,bindingsText,params){
     })
     return {name,kind,shape,dtype,fill}
   })
-  for(const key of bindings.keys())studioRequire(used.has(key),`输入中没有维度 ${key}`)
+  for(const key of bindings.keys())studioRequire(used.has(key),`输入中没有维度 ${key}`,'bindings')
   for(const row of values)if(row.shape)row.shape=row.shape.map(dim=>{
     if(typeof dim==='number')return dim
-    studioRequire(bindings.has(dim),`请填写 ${dim} 的尺寸，例如 ${dim}=1`)
+    studioRequire(bindings.has(dim),`请填写 ${dim} 的尺寸，例如 ${dim}=1`,'bindings')
     return bindings.get(dim)
   })
   const args=Object.fromEntries(Object.entries(params).map(([k,v])=>{
     const text=v.trim()
+    studioRequire(text,`请填写必需的构造参数 ${k}`,`param:${k}`)
     return [k,text==='true' || text==='false'?text==='true':/^[+-]?\d+$/.test(text)?Number(text):null]
   }))
   return validateStudioInputs(signature,values,args)
