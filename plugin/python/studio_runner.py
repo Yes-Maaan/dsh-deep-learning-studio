@@ -275,6 +275,7 @@ def state_digest(torch, model):
 def collect_sources(root, record, before):
     files = record['source']['files']
     total = 0
+    complete = True
     for name in sorted(set(sys.modules) - before):
         file = vars(sys.modules[name]).get('__file__') if isinstance(sys.modules[name], type(sys)) else None
         if not isinstance(file, str) or not file.endswith('.py') or not Path(file).is_relative_to(root):
@@ -287,11 +288,13 @@ def collect_sources(root, record, before):
             checksum = digest(read_limited(path, MAX_SOURCE))
             check(files.setdefault(relative, checksum) == checksum, '运行期间入口源码变化')
         except (OSError, Invalid):
+            complete = False
             record['warnings'].append('部分本地源文件变化、越界或超限，无法完整核对。')
             if record['status'] == 'completed':
                 record['status'] = 'partial'
             break
     record['source']['codeDigest'] = digest(encode(dict(sorted(files.items()))))
+    return complete
 
 
 def run(preview, root, sources, weights, config, quick=None, *, debug=None):
@@ -396,7 +399,10 @@ def run(preview, root, sources, weights, config, quick=None, *, debug=None):
                 if record['graph']['status'] != 'completed':
                     record['status'] = 'partial'
                     record['warnings'].append('符号图不完整，保留实际调用。')
-        collect_sources(root, record, before)
+        sources_complete = collect_sources(root, record, before)
+        if (quick is not None and not options['trace'] and sources_complete and record['outputDigest']
+                and record['status'] == 'partial' and evidence.get('statsGap') == 'complex'):
+            record['statsGap'] = 'complex'
     except ModuleNotFoundError as exc:
         name = exc.name or ''
         detail = name if len(name) < 80 and all(part.isidentifier() for part in name.split('.')) else '未知模块'

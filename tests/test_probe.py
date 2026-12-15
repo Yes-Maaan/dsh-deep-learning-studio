@@ -140,6 +140,31 @@ class ProbeTests(unittest.TestCase):
         self.assertIsNone(invalid['mean'])
         self.assertEqual(unsupported['mode'], 'missing')
         self.assertEqual(data['status'], 'partial')
+        self.assertNotIn('statsGap', data)
+
+    def test_only_complex_statistics_may_leave_a_verified_structure(self):
+        z = torch.ones(3, 5, dtype=torch.complex64)
+        def capture(value, **options):
+            return observe(nn.Identity(), (value,), {}, options, ROOT, synthetic=True)[1]
+
+        for dtype in (torch.complex64, torch.complex128):
+            data = capture(z.to(dtype))
+            self.assertEqual(data['statsGap'], 'complex')
+            self.assertEqual(data['status'], 'partial')
+            port = data['events'][-1]['outputs'][0]
+            self.assertEqual(port['shape'], [3, 5])
+            self.assertEqual(port['stats']['mode'], 'missing')
+            self.assertIsNone(port['stats']['mean'])
+        sparse = torch.ones(2).to_sparse()
+        for data in (capture([z, sparse]), capture([sparse, z]), capture(z.to_sparse()),
+                     capture(z, maxElements=0), capture(z, maxBytes=1),
+                     capture(z, slices=[dict(module='absent', occurrence=1, io='inputs', index=0)])):
+            self.assertEqual(data['status'], 'partial')
+            self.assertNotIn('statsGap', data)
+
+        _, limited = observe(nn.Sequential(nn.Identity()), (z,), {}, {'maxCalls': 1}, ROOT, synthetic=True)
+        self.assertEqual(limited['status'], 'partial')
+        self.assertNotIn('statsGap', limited)
 
     def test_strided_sample_and_bounded_slice_before_mutation(self):
         x = torch.arange(-6., 6.).view(3, 4).T

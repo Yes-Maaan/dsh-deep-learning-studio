@@ -166,6 +166,27 @@ class QuickTest(unittest.TestCase):
         self.assertIn('pkg/presets.py', success['source']['files'])
         self.assertFalse((self.root / 'pkg/__pycache__').exists())
 
+    def test_complex_marker_requires_output_digest_and_unchanged_sources(self):
+        file = self.root / 'pkg/model.py'
+        # Declare the preset so its initial checksum is part of the preflight.
+        self.request['params'] = {}
+        self.request['entry'] = entry(kind='preset', preset=dict(name='SMALL', param='channels', file='pkg/presets.py'))
+        # A registered child captures a complex input. Vary only the later limitation.
+        source = MODEL.replace('self.conv =', 'self.ident = nn.Identity()\n        self.conv =')
+        prefix = 'z = self.ident(torch.complex(image, image))\n        '
+        for tail, expected in [('return z.real', True), ('return object()', False),
+                               ("Path(__file__).with_name('presets.py').write_text('SMALL = 3')\n        return z.real", False)]:
+            with self.subTest(tail=tail):
+                file.write_text(source.replace('return self.conv(image * mask) * scale', prefix + tail), encoding='utf-8')
+                result = self.forward()
+                self.assertEqual(result['status'], 'partial')
+                self.assertEqual(result.get('statsGap'), 'complex' if expected else None)
+                self.assertEqual(result['events'][-1]['kind'], 'exit')
+                if 'write_text' in tail:
+                    self.assertTrue(any('部分本地源文件变化' in text for text in result['warnings']))
+                if 'object()' in tail:
+                    self.assertIsNone(result['outputDigest'])
+
     def test_factories_and_instance(self):
         self.request['params'] = {}
         for name, kind in [('make', 'factory'), ('build_model', 'configFactory')]:

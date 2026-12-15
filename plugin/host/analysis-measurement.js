@@ -1,5 +1,6 @@
 import {check,load,locateSource,receipts} from './storage.js'
 import {label,positive} from './atlas-sections.js'
+import {studioMeasurementIssue} from '../core/records.js'
 
 const unavailable='本次实测未完成、已过期或与当前模型不匹配。请回到本会话核对前向记录。'
 const lifetime=30*60*1000
@@ -8,18 +9,7 @@ const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
 // The preflight digest covers all inputs, including controls. Keep only their
 // ordered tensor shapes and the host receipt. Never index runs by a tool argument.
 export function completeMeasurement(record,shapes){
-  if(record.status!=='completed'||record.error||!record.events.length)return false
-  const root=record.events[0]
-  if(root.kind!=='enter'||record.modules.find(m=>m.id===root.moduleId)?.path!==''||
-    !same(root.inputs?.map(t=>t.shape),shapes.filter(Boolean)))return false
-  const stack=[]
-  for(const event of record.events){
-    if(event.kind==='enter'){
-      if((!stack.length&&event!==root)||(event.parentCallId??null)!==(stack.at(-1)??null)||!event.inputs)return false
-      stack.push(event.callId)
-    }else if(event.kind!=='exit'||stack.pop()!==event.callId||!event.outputs)return false
-  }
-  return !stack.length
+  return Array.isArray(shapes) && !studioMeasurementIssue(record,shapes)
 }
 
 export function clearMeasurement(state){
@@ -103,6 +93,7 @@ export function measurementPage(record,shapes,offset=0){
   const missing=record.modules.filter(m=>!entered.has(m.id))
   const gaps={unexecuted:missing.slice(0,24).map(m=>modules.get(m.id)),unexecutedCount:missing.length,
     unexecutedTruncated:missing.length>24,warnings:record.warnings.length,
+    ...(record.statsGap==='complex'?{statsGap:'complex'}:{}),
     note:'仅列本次模块边界。未进入的注册模块不证明分支原因。upstream 仅含直接观测依赖，缺边不代表独立。null 表示未采集或已隐藏。'}
   const page={shapes,total:calls.size,offset,nextOffset:null,gaps,calls:[]}
   let size=0,index=0

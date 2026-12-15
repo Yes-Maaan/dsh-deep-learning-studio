@@ -13,6 +13,8 @@ description: 跨项目分析模型结构，核对本轮已授权的前向记录�
 - 先按 `callId`、`parentCallId`、`modulePath` 区分层级与复用，按每次 `inputs`、`outputs` 和 `upstream` 核对实际形状和调用依赖，检查 `gaps`。若还缺本次执行证据，带上同一 `measurementId` 和 `revision`，把 `measurement.nextOffset` 传作 `measurementOffset`。它和静态模块分页的 `offset` 相互独立。
 - `sharedInputs` 只分组同次调用中身份相同的张量，序号从 0 开始，指向实测输入数组。控制参数可能已单独收纳，需核对源码后才能对应形参。函数式中间操作、未覆盖分支和无精确端口证据的对应关系须对照源码并明确区分。用本轮 `measurement.shapes` 作为 `display` 的 `shapes`，按静态 `moduleId` 绑定专题，回传本轮 `requestId`。不向 `display` 传 `measurementId`，不把 `callId` 当作 `moduleId`。回复注明已核对的实测范围和必要缺口。
 
+若 `measurement.gaps.statsGap` 为 `complex`，本轮合成前向已返回，调用和形状已核实，复数张量缺少实数统计。继续按真实调用和形状绘图，在图解说明中标出“复数统计缺失”。不可推定数值正常、补写统计量或要求用户改成实数。其他部分记录及历史回放不能替代本轮关联。无有效关联时可请用户在新版平台重新预检并确认一次前向，或仅做明确标注的源码分析。
+
 ## 默认绘图
 
 1. 本轮已给出明确 `model` 时，第一步直接调用 `dlstudio_graph`，传 `{"action":"inspect","model":"入口编号","compact":true}`。已知完整输入尺寸就同时传 `shapes`。仅在入口缺失或含糊时调用 `dlstudio_project` 的 `{"view":"models"}`，按 `projectId`、文件、行号和真实配置核实工厂或预设，不默认取第一项。仍有歧义再询问。

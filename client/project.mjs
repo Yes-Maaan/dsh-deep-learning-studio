@@ -165,7 +165,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
     const info=React.useMemo(()=>studioRunSummary(record),[record])
     return h('div',{className:'dls-result-line'},
       div('tabs',btn('本次实测',()=>switchTo(true),{'aria-pressed':measured}),btn('原分析',()=>switchTo(false),{'aria-pressed':!measured})),
-      h('strong',{className:info.complete?'dls-good':'dls-alert'},t(info.complete?'前向完成':record.status==='failed'?'前向失败':'采集不完整')),
+      h('strong',{className:info.complete?'dls-good':'dls-alert'},t(info.complete?'前向完成':info.complexGap?'前向已返回 · 复数统计缺失':record.status==='failed'?'前向失败':'采集不完整')),
       h('code',{title:record.runId},record.runId.slice(0,8)),
       h('code',{className:'dls-sample-shapes'},info.input||t('输入未采集'),' → ',info.output||t('输出未采集')),
       h('details',null,h('summary',null,`${info.modules} 个模块 · ${info.calls} 次调用`),

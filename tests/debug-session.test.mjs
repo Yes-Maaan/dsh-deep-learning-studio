@@ -41,6 +41,15 @@ test('只接受当前入口实际模块的边界，容器、纯参数引用和�
     {path:'x'},{occurrence:-1},{occurrence:0.5}].map(diff=>[{...one,...diff}])])assert.throws(()=>debugPoints(graph,rows))
 })
 
+test('部分完成的调试回执不擅自推断调用缺失',async()=>{
+  const debug=debugSession(id,[],empty,new AbortController())
+  debug.settle({status:'partial',runId:id})
+  const result=await debug.read(0,signal)
+  assert.equal(result.phase,'completed');assert.equal(result.status,'partial')
+  assert.match(result.error,/部分完成.*采集说明/)
+  assert.doesNotMatch(result.error,/缺失的调用/)
+})
+
 test('控制指令绑定当前暂停序号，双击或过期消息不多执行一步',async()=>{
   const writes=[],c=new AbortController(),debug=debugSession(id,[],empty,c)
   debug.onReady(command=>writes.push(command));debug.onEvent(event(1))

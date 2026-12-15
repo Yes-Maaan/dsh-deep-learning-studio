@@ -42,7 +42,8 @@ test('可选布尔开关的占位符不冒充 None，实测不完整时保留限
   graph.nodes[0].signature.inputs.push({name:'auxiliary',kind:'bool',optional:true})
   const html=renderStudioAtlas([graph],{shapes:[[1,8],null],measured:[{modulePath:'',callId:1,inputs:[[1,8]],outputs:[[1,3]]}],partial:true})
   assert.doesNotMatch(html,/auxiliary · 可选<\/td>[^\n]*?<td>None<\/td>/)
-  assert.match(html,/采集不完整/)
+  assert.match(html,/采集不完整.*采集说明/)
+  assert.doesNotMatch(html,/无法核实所有来源或调用/)
 })
 
 test('推荐形状和类型保留在简图与入口表，给定值和显式 None 各自独立',()=>{

@@ -1,3 +1,5 @@
+import { studioMeasurementIssue } from '../plugin/core/records.js'
+
 // The only durable state is a view preference and references to host-verified
 // results. A reload must never restore a draft insertion, ticket or pending run.
 export function studioAnalysisPreferences(storage,sessionId,projectId){
@@ -68,18 +70,25 @@ export function studioAnalysisView(view,round,drawing){
 }
 
 export function studioMeasuredRound(round,{record,measurementId,measurementExpires},shapes,now=Date.now()){
-  if(round.mode!=='ai'||round.phase!=='forward'||!studioRunSummary(record).complete)
-    throw Error(record.error||'前向失败或根调用记录不完整，请修正后重新预检，或仅按源码分析。')
+  if(round.mode!=='ai'||round.phase!=='forward'||!Array.isArray(shapes))throw Error('本轮前向分析已变化，请重新预检。')
+  const issue=studioMeasurementIssue(record,shapes)
+  if(issue)throw Error(issue)
   if(measurementId!==round.requestId||!Number.isSafeInteger(measurementExpires)||measurementExpires<=now)
     throw Error('本次实测关联无效或已过期，请重新预检，或仅按源码分析。')
-  return {...round,phase:'draft',runId:record.runId,measurementExpires,shapes}
+  return {...round,phase:'draft',runId:record.runId,measurementExpires,shapes,
+    ...(record.status==='partial'?{statsGap:'complex'}:{})}
 }
 
 export function studioDraftOptions(round,graph,observed,append,active){
   const {requestId,runId,measurementExpires}=round
   const valid=()=>active()&&round.mode==='ai'&&['draft','waiting'].includes(round.phase)&&
     (!runId||(observed?.runId===runId&&measurementExpires>Date.now()))
-  return {graph,requestId,append,valid,...(runId?{measured:true}:{})}
+  return {graph,requestId,append,valid,...(runId?{measured:true}:{}),
+    ...(runId&&round.statsGap==='complex'?{statsGap:'complex'}:{})}
+}
+
+export function studioComplexGap(record){
+  return record.status==='partial'&&record.statsGap==='complex'&&!studioMeasurementIssue(record)
 }
 
 // Compute coverage from actual root events and registered instances. Never
@@ -94,5 +103,5 @@ export function studioRunSummary(record){
   return {calls:entries.length,reused:entries.length-seen.size,modules:seen.size,
     unobserved:record.modules.filter(m=>!seen.has(m.id)).map(m=>m.path||m.type),
     input:dims(root?.inputs),output:dims(end?.outputs),
-    complete:record.status==='completed'&&!!end}
+    complexGap:studioComplexGap(record),complete:record.status==='completed'&&!!end}
 }

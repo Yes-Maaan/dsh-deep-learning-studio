@@ -293,6 +293,7 @@ class _Recorder:
         self.root, self.paths = root, {}
         self.data = dict(status='completed', modules=[m for _, m in entries.values()],
                          events=[], edges=[], warnings=[])
+        self.partial_reasons = set()
         self.stack = []
         self.origins = {}
         self.tensor_ids = {}
@@ -311,11 +312,14 @@ class _Recorder:
                 continue
             self.requests[key] = choice
 
-    def warn(self, text, partial=True):
+    def warn(self, text, partial=True, *, reason='other'):
         if text not in self.data['warnings']:
             self.data['warnings'].append(text)
-        if partial and self.data['status'] == 'completed':
-            self.data['status'] = 'partial'
+        if partial:
+            # Shared warning text can cover several different unsupported types.
+            self.partial_reasons.add(reason)
+            if self.data['status'] == 'completed':
+                self.data['status'] = 'partial'
 
     def _slice(self, tensor, choice):
         start, count = choice['start'], choice['count']
@@ -380,7 +384,10 @@ class _Recorder:
                 if stats['mode'] == 'sampled':
                     self.warn('抽样从展平索引 0 开始，步长为总数除以 maxElements 向上取整，覆盖率为 sampled/total', False)
                 if stats['mode'] == 'missing':
-                    self.warn('部分张量不支持统计或未启用统计')
+                    complex_only = (self.synthetic and self.elements > 0 and tensor.is_complex()
+                                    and tensor.device.type == 'cpu' and tensor.layout == torch.strided
+                                    and not tensor.is_nested and not tensor.is_quantized)
+                    self.warn('部分张量不支持统计或未启用统计', reason='complex' if complex_only else 'other')
                 row = dict(path=path, shape=list(tensor.shape), dtype=str(tensor.dtype),
                            device=str(tensor.device), stats=stats)
                 if token is not None:
@@ -501,6 +508,8 @@ def observe(model, args, kwargs, options, root, *, synthetic=False, debug=None):
             recorder.warn('实际调用记录缺失或不完整')
         if recorder.requests:
             recorder.warn('部分切片选择未匹配可见调用或字段')
+        if recorder.partial_reasons == {'complex'}:
+            data['statsGap'] = 'complex'
     except Exception as exc:
         data.update(status='failed', error=str(exc) if isinstance(exc, _Limit)
                     else f'模型诊断失败（{type(exc).__name__}）')

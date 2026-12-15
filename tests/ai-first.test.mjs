@@ -80,6 +80,20 @@ test('拒绝过期、错误关联、失败和不完整根调用，静态备选�
   assert.equal(resume.restoreId,runId);assert.equal(studioDraftOptions(resume.round,graph,record,false,()=>true).valid(),false)
 })
 
+test('区分前向异常、缺失调用、形状错配和历史采集缺口，不回显异常原文',()=>{
+  const run=(change,inputs=shapes)=>studioMeasuredRound(first,{...receipt,record:{...record,...change}},inputs)
+  const partial={status:'partial'}
+  assert.throws(()=>run({...partial,events:[]}),/未采集到模型入口/)
+  assert.throws(()=>run({...partial,events:record.events.slice(0,-1)}),/缺少返回记录/)
+  assert.throws(()=>run({...partial,warnings:['private']}),/前向已返回.*采集限制/)
+  assert.throws(()=>run({},[[99]]),/输入与预检不一致/)
+  const events=[...record.events.slice(0,-1),{...record.events.at(-1),kind:'error',error:'private'}]
+  assert.throws(()=>run({status:'failed',events,error:'private'}),error=>
+    /调用 #\d+ 异常结束/.test(error.message)&&!error.message.includes('private'))
+  assert.throws(()=>run({status:'failed',error:'private'}),/前向执行失败/)
+  assert.throws(()=>run({...partial,statsGap:'complex'}),/未核实的采集限制/)
+})
+
 test('失败或取消后保留表单，修正时换用新关联，迟到的旧回执不覆盖当前轮次',()=>{
   const retry=studioRetryForward(first,requestId),again=studioRetryForward(retry,retry.requestId)
   assert.notEqual(retry.requestId,first.requestId);assert.notEqual(retry.requestId,again.requestId)

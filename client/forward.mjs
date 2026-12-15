@@ -1,6 +1,6 @@
 import { studioDtypes, studioPortKind, studioPortShape, resolveStudioDraft, studioSmallShapes, studioInputBytes } from '../plugin/core/input-spec.js'
 import { studioStepAvailability, studioDebugActions } from './debug.mjs'
-import { studioMeasuredRound } from './analysis.mjs'
+import { studioComplexGap, studioMeasuredRound } from './analysis.mjs'
 import { createForwardReview, studioForwardApproval, studioForwardStatus, studioReviewPreflight } from './forward-review.mjs'
 import { architectureBreakpoint, architectureBreakpointLimit, architectureObservation } from './architecture.mjs'
 
@@ -146,8 +146,9 @@ export function studioCancelledForward(round,state,record,error){
   // original command determines whether execution actually published a record.
   if(!record)return {message:reason+error}
   const completed=record.status==='completed'
-  const message=reason+(completed?'前向已完成，已保留本次记录。':'前向未完成。'+(record.error||''))+'未写入绘图草稿。'
-  return {message,next:completed?{...round,phase:'idle',stopped:true}:null}
+  const complexGap=studioComplexGap(record)
+  const message=reason+(completed?'前向已完成，已保留本次记录。':complexGap?'前向已返回，复数统计缺失，已保留本次记录。':'前向未完成。'+(record.error||''))+'未写入绘图草稿。'
+  return {message,next:completed||complexGap?{...round,phase:'idle',stopped:true}:null}
 }
 export function createForward(React,api){
   const {createElement:h,useEffect,useMemo,useRef,useState}=React
@@ -538,7 +539,8 @@ export function createForward(React,api){
         }
         const record=result
         if(record.status==='completed')say('前向完成')
-        else report(record.error || t('前向未完成，请查看调用记录并修正输入'))
+        else if(studioComplexGap(record))say('前向已返回，复数统计缺失。')
+        else report(record.error || t('采集不完整，请查看调用记录和采集说明。'))
         if(record.status==='completed' || record.events?.length)onRecord(record)
       }catch(e){
         if(ai&&run)api.revokeMeasurement(analysis.requestId).catch(()=>{})

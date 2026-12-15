@@ -88,7 +88,7 @@ export function debugSession(id,breakpoints,guard,controller,limits={}){
       receipt=result
       status=result.status==='failed'?'failed':'completed'
       if(status==='failed')error='前向执行失败，可在本次实测中查看已采集的调用。'
-      if(result.status==='partial')error='采集不完整，请在本次实测中核对缺失的调用。'
+      if(result.status==='partial')error='记录为部分完成，请在本次实测中查看采集说明。'
     }
     notify()
   }

@@ -241,7 +241,7 @@ export function sections(model,index,topics=[]){
   })
   const shapeIntro=model.supplemental?'本专题由对话技能补充。图中维度为说明用符号，未经前向实测。':'声明来自源码，推导使用算子规则。专题指会话补充，未经前向实测。上游只标记变换前的形状。'
   chapter('shapes','形状总表',`<p>${shapeIntro}</p>`+table(['模块','类型与参数','输入','输出','位置'],rows)+notesFor('shape'))
-  if(calls.length)chapter('measured','前向实测',`<p>${model.partial?'采集不完整，无法核实所有来源或调用。':''}本次合成前向记录了 ${calls.length} 次调用。共享模块按调用编号分列。上游仅给出有张量传递证据的调用编号，空白表示未确认。</p>`+table(['调用','模块路径','上游调用','输入','输出','实测参数'],calls.map(c=>[c.callId,c.moduleId?jump(byId.get(c.moduleId)):c.modulePath||'入口',(c.upstream||[]).map(n=>'#'+n).join(' · '),c.inputs.map(show).join('\n'),c.outputs.map(show).join('\n'),(c.parameters||[]).map(p=>`${p.name} = ${p.value??'None'}`).join('\n')])))
+  if(calls.length)chapter('measured','前向实测',`<p>${model.partial?'采集不完整，请查看工作台原记录中的采集说明。':''}本次合成前向记录了 ${calls.length} 次调用。共享模块按调用编号分列。上游仅给出有张量传递证据的调用编号，空白表示未确认。</p>`+table(['调用','模块路径','上游调用','输入','输出','实测参数'],calls.map(c=>[c.callId,c.moduleId?jump(byId.get(c.moduleId)):c.modulePath||'入口',(c.upstream||[]).map(n=>'#'+n).join(' · '),c.inputs.map(show).join('\n'),c.outputs.map(show).join('\n'),(c.parameters||[]).map(p=>`${p.name} = ${p.value??'None'}`).join('\n')])))
   const formulas=new Map(),losses=[]
   for(const n of nodes){
     const kind=n.operator?.kind

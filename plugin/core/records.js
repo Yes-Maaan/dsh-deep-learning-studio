@@ -156,6 +156,57 @@ export function validateRecord(r) {
   return r
 }
 
+// Only the synthetic collector knows whether another limitation occurred.
+// Neither a complex dtype nor the number of warnings can establish that.
+function verifiedComplexStatsGap(r) {
+  if (r.statsGap !== 'complex' || r.status !== 'partial' || r.capture?.trace !== false ||
+      !natural(r.capture.maxElements) || !r.capture.maxElements || r.graph?.status !== 'skipped') return false
+  const checksum = v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)
+  if (![r.inputDigest,r.outputDigest,r.source?.codeDigest,r.source?.configDigest].every(checksum)) return false
+  const files = Object.values(r.source.files ?? {})
+  if (!files.length || !files.every(checksum)) return false
+  let missing = false
+  for (const e of r.events) {
+    for (const port of (e.kind === 'enter' ? e.inputs : e.outputs)) {
+      if (port.stats?.mode === 'missing') {
+        if (port.device !== 'cpu' || !/^torch\.complex(?:32|64|128)$/.test(port.dtype) || port.stats.sampled !== 0 ||
+            ['finite','nan','posInf','negInf','min','max','mean','std','constant'].some(key => port.stats[key] != null)) return false
+        missing = true
+      } else if (!['exact','sampled'].includes(port.stats?.mode)) return false
+    }
+  }
+  return missing
+}
+
+// Both callers validate the record schema first. Only use fixed explanations
+// and numeric call IDs, never raw exceptions, warning text or model labels.
+export function studioMeasurementIssue(r, shapes) {
+  const failed = r.events.find(e => e.kind === 'error')
+  if (r.status === 'failed' || r.error || failed) {
+    return failed ? `前向记录中调用 #${failed.callId} 异常结束。请在历史中核对该调用的输入。` :
+      '前向执行失败，请核对模型入口和输入。'
+  }
+  const root = r.events[0]
+  if (root?.kind !== 'enter' || r.modules.find(m => m.id === root.moduleId)?.path !== '')
+    return '未采集到模型入口的前向调用，请检查所选入口。'
+  if (!Array.isArray(root.inputs) || (shapes && JSON.stringify(root.inputs.map(t => t.shape)) !== JSON.stringify(shapes.filter(Boolean))))
+    return '前向入口的实测输入与预检不一致，请核对张量顺序和形状。'
+  const stack = []
+  for (const event of r.events) {
+    if (event.kind === 'enter') {
+      if ((!stack.length && event !== root) || (event.parentCallId ?? null) !== (stack.at(-1) ?? null))
+        return '前向调用的层级与入口不一致，无法核实本次实测结构。'
+      if (!Array.isArray(event.inputs)) return `前向调用 #${event.callId} 缺少输入记录。`
+      stack.push(event.callId)
+    } else if (event.kind !== 'exit' || stack.pop() !== event.callId || !Array.isArray(event.outputs)) {
+      return `前向调用 #${event.callId} 缺少匹配的输出记录。`
+    }
+  }
+  if (stack.length) return `前向采集不完整，调用 #${stack.at(-1)} 缺少返回记录。请检查采集限制。`
+  if (r.status === 'completed' || verifiedComplexStatsGap(r)) return ''
+  return '前向已返回，但记录还有未核实的采集限制。请查看历史中的采集说明，或选“仅按源码分析”。'
+}
+
 // 工作台可见的信息比 AI 摘要详细。使用字段白名单避免透传模型自定义的附加数据。
 const keep = (obj, keys) => Object.fromEntries(keys.split(' ').filter(k =>
   obj && Object.hasOwn(obj,k) && (obj[k] == null || ['string','boolean','number'].includes(typeof obj[k]))).map(k => [k, obj[k]]))
@@ -169,8 +220,10 @@ function cleanTensor(t) {
 export function redactRecord(record, {synthetic = false} = {}) {
   const r = validateRecord(record)
   const files = Object.entries(r.source?.files ?? {}).filter(([,v]) => typeof v === 'string' && /^[a-f0-9]{64}$/i.test(v))
+  const complexGap = synthetic === true && r.status === 'partial' && r.statsGap === 'complex' && !studioMeasurementIssue(r)
   return {
     ...keep(r,'schemaVersion projectId runId parentRunId createdAt status seed inputDigest outputDigest'),
+    ...(complexGap ? {statsGap:'complex'} : {}),
     source:{...keep(r.source,'codeDigest configDigest weightsDigest stateDigest'), files:Object.fromEntries(files)},
     capture:keep(r.capture,'maxCalls maxBytes maxElements sliceBytes trace'),
     environment:keep(r.environment,'torch python torchvision device platform'),
@@ -181,7 +234,8 @@ export function redactRecord(record, {synthetic = false} = {}) {
       ...(e.kind === 'error' ? {error:'此调用异常结束，原始异常内容未共享。'} : {})})),
     edges:cleanEdges(r.edges), graph:{status:r.graph.status, nodes:r.graph.nodes.map(n=>keep(n,'id op target')),
       edges:cleanEdges(r.graph.edges), ...(r.graph.reason ? {reason:'采集器报告追踪受限，详细原因见本地原始记录。'} : {})},
-    warnings:r.warnings.length ? [`采集器报告 ${r.warnings.length} 条限制，完整提示保留在本地原始记录。`] : [],
+    warnings:complexGap ? ['前向已返回。复数张量保留实测形状，未计算实数统计量。'] :
+      r.warnings.length ? [`采集器报告 ${r.warnings.length} 条限制，完整提示保留在本地原始记录。`] : [],
     ...(r.error ? {error:['加载 PyTorch 与采集模块','构建模型','构建输入','前向采集'].includes(r.failureStage)?
       `${r.failureStage}失败。请检查首个异常调用和它收到的输入。`:'本次运行发生错误，原始错误信息未共享。'} : {})
   }

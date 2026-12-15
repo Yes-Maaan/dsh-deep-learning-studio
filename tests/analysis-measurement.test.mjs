@@ -6,6 +6,9 @@ import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {apply} from '../plugin/host/index.js'
 import {completeMeasurement,measurementPage} from '../plugin/host/analysis-measurement.js'
+import {redactRecord,validateRecord} from '../plugin/core/records.js'
+import {studioMeasuredRound,studioDraftOptions,studioRunSummary} from '../client/analysis.mjs'
+import {studioGraphPrompt} from '../client/conversation.mjs'
 
 test('只返回已确认依赖、受限模块路径与有界张量形状，缺项和截断可见',()=>{
   const modules=[{id:1,path:''},{id:2,path:'C:\\private\\data'},...Array.from({length:25},(_,i)=>({id:i+3,path:`layer.${i}`}))]
@@ -61,7 +64,7 @@ class Toy(nn.Module):
         return self.out(merged, merged), first
 `
 
-test('CPU 实际前向与工具分页、输入原序、复用、未执行分支、依赖断点和返图一致', {skip:!python,timeout:90000},async t=>{
+for(const complex of [false,true])test(`CPU ${complex?'含复数中间量':'普通'}前向与工具分页、输入原序、复用、依赖断点和返图一致`, {skip:!python,timeout:90000},async t=>{
   const temp=await realpath(tmpdir()),root=await mkdtemp(path.join(temp,'studio-measure-'))
   const events=[],session={id:'test',inheritedEventCount:0,readEvents:async(a,b)=>events.slice(a,b),get seq(){return events.length}}
   const agent={session,id:session.id},signal=AbortSignal.timeout(75000),tools=new Map()
@@ -72,7 +75,9 @@ test('CPU 实际前向与工具分页、输入原序、复用、未执行分支�
     assert.match(path.basename(root),/^studio-measure-\w{6}$/)
     await rm(root,{recursive:true})
   })
-  await writeFile(path.join(root,'sample.py'),sample)
+  const source=complex?'import torch\n'+sample.replace('self.shared =','self.frequency = nn.Identity()\n        self.shared =')
+    .replace('merged = first + y','merged = self.frequency(torch.complex(first + y, y)).real'):sample
+  await writeFile(path.join(root,'sample.py'),source)
   const exe=await realpath(python)
   apply({sessions:new Map([[agent.id,session]]),commands:{register:c=>command=c},tools:{register:c=>tools.set(c.name,c)},skills:{register(){}},
     on(){},effect:f=>dispose=f(),workingDirectory:{get:()=>root,host:()=>undefined},
@@ -109,8 +114,34 @@ test('CPU 实际前向与工具分页、输入原序、复用、未执行分支�
   await send('quickArm',{ticket,requestId,trustPartial:false})
   assert.equal(runs,0)
   const ok=await send('quickRunAfter',{ticket,requestId,mode:'ai-first',displayId:''})
-  assert.equal(ok.status,'completed');assert.equal(ok.measurementId,requestId)
+  assert.equal(ok.status,complex?'partial':'completed');assert.equal(ok.measurementId,requestId)
   const record=JSON.parse(await readFile(path.join(root,'.dlstudio',ok.scope,ok.runId,'record.json'),'utf8'))
+  const shapes=[[2,3],null,[2,3]]
+  const draft=studioMeasuredRound({mode:'ai',phase:'forward',requestId},{...ok,record},shapes)
+  const opts=studioDraftOptions(draft,{id:model},record,false,()=>true)
+  assert.ok(opts.valid()&&opts.measured)
+  const prompt=studioGraphPrompt(opts.graph,requestId,opts.measured,opts.statsGap)
+  assert.equal(prompt.includes('复数统计缺失'),complex)
+  assert.equal(studioRunSummary(record).complexGap,complex)
+  assert.equal(studioRunSummary(record).complete,!complex)
+  if(complex){
+    const input=record.events.find(e=>e.inputs?.[0]?.dtype==='torch.complex64').inputs[0]
+    assert.equal(input.stats.mode,'missing');assert.equal(input.stats.mean,null)
+    assert.equal(record.statsGap,'complex');assert.match(record.warnings.join(''),/复数/)
+    assert.equal(redactRecord(record).statsGap,undefined)
+    for(const mutate of [r=>delete r.statsGap,r=>r.statsGap='unknown',r=>r.outputDigest=null,
+      r=>r.events.find(e=>e.inputs?.[0]?.dtype==='torch.complex64').inputs[0].stats.mean=0,
+      r=>r.source.files={},r=>r.source.codeDigest=null,r=>r.inputDigest=null,r=>r.capture.trace=true,
+      r=>r.events[0].inputs[0].stats={mode:'missing',sampled:0},r=>r.events.pop(),
+      r=>r.events[1].parentCallId=null,r=>delete r.events[1].inputs,r=>r.events.at(-1).kind='error']){
+      const bad=structuredClone(record);mutate(bad)
+      assert.equal(completeMeasurement(bad,shapes),false)
+      assert.throws(()=>studioMeasuredRound({mode:'ai',phase:'forward',requestId},{...ok,record:bad},shapes),/前向/)
+    }
+    const stale=validateRecord({...record,statsGap:undefined})
+    assert.equal(redactRecord(stale,{synthetic:true}).statsGap,undefined)
+    assert.equal(completeMeasurement(record,[[99,3],null,[2,3]]),false)
+  }
   const tool=async args=>{
     const text=await tools.get('dlstudio_graph').execute({model,revision,...args},{agent,signal})
     assert.match(text,/^\{/)
@@ -118,11 +149,16 @@ test('CPU 实际前向与工具分页、输入原序、复用、未执行分支�
   }
   const inspect=async measurementOffset=>(await tool({action:'inspect',compact:true,measurementId:requestId,measurementOffset})).measurement
   const first=await inspect(0),second=await inspect(first.nextOffset)
+  for(const page of [first,second]){
+    assert.equal(page.gaps.statsGap,complex?'complex':undefined)
+    assert.doesNotMatch(JSON.stringify(page),/"stats"|"mean"|"slice"|"values"/)
+  }
   assert.equal(second.nextOffset,null)
   assert.deepEqual(first.shapes,[[2,3],null,[2,3]])
   assert.deepEqual(first.gaps.unexecuted,['skipped'])
   const calls=[...first.calls,...second.calls]
-  assert.equal(calls.length,37)
+  assert.equal(calls.length,complex?38:37)
+  if(complex)assert.deepEqual(calls.find(c=>c.modulePath==='frequency').inputs,[[2,3]])
   assert.equal(calls.filter(c=>c.modulePath==='shared').length,35)
   assert.deepEqual(calls[0].outputs,[[2,2],[2,3]])
   assert.equal(calls[0].sharedInputs,undefined)
