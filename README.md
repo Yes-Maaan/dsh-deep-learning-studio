@@ -8,6 +8,8 @@
 
 在 **DeepSeek Harness** 里打开 Python 项目，直接从源码看模型结构。选中一路输入，就能沿着高亮连线追踪张量，跳回对应的 `forward` 调用。
 
+本地开发版随包提供 `algorithm-development`，可用 `/dlstudio-algorithm-development` 直接调用。新建项目可从[实验项目标准 v1](plugin/skills/algorithm-development/references/standard.md)起步。已有项目点 **检查项目规范**，手动发送只读检查草稿，先核对训练实际使用的数据、模型、损失和优化器，再决定改造范围。详见[初始化与改造](GUIDE.md#用随包技能整理实验)。
+
 [安装](#安装) · [跟着示例看模型](#跟着示例看模型) · [异常回放](#异常回放) · [完整指南](GUIDE.md) · [示例项目](examples/README.md)
 
 ![双输入 Transformer 会话图解，源序列与目标序列经过交叉注意力汇合，最终输出逐位置分类概率](docs/images/overview.png)

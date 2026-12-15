@@ -13,6 +13,7 @@ import { experimentFiles } from './experiment-files.js'
 import { localProfiles } from './experiment-mapping.js'
 import { checkExperiment, experimentPlan, experimentSpec } from './experiment-forward.js'
 import { validateStudioInputs } from '../core/input-spec.js'
+import { algorithmSkill, studioAlgorithmSkill } from './bundled-skills.js'
 import { registerGraphSkill, studioRevision, exportGraph, measuredCalls } from './graph-skill.js'
 import { drawingHint, drawingFor } from './canvas.js'
 import { clearMeasurement, linkMeasurement } from './analysis-measurement.js'
@@ -24,7 +25,7 @@ export const inject = ['commands', 'tools', 'skills', 'sessions', 'workingDirect
 
 const fields = {
   preflight: ['python', 'config'], run: ['ticket'], list: [], open: ['runId'], source: ['runId', 'file'],
-  select: ['runId', 'callId'], adopt: ['path'], cancel: [], revoke: [], selection: [],
+  select: ['runId', 'callId'], adopt: ['path'], cancel: [], revoke: [], selection: [], algorithmSkill: [],
   grant: ['runId','callId','kind','index','checksum'],
   inspectProject: ['root','python','model'], inspectFile:['root','model','file','sha256'],
   createProject: ['root','name'], repository:['root'], experiments:['root'], pythonEnvironments:['root'], exportGraph:['root','model','revision'],
@@ -549,6 +550,7 @@ export function apply(ctx) {
     const { session, scope, state, guard } = binding
     const synthetic=action==='quickPreview'||action==='quickRun'||action==='quickRunAfter'
     if (Object.hasOwn(body,'root')&&!synthetic)return projectRequest(binding,body,agent,signal)
+    if (action === 'algorithmSkill') return { path: algorithmSkill.path, version: 1 }
     if (action === 'selection') return { selection: state.selection ?? null, grant:state.pending?.kind ?? null }
     if (action === 'revoke') {
       state.selection = undefined
@@ -654,6 +656,8 @@ export function apply(ctx) {
       return graph
     }finally{if(state.skillScan===pending)state.skillScan=null}
   }
+  ctx.skills.register(algorithmSkill)
+  ctx.skills.register(studioAlgorithmSkill)
   registerGraphSkill(ctx,bind,skillScan)
   ctx.tools.register({
     name:'dlstudio_project', host:'independent', description:'只读列出本地 Python 模型入口或 Git 工作树。仅读取用户要求检查的当前会话工作区，不导入项目代码。',

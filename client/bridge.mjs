@@ -290,6 +290,33 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
       if(live)structures.set(graph.nodes,{live,python,id:model,projectId:graph.projectId,revision:graph.revision,identity:forwardIdentity(graph)})
       return {ix,record,graph}
     },
+    async algorithmSkill(){
+      // 只向界面返回核验结论。宿主报错也可能带有本机路径。
+      try{
+        const bundled=await command('algorithmSkill')
+        if(bundled?.version!==1||!bundled.path)return 'unknown'
+        const result=await remote.skills.list({sessionId:session},signal)
+        signal.throwIfAborted()
+        if(!result?.ok||!Array.isArray(result.value?.skills))return 'unknown'
+        const pathKey=path=>{
+          if(typeof path!=='string'||/[\0\r\n]/.test(path))return ''
+          if(/^[a-z]:[\\/]/i.test(path))return path.replaceAll('\\','/').toLowerCase()
+          return path.startsWith('/')?path:''
+        }
+        const expected=pathKey(bundled.path)
+        if(!expected)return 'unknown'
+        function source(name){
+          const rows=result.value.skills.filter(item=>item?.name===name)
+          if(!rows.length)return 'missing'
+          const actual=rows.length===1&&pathKey(rows[0].path)
+          if(!actual)return 'unknown'
+          return actual===expected?'bundled':'conflict'
+        }
+        const regular=source('algorithm-development')
+        if(regular==='bundled')return regular
+        return source('dlstudio-algorithm-development')==='bundled'?'alias':regular
+      }catch{return 'unknown'}
+    },
     async skillsAvailable(name='algorithm-development'){
       signal.throwIfAborted()
       const result=await remote.skills.list({sessionId:session},signal)

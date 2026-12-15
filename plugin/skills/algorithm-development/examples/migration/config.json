@@ -1,0 +1,11 @@
+{
+  "seed": 7,
+  "width": 8,
+  "loss": "standard",
+  "weights": {"standard": [1, 0.25], "balanced": [1, 1]},
+  "frozen": ["stem"],
+  "groups": [
+    {"name": "branches", "selector": "blocks", "lr": 0.01},
+    {"name": "readout", "selector": "shared", "lr": 0.02}
+  ]
+}

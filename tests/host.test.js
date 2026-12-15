@@ -44,7 +44,7 @@ async function fixture(t) {
   const host = { mode: 'workspace-write', enforcement: 'full', launched: [], terminated: 0, events: {} }
   const ctx = {
     sessions, commands: { register(c) { host.command = c } }, tools: { register(tool) { host.tool = tool } },
-    skills: { register(skill) { host.skill=skill } },
+    skills: { register(skill) { (host.skills ??= new Map()).set(skill.name,skill) } },
     effect(fn) { host.dispose = fn() }, on(event, fn) { host.events[event] = fn },
     workingDirectory: { get: () => root, host: () => host.remote },
     sandboxPolicy: { resolve: ({ session }) => ({ mode: host.mode, sessionId: session.id, workspaceRoot: root }) },
@@ -96,11 +96,26 @@ test('环境列表只限当前本地工作区，不能指定探测目录，不�
   assert.equal((await send({ action: 'run', ticket })).runId, record.runId)
 })
 
+test('算法技能来源随包提供，核验路径不依赖用户目录或项目进程', async t => {
+  const {host,send}=await fixture(t)
+  const skill=host.skills.get('algorithm-development')
+  assert.equal(skill.source,'bundled')
+  assert.deepEqual(host.skills.get('dlstudio-algorithm-development').resourceBase,skill.resourceBase)
+  assert.equal(host.skills.get('dlstudio-algorithm-development').content,skill.content)
+  assert.equal(skill.invocation.userInvocable,true)
+  assert.equal(skill.invocation.modelInvocable,true)
+  assert.deepEqual(await send({action:'algorithmSkill'}),{path:skill.path,version:1})
+  assert.ok((await send({action:'algorithmSkill',path:'other'})).error)
+  host.remote='elsewhere'
+  assert.ok((await send({action:'algorithmSkill'})).error)
+  assert.deepEqual(host.launched,[])
+})
+
 test('只读预检、一票一次、隔离与确认退出', async t => {
   const { host, send, pre, record, bob, root } = await fixture(t)
   assert.equal(host.command.recordInput, false)
   assert.equal(host.tool.name, 'dlstudio_context')
-  assert.equal(host.skill.name,'dlstudio-model-graph')
+  assert.ok(host.skills.has('dlstudio-model-graph'))
   const before = await readdir(root)
   const { ticket } = await send(pre)
   assert.match(ticket, /^[a-f0-9]{64}$/)

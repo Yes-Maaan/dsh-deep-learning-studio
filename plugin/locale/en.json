@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Deep Learning Studio",
-    "description": "Set module input and output breakpoints, step through one authorized local PyTorch forward pass and view live shapes. Includes source analysis, diagrams and replay. The interface is in Chinese."
+    "description": "Initialize or review experiment projects with the bundled skill. Inspect PyTorch code, draw diagrams, replay traces and step through an authorized local forward pass with breakpoints. The interface is in Chinese."
   }
 }

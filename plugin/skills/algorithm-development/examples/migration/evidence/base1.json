@@ -1,0 +1,5 @@
+{
+  "simulated": true, "run_id": "base1", "config": "config.json",
+  "seed": 7, "width": 2, "loss": "standard", "weights": [1, 0.25],
+  "frozen": ["stem"], "lr": {"branches": 0.01, "readout": 0.02}
+}

@@ -161,8 +161,8 @@ class Net(torch.nn.Module):
         self.assertEqual(edges, {('stack.0', 'stack.1'), ('stack', 'out')})
 
     def test_project_priority_factory_and_template(self):
-        scaffold = (ROOT / 'plugin/host/scaffold.js').read_text(encoding='utf-8')
-        self.write('src/model.py', scaffold.split('const model = `', 1)[1].split('`', 1)[0])
+        starter = ROOT / 'plugin/skills/algorithm-development/examples/minimal/src/model.py'
+        self.write('src/model.py', starter.read_text(encoding='utf-8'))
         self.write('tests/test_net.py', 'from torch import nn\nclass TestNetwork(nn.Module): pass')
         self.write('examples/net.py', '''from torch import nn
 class Example(nn.Module):

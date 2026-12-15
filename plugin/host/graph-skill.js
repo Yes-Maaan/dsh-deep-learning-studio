@@ -1,20 +1,11 @@
-import {readFileSync} from 'node:fs'
-import {fileURLToPath} from 'node:url'
+import {graphSkill} from './bundled-skills.js'
 import {randomBytes} from 'node:crypto'
 import {check,hash,digest,locateSource,Notice,publishDiagram,readLocal,receipts,relative,runId} from './storage.js'
 import {studioDisplayFlow,studioShapeFlow,studioRoutedNode,studioArgumentKind} from '../core/shape-flow.js'
 import {studioParameterRows} from '../core/records.js'
 import {checkMeasurement,clearMeasurement,measurementPage,readMeasurement} from './analysis-measurement.js'
 
-const file = new URL('../skills/dlstudio-model-graph/SKILL.md',import.meta.url)
-const source = readFileSync(file,'utf8').replaceAll('\r\n','\n')
-const header = /^---\nname: ([\w-]+)\ndescription: ([^\n]+)\n---\n+/.exec(source)
-if(header?.[1]!=='dlstudio-model-graph')throw new Error('缺少随包模型分析技能。')
-export const graphSkill = {
-  name:header[1],description:header[2],content:source.slice(header[0].length),source:'bundled',
-  path:fileURLToPath(file),resourceBase:{kind:'directory',path:fileURLToPath(new URL('.',file))},
-  invocation:{modelInvocable:true,userInvocable:true},
-}
+export {graphSkill}
 
 // Keep the shared graph bound to a source revision, even when edits leave the
 // public constructor name and its source line (hence entry id) unchanged.

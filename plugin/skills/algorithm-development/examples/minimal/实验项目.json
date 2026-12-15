@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "project_id": "starter",
+  "components": [
+    {
+      "id": "synthetic", "kind": "data", "name": "四维合成向量",
+      "entry": {"file": "src/model.py", "symbol": "build_input"},
+      "product_id": "synthetic-vector", "version": "1",
+      "axes": ["batch", "feature"], "shape": [1, 4], "dtype": "float32",
+      "units": "无量纲", "split": "仅诊断", "mask": "无缺测", "normalization": "无",
+      "bindings": {"args.0": "x"}
+    },
+    {
+      "id": "classifier", "kind": "model", "name": "两类分类器",
+      "entry": {"file": "src/model.py", "symbol": "build_model"},
+      "inputs": ["x"], "outputs": ["scores"],
+      "tensors": {"x": {"shape": ["B", 4]}, "scores": {"shape": ["B", 2], "meaning": "未归一化的分类分数"}},
+      "slots": [{
+        "path": "activation", "constructor": "StarterClassifier.__init__",
+        "implementation": "torch.nn.ReLU", "inputs": ["features"], "outputs": ["activated"],
+        "constraints": "保留批轴和 8 维特征，替换后复查上下游、权重与梯度。",
+        "candidates": []
+      }]
+    }
+  ],
+  "profiles": [{
+    "id": "smoke", "purpose": "diagnostic", "config": "configs/studio.json",
+    "select": {"data": "synthetic", "model": "classifier"}
+  }],
+  "experiments": []
+}

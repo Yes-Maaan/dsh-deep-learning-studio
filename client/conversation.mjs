@@ -52,8 +52,19 @@ export function appendStudioDraft(ctx, api, ref, text) {
 }
 
 const studioDivisionReview='请按当前 algorithm-development 技能的“初始化或改造项目时的写入审批”流程，先只读检查项目指令。核对本地唯一源码和本地 Git、远端冻结副本与过程文件、轻量结构化记录回传，以及仅回传通过评价且明确获批晋升的基线权重和最小配置。已有等效条款请说明并跳过。缺失或冲突时先展示项目、目标文件路径、拟写全文或修改差异及影响，保留无关条款。单独询问“是否批准将以上分工规则写入该项目的项目指令？”并等待明确答复。完全访问或整体改造授权不能代替本次批准。拒绝、跳过或未明确同意均不写。目标或内容有实质变化时重新确认。批准写入不授权上传、训练、晋升或回传。'
-export const studioSkillPrompt='/algorithm-development 请初始化当前新建算法项目。'+studioDivisionReview+'检查已有代码、配置、测试、Git 和研发目录，结合我补充的目标梳理需求、基线和评价方法。不要自动安装依赖、训练、提交或推送。'
+export const studioSkillPrompt='/algorithm-development 请按随包的实验项目标准 v1 初始化当前新建算法项目。'+studioDivisionReview+'只读核对根目录的实验项目.json、已有代码、配置、测试、Git 和研发目录，结合我补充的目标梳理需求、组件、预设、正式实验、基线和评价方法。保留已有入口，不把模板或预设当成正式实验。先给出最小补齐方案，获批后再修改。不要自动安装依赖、训练、提交或推送。'
 export const studioReviewPrompt='/algorithm-development 请对当前已有算法项目做分工规则改造前的检查。'+studioDivisionReview+'本次只检查分工规则，不重建项目，不更改其他文件，不执行 Git 或远程操作。'
+export const studioAuditPrompt=[
+  '/algorithm-development 请按随包的实验项目标准 v1 对当前项目做整体只读检查，仅给出改造建议。先辨认项目类型。纯数据仓库只查说明和已授权的元数据，按产品和版本列出契约与缺项，改造建议仅面向消费项目，不要求数据仓库补训练入口。',
+  '算法项目请盘点项目指令与分工、目录职责、原有入口和实验项目.json，缺少声明时也要检查。核对组件、预设、正式实验的计划版本与各臂、配置来源和覆盖顺序、数据到批次及模型输入输出、可替换实例与共享调用、损失、优化器、调度、训练评价、冻结与历史记录的追溯关系。',
+  '列出依据、已满足项、缺项、冲突、待核验项及受影响的实验。区分补充说明和改变计算行为，给出保留原命令、默认设置、未提交工作和历史结果的最小改造差异、风险、验证与回退办法。',
+  '本次不写文件，不运行项目，不读样本或权重，不安装依赖、提交、推送、上传或启动作业。后续改造须另获授权，写入项目指令中的分工规则仍须单独展示差异并取得明确批准。'
+].join('\n')
+
+export function studioSkillRetry(kind,text) {
+  const labels={create:'重试初始化',audit:'重试规范检查',review:'重试分工检查'}
+  return {text,retry:kind,label:labels[kind]}
+}
 
 export async function prepareStudioSkill(ctx,api,reference,valid,kind='create') {
   const {sessionId,workspace}=api.context()
@@ -62,27 +73,42 @@ export async function prepareStudioSkill(ctx,api,reference,valid,kind='create') 
   const project=studioWorkspaceKey(workspace)
   function current(){
     const live=binding?.session.getSnapshot()
-    return project&&valid()&&binding?.sessionId===sessionId&&reference.binding===binding&&ctx.sessions.binding(sessionId)===binding&&
+    return project&&valid()&&reference.sessionId===sessionId&&binding?.sessionId===sessionId&&reference.binding===binding&&ctx.sessions.binding(sessionId)===binding&&
       live?.sessionId===sessionId&&!live.removed&&live.openState==='open'&&api.context().sessionId===sessionId&&
       studioWorkspaceKey(api.context().workspace)===project&&studioWorkspaceKey(studioWorkspaceSession(ctx.sessions.list.getSnapshot(),null,sessionId)?.path)===project
   }
-  if(!current()||!['create','review'].includes(kind))throw new Error('目标会话已改变，未写入草稿。')
-  if(!await api.skillsAvailable('algorithm-development')) throw new Error('当前会话没有可用的 algorithm-development 技能，未写入草稿。')
-  if(!current())throw new Error('目标会话已改变，未写入草稿。')
-  const prompt=kind==='create'?studioSkillPrompt:studioReviewPrompt
-  const editor=ctx.conversation.input.for(binding.ctx)
-  const state=editor.state.getSnapshot()
-  if(state.phase!=='plain'||!editor.canInsertReferences()||typeof state.draft!=='string'||!Array.isArray(state.attachmentIds))
-    throw new Error('输入框正忙或不可编辑，请稍后重试。')
+  if(!['create','review','audit'].includes(kind))throw new Error('目标会话已改变，未写入草稿。')
+  let prompt=kind==='create'?studioSkillPrompt:kind==='audit'?studioAuditPrompt:studioReviewPrompt
+  const alternate=kind==='review'?null:prompt.replace(/^\/algorithm-development /,'/dlstudio-algorithm-development ')
   const occupied='已有草稿或附件，已保留。请处理后再准备技能草稿。'
-  if(state.attachmentIds.length)throw new Error(occupied)
-  if(state.draft===prompt)return true
-  if(state.draft.length)throw new Error(occupied)
+  function snapshot(){
+    if(!current())throw new Error('目标会话已改变，未写入草稿。')
+    const editor=ctx.conversation.input.for(binding.ctx)
+    const {phase,draft,draftRev,attachmentIds}=editor.state.getSnapshot()
+    if(phase!=='plain'||!editor.canInsertReferences()||typeof draft!=='string'||!Array.isArray(attachmentIds))
+      throw new Error('输入框正忙或不可编辑，请稍后重试。')
+    if(attachmentIds.length||draft&&draft!==prompt&&draft!==alternate)throw new Error(occupied)
+    return {draft,draftRev}
+  }
+  const before=snapshot()
+  let source
+  try{
+    source=kind==='review'?(await api.skillsAvailable('algorithm-development')?'available':'missing'):await api.algorithmSkill()
+  }catch{source='unknown'}
+  const now=snapshot()
+  if(source==='missing')throw new Error('当前会话没有可用的 algorithm-development 技能，未写入草稿。')
+  if(source==='conflict')throw new Error('当前会话使用了同名的其他技能。请在技能预览中核对随包入口的来源后重试。')
+  if(source==='alias'&&alternate)prompt=alternate
+  else if(source!==(kind==='review'?'available':'bundled'))throw new Error('无法核验 algorithm-development 的来源或版本。请在技能预览中核对，未写入草稿。')
+  const route=source==='alias'?'alias':true
+  if(now.draft===prompt)return route
+  if(now.draft)throw new Error(occupied)
+  if(now.draft!==before.draft||now.draftRev!==before.draftRev)throw new Error('输入框内容已变化，请核对草稿后重试。')
   if(!current())throw new Error('目标会话已改变，未写入草稿。')
   const result=ctx.conversation.input.requestDraftInitialization(binding,{prompt,whenDraftExists:'keep'})
   if(result==='preserved')throw new Error(occupied)
   if(result!=='applied')throw new Error('技能草稿未写入，请稍后重试。')
-  return true
+  return route
 }
 
 export function studioGraphPrompt(graph,requestId,measured=false,statsGap,reused=false,experiment) {

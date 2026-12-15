@@ -1,34 +1,10 @@
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { check, Notice } from './storage.js'
 
-const model = `"""四维合成输入的两类分类器，输出未经归一化的分数。"""
-
-import torch
-from torch import nn
-
-
-class StarterClassifier(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.hidden = nn.Linear(4, 8)
-        self.activation = nn.ReLU()
-        self.output = nn.Linear(8, 2)
-
-    def forward(self, x):
-        features = self.hidden(x)
-        features = self.activation(features)
-        return self.output(features)
-
-
-def build_model(config):
-    return StarterClassifier().eval()
-
-
-def build_input(config):
-    x = torch.tensor([[1., 2., 3., 4.]])
-    return {"args": [x], "kwargs": {}}
-`
+const starter = new URL('../skills/algorithm-development/examples/minimal/', import.meta.url)
+const sample = file => readFileSync(new URL(file, starter), 'utf8')
 
 const smoke = `import unittest
 
@@ -49,10 +25,14 @@ class ModelTest(unittest.TestCase):
 `
 
 function templates(name) {
+  const project = JSON.parse(sample('实验项目.json'))
+  project.project_id = randomUUID()
   return {
     'README.md': `# ${name}
 
 从 src/model.py 查看 StarterClassifier 的静态结构。示例用一个四维合成样本生成两个分类分数，权重随机初始化。尚未训练、评估或登记基线。
+
+项目根目录的 [实验项目索引](实验项目.json) 遵循实验项目标准 v1。已有一个诊断预设，尚无正式实验。保留项目编号，先核对原配置，再按研究问题登记对照和实验臂。使用 /dlstudio-algorithm-development 检查项目规范，按需补齐训练所需组件。
 
 在已安装 PyTorch 的可信环境中，从项目根目录手动运行 \`python -m unittest discover -s 测试\`，检查输出形状和有限性。需要推理诊断时，选择 configs/studio.json 并先核对预检结果。
 
@@ -78,13 +58,9 @@ __pycache__/
 *.onnx
 基线/权重/
 `,
-    'src/model.py': model,
-    'configs/studio.json': JSON.stringify({
-      version: 1,
-      model: { file: 'src/model.py', factory: 'build_model' },
-      input: { file: 'src/model.py', factory: 'build_input' },
-      config: {}, seed: 17, device: 'cpu',
-    }, null, 2) + '\n',
+    '实验项目.json': JSON.stringify(project, null, 2) + '\n',
+    'src/model.py': sample('src/model.py'),
+    'configs/studio.json': sample('configs/studio.json'),
     '测试/test_model.py': smoke,
     '基线/登记.md': '# 基线登记\n\n尚无基线。登记起点、实际运行提交、配置、数据版本、评价协议、run_id、eval_id、门槛结论与晋升批准依据。\n\n仅对通过评价且已明确获批晋升的基线，按回传授权保存选定权重及最小加载配置。核验 SHA-256 并验证严格加载。每个版本在基线/权重/下独立归档，不覆盖旧版，不纳入 Git。登记表仅写引用、摘要与验证结果。\n',
     '评估/协议.md': '# 评价协议\n\n正式评价前约定样本划分、预处理、指标公式、量纲、聚合方式、对照组和判定门槛。合成样本仅用于冒烟测试。\n',

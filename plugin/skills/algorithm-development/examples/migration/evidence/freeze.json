@@ -1,0 +1,7 @@
+{
+  "simulated": true,
+  "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "inputs": ["legacy.py", "example.py", "config.json", "实验项目.json"],
+  "product_id": "regular", "version": "v1",
+  "experiment_id": "loss_test", "revision": 1
+}

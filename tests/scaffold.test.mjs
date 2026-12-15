@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -82,6 +82,14 @@ test('新建独立 main 仓库，生成非空的源码、诊断配置、冒烟�
     assert.ok(read(item.file).includes(`def ${item.factory}(config):`))
   }
   assert.match(read('src/model.py'), /class StarterClassifier\(nn.Module\)/)
+  const index = JSON.parse(read('实验项目.json'))
+  assert.match(index.project_id, /^[0-9a-f-]{36}$/)
+  const checker = path.resolve('plugin/skills/algorithm-development/scripts/check_project.py')
+  const report = JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3',
+    ['-I','-B','-S',checker,target,'--json'], {encoding:'utf8',timeout:15000}))
+  assert.equal(report.project_id,index.project_id)
+  assert.deepEqual(report.arms,[])
+  assert.deepEqual(report.profiles,index.profiles)
   await assert.rejects(createStudioProject({}, { ...binding, root: path.join(target, 'src') }, 'nested'), /仓库/)
   await assert.rejects(createStudioProject({}, binding, name), /同名/)
 })

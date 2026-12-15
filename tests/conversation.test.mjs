@@ -19,7 +19,7 @@ function fixture() {
     requestDraftInitialization(target, options) { assert.equal(target, binding); log.push(options); return 'applied' },
   }
   const ctx = {sessions, conversation:{input}}
-  const api = {context:() => ({sessionId:'A',workspace:'D:\\Lab'}), t:message => message}
+  const api = {context:() => ({sessionId:'A',workspace:'D:\\Lab'}), t:message => message,algorithmSkill:async()=>'bundled'}
   const open = () => retainStudioChat(ctx, 'A', value => log.push(value), () => log.push('error'))
   const append = text => appendStudioDraft(ctx, api, ref, text)
   return {session, binding, sessions, ref, editor, input, log, api, ctx, open, append}
@@ -101,9 +101,9 @@ test('宿主未实际应用时不报告成功', () => {
 test('仅在目标会话有技能且仍在使用时预备一次技能指令，不提交或覆盖草稿',async()=>{
   const {api,ctx,ref,log,editor}=fixture()
   const ready=()=>true
-  api.skillsAvailable=async()=>false
+  api.algorithmSkill=async()=>'missing'
   await assert.rejects(prepareStudioSkill(ctx,api,ref,ready),/没有可用/)
-  api.skillsAvailable=async()=>true
+  api.algorithmSkill=async()=>'bundled'
   let valid=true
   const pending=prepareStudioSkill(ctx,api,ref,()=>valid)
   valid=false

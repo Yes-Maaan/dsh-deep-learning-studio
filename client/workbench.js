@@ -462,7 +462,7 @@ function createWorkbench(React, api) {
     const [forwardBusy,onPending]=state(false)
     const [modelPane,onModelPane]=state(false)
     const [sourceRecord,useRecord]=state(null)
-    const [skill,draft]=state(api.binding.created?'正在准备技能草稿…':'')
+    const [skill,draft]=state(api.binding.created?studioSkillRetry('create','正在准备技能草稿…'):null)
     const [created,showCreated]=state(api.binding.created)
     const preparing=ref(false),autoPrepared=ref(false)
     const [reference,setReference]=state(null), current=ref(null)
@@ -479,19 +479,20 @@ function createWorkbench(React, api) {
       if(!value && !r)edit(true)
     }
     async function prepare(kind){
-      if(!platform?.active||preparing.current)return
-      preparing.current=true;draft('正在检查目标会话的技能…')
+      if(!platform?.active||preparing.current||busy||forwardBusy)return
+      preparing.current=true;draft({text:'正在检查目标会话的技能…'})
       try {
-        await api.prepareSkill(kind)
-        draft(kind==='create'?'已准备 /algorithm-development 初始化草稿。请补充目标后手动发送。写入项目分工规则需另行批准。':
-          '已准备分工检查草稿，请在当前对话手动发送。技能会先只读核对，写入前另行征求批准。')
-        if(kind==='review')api.revealConversation?.()
+        const route=await api.prepareSkill(kind)
+        draft({alias:route==='alias',text:kind==='create'?'已用随包技能准备标准 v1 初始化草稿。请补充目标后手动发送。写入项目分工规则需另行批准。':
+          kind==='audit'?'已用随包技能准备标准 v1 只读检查草稿。请在当前对话手动发送，改造需另行批准。':
+          '已按当前会话的技能准备分工检查草稿，未核验随包版本。请核对后手动发送，写入前另行批准。'})
+        api.revealConversation?.()
       }
-      catch(e){draft(e.message || '技能草稿尚未就绪。')}
+      catch(e){draft(studioSkillRetry(kind,e.message || '技能草稿尚未就绪。'))}
       finally{preparing.current=false}
     }
     api.onChatReady=created&&!autoPrepared.current?()=>{autoPrepared.current=true;prepare('create')}:null
-    api.onChatFailure=created?()=>draft(t('会话未就绪，稍后可重新准备草稿。')):null
+    api.onChatFailure=created?()=>draft(studioSkillRetry('create','会话未就绪，稍后可重新准备草稿。')):null
     effect(()=>{
       if(restore && connected && !project){
         setRestore(null)
@@ -536,12 +537,15 @@ function createWorkbench(React, api) {
         div('name', h('strong', null, api.binding.title || t('深度学习工作台')), h('small', { title: workspace }, connected ? workspace || t('当前会话') : t('未连接会话 · 本地只读')))),
       div('tools',btn('切换工作区',api.goHome,{disabled:!!busy}),
         btn('全屏', () => execute('全屏', () => document.fullscreenElement === root.current ? document.exitFullscreen() : root.current.requestFullscreen())))),
-      (created||skill)&&div('project-created',created&&h('strong',null,created.git?t('项目已创建 · Git 已初始化'):t('项目已创建 · Git 尚未初始化')),' ',(created?.warnings||[]).join(' '),' ',h('span',{role:'status'},t(skill)),
-        !skill.startsWith('已准备')&&btn('准备技能草稿',()=>prepare(created?'create':'review'),{disabled:preparing.current}),
-        btn('关闭提示',()=>{showCreated(null);draft('')},{disabled:preparing.current})),
+      (created||skill)&&div('project-created',created&&h('strong',null,created.git?t('项目已创建 · Git 已初始化'):t('项目已创建 · Git 尚未初始化')),' ',(created?.warnings||[]).join(' '),' ',h('span',{role:'status'},t(skill.text)),
+        skill.alias&&h('span',null,t('当前会话的主名称未指向随包版，草稿使用已核验的 /dlstudio-algorithm-development。')),
+        skill.retry&&btn(skill.label,()=>prepare(skill.retry),{disabled:preparing.current||!!busy||forwardBusy}),
+        btn('关闭提示',()=>{showCreated(null);draft(null)},{disabled:preparing.current})),
       div('project-nav',connected && btn('项目模型',()=>projectMode(true),{'aria-pressed':project}),
         btn('推理诊断',()=>projectMode(false),{'aria-pressed':!project,disabled:forwardBusy}),
         btn('历史', () => history ? list(null) : execute('正在读取历史', async () => list(await api.list())), { disabled: !connected || !!busy || forwardBusy, 'aria-pressed': !!history }),
+        connected&&platform&&!created&&btn('检查项目规范',()=>prepare('audit'),{disabled:preparing.current||!!busy||forwardBusy,
+          title:t('按实验项目标准 v1 只读检查整个项目并给出改造建议。仅准备草稿，由你手动发送。')}),
         connected&&platform&&!created&&btn('检查项目分工',()=>prepare('review'),{disabled:preparing.current||!!busy||forwardBusy,
           title:t('仅准备 /algorithm-development 检查草稿。由你发送，写入项目指令需另行批准。')}),
         !project && h('span',{className:'dls-divider'}),

@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "project_id": "pair_demo",
+  "components": [
+    {
+      "id": "series", "kind": "data", "name": "双通道序列",
+      "entry": {"file": "legacy.py", "symbol": "batch"},
+      "product_id": "regular", "version": "v1", "variable": "signal",
+      "axes": ["time", "channel"], "shape": [6, 2], "units": "1",
+      "split": "train", "mask": "none", "normalization": "none",
+      "window": 3, "frames": 6, "samples": 4,
+      "batch": {"left": "t-1", "right": "t", "future": "t+1", "delta": "future-right"},
+      "derived": {"width": "left.shape[-1]"}
+    },
+    {
+      "id": "short", "kind": "data", "name": "外部短序列（仅说明，加载器待核验）",
+      "entry": {"external": "optional_reader.load"},
+      "product_id": "sparse", "version": "v1", "variable": "signal",
+      "axes": ["channel", "time"], "shape": [2, 1], "units": "m",
+      "split": "validation", "mask": "none", "normalization": "none",
+      "window": 3, "frames": 1, "samples": 0
+    },
+    {
+      "id": "forecast", "kind": "model", "name": "双路预测",
+      "entry": {"file": "legacy.py", "symbol": "Forecast"},
+      "inputs": ["left", "right"], "outputs": ["prediction", "increment"],
+      "slots": [
+        {"path": "blocks.0", "constructor": "Forecast.__init__", "implementation": "Pair",
+         "inputs": ["left", "right"], "outputs": ["left", "right"], "calls": 1,
+         "candidates": [{"id": "single", "inputs": ["left", "right"], "outputs": ["left"]}]},
+        {"path": "blocks.1", "constructor": "Forecast.__init__", "implementation": "Pair",
+         "inputs": ["left", "right"], "outputs": ["left", "right"], "calls": 1, "candidates": []},
+        {"path": "shared", "constructor": "Forecast.__init__", "implementation": "Linear",
+         "inputs": ["features"], "outputs": ["value"], "calls": 2, "candidates": []}
+      ]
+    },
+    {
+      "id": "standard", "kind": "loss", "name": "主项优先",
+      "entry": {"file": "legacy.py", "symbol": "Objective"},
+      "params_from": {"weights": "weights.standard"},
+      "terms": [
+        {"output": "prediction", "target": "future", "reduction": "mean"},
+        {"output": "increment", "target": "delta", "reduction": "mean"}
+      ]
+    },
+    {
+      "id": "balanced", "kind": "loss", "name": "两项等权",
+      "entry": {"file": "legacy.py", "symbol": "Objective"},
+      "params_from": {"weights": "weights.balanced"},
+      "terms": [
+        {"output": "prediction", "target": "future", "reduction": "mean"},
+        {"output": "increment", "target": "delta", "reduction": "mean"}
+      ]
+    },
+    {
+      "id": "sgd", "kind": "optimizer", "name": "分组学习率",
+      "entry": {"external": "torch.optim.SGD"},
+      "params_from": {"groups": "groups", "frozen": "frozen"}
+    },
+    {"id": "build", "kind": "trainer", "name": "仅构造，无训练循环",
+     "entry": {"file": "legacy.py", "symbol": "build"}}
+  ],
+  "profiles": [
+    {"id": "default", "purpose": "baseline", "config": "config.json", "bindings": {"loss": "loss"},
+     "select": {"data": "series", "model": "forecast", "optimizer": "sgd", "loss": "standard", "trainer": "build"}}
+  ],
+  "experiments": [
+    {"experiment_id": "loss_test", "revision": 1, "registration": "prospective", "kind": "performance",
+     "question": "增大增量项权重能否降低独立样本的增量均方误差？", "control": "base",
+     "arms": [
+       {"arm_id": "base", "profile": "default"},
+       {"arm_id": "change", "profile": "default", "select": {"loss": "balanced"}, "changes": ["loss"]}
+     ]}
+  ],
+  "records": {
+    "simulated": true,
+    "runs": [
+      {"run_id": "base1", "experiment_id": "loss_test", "revision": 1, "arm_id": "base", "seed": 7,
+       "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "freeze": "evidence/freeze.json", "effective_config": "evidence/base1.json"},
+      {"run_id": "change1", "experiment_id": "loss_test", "revision": 1, "arm_id": "change", "seed": 7,
+       "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "freeze": "evidence/freeze.json", "effective_config": "evidence/change1.json"},
+      {"run_id": "change2", "experiment_id": "loss_test", "revision": 1, "arm_id": "change", "seed": 11,
+       "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "freeze": "evidence/freeze.json", "effective_config": "evidence/change2.json"}
+    ],
+    "evaluations": [{"eval_id": "eval2", "run_id": "change2"}]
+  }
+}
