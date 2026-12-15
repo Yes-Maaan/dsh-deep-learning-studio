@@ -32,11 +32,11 @@ export function studioForwardApproval({event,preview,scope,live,status,visible})
 
 // A manual mode change invalidates the host structure. Re-read the same model
 // before checking the retained inputs, without reusing any previous ticket.
-export async function studioReviewPreflight(api,{graph,python,inputs,params,path,valid}){
+export async function studioReviewPreflight(api,{graph,python,inputs,params,path,valid,experiment}){
   if(!valid())return null
   await api.recheckForward(graph,python)
   if(!valid())return null
-  const next=await api.quickPreview({model:graph.id,revision:graph.revision,python:path,inputs,params})
+  const next=await api.quickPreview({model:graph.id,revision:graph.revision,python:path,inputs,params,...(experiment?{experiment}:{})})
   if(!valid()){
     if(next?.ticket)await api.quickRevoke(next.ticket).catch(()=>{})
     return null
@@ -50,7 +50,7 @@ export function createForwardReview(React,api){
   const button=(text,fn,props)=>h('button',{type:'button',onClick:fn,...props},t(text))
   const pair=(label,text)=>h('div',null,h('dt',null,t(label)),h('dd',null,text))
   return function ForwardReview({state,preview,project,graph,entry,path,summary,estimate,early,ai,debugging,debugHint,
-                                onDismiss,onRecheck,onApprove,onSourceOnly}){
+                                 onDismiss,onRecheck,onApprove,onSourceOnly,experimentLabel,settings,effective}){
     const dialog=useRef(null),back=useRef(null),body=useRef(null)
     const {kind,title,hint,confirm}=state
     const busy=kind==='busy',ready=kind==='ready'
@@ -79,9 +79,11 @@ export function createForwardReview(React,api){
           h('p',null,t('记录保存在项目的 .dlstudio 中，不会记住项目信任。'))),
         h('dl',null,pair('项目',project),pair('会话',`${identity?.slice(-8)||'—'} · ${t(modes[preview?.mode]||'待核对')}`),
           pair('入口',`${graph.name} · ${entry.name||''} ${where}`),
+          experimentLabel&&pair('实验配置',experimentLabel),settings&&pair('模型设置',settings),
           ready&&pair('解释器',path),ready&&pair('合成输入',estimate),
           ready&&pair('有效至',new Date(preview.expires).toLocaleTimeString())),
         ready&&h(React.Fragment,null,
+          effective&&h('details',null,h('summary',null,t('查看本次模型参数')),h('pre',null,effective)),
           summary.length>3?h('details',null,h('summary',null,`${t('核对全部输入')} · ${summary.length}`),h('div',{className:'dls-review-inputs'},...summary)):
             h('div',{className:'dls-review-inputs'},...summary),
           h('p',null,t(early?'选择分析方式后，预检仍有效时运行一次。':debugging?debugHint:'运行一次，使用 CPU 单线程，最长 120 秒。')),

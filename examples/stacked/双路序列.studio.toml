@@ -1,0 +1,14 @@
+# 从工作台仓库根目录解析。两路共享批量，序列长度各自独立。
+[model]
+file = "examples/stacked/model.py"
+factory = "build_model"
+
+[inputs.source]
+shape = [4, 5, 8]
+dtype = "float32"
+fill = "small"
+
+[inputs.target]
+shape = [4, 3, 8]
+dtype = "float32"
+fill = "small"

@@ -46,12 +46,20 @@ function timestamp(value) {
     Number.isFinite(Date.parse(value)) && new Date(value.slice(0, 10)).toISOString().startsWith(value.slice(0, 10))
 }
 const fraction = value => Number((/\.(\d+)/.exec(value)?.[1] ?? '').padEnd(9, '0'))
-const validRow = record({
-  ...reference, head: value => hex(40)(value) || digest(value), model: hex(16), modelVersion: digest,
+const commit = value => hex(40)(value) || digest(value)
+const experiment = record({
+  head: commit, digest, mode: value => value === 'light' || value === 'original',
+  file: value => typeof value === 'string' && value.length <= 256 && /\.(?:json|ya?ml|toml)$/i.test(value) &&
+    !/[:\\\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/.test(value) && value.split('/').every(s => s && !/^[. ]|[. ]$/.test(s)),
+})
+const fields = {
+  ...reference, head: commit, model: hex(16), modelVersion: digest,
   sha256: digest, config: digest, shapes: value => array(value, 128, shape),
   createdAt: timestamp,
   summary: text(512), environment: text(128), adopted: boolean,
-})
+}
+const ordinaryRow = record(fields), experimentRow = record({ ...fields, experiment })
+const validRow = value => ordinaryRow(value) || (experimentRow(value) && !value.adopted && value.experiment.head === value.head)
 const inactive = status => status === 'revoked' || status === 'replaced'
 const validRequest = record({ ...reference, id: runId, status: value => value === 'active' || inactive(value), reused: boolean })
 const validHistory = items => array(items, Infinity, validRequest) &&

@@ -9,7 +9,7 @@ const noPython = '请选择可信的项目外 Python 解释器绝对路径，避
 const invalidScan = '静态分析失败，请检查解释器、源码及扫描范围。'
 const invalidGit = '无法读取 Git 工作树，请检查仓库权限与 Git 版本。'
 const modelId = /^[0-9a-f]{16}$/
-const modelFields = ['id', 'name', 'file', 'line']
+const modelFields = ['id', 'name', 'file', 'line', 'factory']
 const only = (value, fields) => value && typeof value === 'object' && Object.keys(value).every(key => fields.includes(key))
 const localPath = file => typeof file === 'string' && path.isAbsolute(file) &&
   !/^[\\/]{2}|[\x00-\x1f]|[\\/]WindowsApps[\\/]/i.test(file)
@@ -63,7 +63,9 @@ async function collect(ctx, binding, argv, signal, maxBytes, env) {
 
 function validateScan(value, model) {
   const entry = item => typeof item?.id === 'string' && modelId.test(item.id) && typeof item.name === 'string' &&
-    typeof item.file === 'string' && Number.isSafeInteger(item.line) && item.line > 0
+    typeof item.file === 'string' && Number.isSafeInteger(item.line) && item.line > 0 &&
+    (item.factory === undefined || (only(item.factory, ['name', 'file']) && typeof item.factory.name === 'string' &&
+      typeof item.factory.file === 'string'))
   check(Array.isArray(value?.warnings) && value.warnings.every(item => typeof item === 'string'), invalidScan)
   if (!model) {
     check(only(value, ['models', 'warnings', 'scanned']) && Number.isSafeInteger(value.scanned) && value.scanned >= 0 &&
@@ -122,22 +124,37 @@ function worktrees(text, root) {
   return { git: true, branch: current.branch, hasCommit: !!current.head, worktrees: rows }
 }
 
+async function gitRead(ctx, binding, signal, args, maxBytes) {
+  const git = await executable(ctx, binding.root, ['git'], /^git(?:\.exe)?$/i, signal)
+  signal.throwIfAborted()
+  binding.guard()
+  check(git, '未找到可信的本机 Git。')
+  const argv = [git, '--no-pager', '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs', '-C', binding.root,
+    '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args]
+  return collect(ctx, binding, argv, signal, maxBytes, {
+    LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_CONFIG_COUNT: '0', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1',
+  })
+}
+
+// Never pass through caller-supplied Git switches or request conversions via attributes.
+export async function gitConfiguration(ctx, binding, signal, { head, file, blob, index }) {
+  const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
+  check(oid.test(head) && (!blob || oid.test(blob)), invalidGit)
+  const args = blob ? ['cat-file', 'blob', blob] : index ? ['ls-files', '--stage', '-z', '--', file] :
+    ['ls-tree', '-r', '-z', '-l', head, '--', file ?? '.']
+  const result = await gitRead(ctx, binding, signal, args, blob ? 256 * 1024 : file ? 8192 : 8 * 1024 * 1024)
+  check(result.code === 0, '无法核对当前提交的本地配置，请检查 Git 对象和读取权限。')
+  return result.text
+}
+
 export async function studioRepository(ctx, binding, signal) {
   const unavailable = reason => ({ git: false, branch: '', hasCommit: false, worktrees: [], reason })
   const limited = AbortSignal.any([signal, AbortSignal.timeout(10000)])
   try {
     limited.throwIfAborted()
     binding.guard()
-    const git = await executable(ctx, binding.root, ['git'], /^git(?:\.exe)?$/i, limited)
-    limited.throwIfAborted()
-    binding.guard()
-    if (!git) return unavailable('未找到可信的本机 Git。')
-    const argv = [git, '--no-pager', '--no-optional-locks', '-C', binding.root,
-      '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'worktree', 'list', '--porcelain', '-z']
-    const result = await collect(ctx, binding, argv, limited, 512 * 1024, {
-      LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-      GIT_CONFIG_COUNT: '0', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1',
-    })
+    const result = await gitRead(ctx, binding, limited, ['worktree', 'list', '--porcelain', '-z'], 512 * 1024)
     if (result.nonRepo) return unavailable('当前目录不是 Git 仓库。')
     check(result.code === 0, invalidGit)
     return worktrees(result.text, binding.root)

@@ -295,7 +295,10 @@ async function displayDrawing(binding,graph,args,order,link,signal){
   guard()
   check(state.paintOrder===order,'已有更新的重绘请求，请查看当前模型。')
   if(link?.persistent)await binding.reuse.finish(binding,link,graph,signal)
-  else if(link)checkMeasurement(binding,link)
+  else if(link){
+    if(link.experiment)await binding.verifyExperiment(link.experiment,signal)
+    checkMeasurement(binding,link)
+  }
   else{
     if(state.measurement)clearMeasurement(state)
     await binding.reuse?.revoke(binding,null,'replaced')
@@ -495,6 +498,8 @@ export function registerGraphSkill(ctx,bind,scan){
             const {head,adopted,createdAt}=evidence.link.row
             result.measurement.origin={reused:request.reused,commit:head.slice(0,12),adopted,createdAt}
           }
+          const experiment=evidence.link.row?.experiment??evidence.link.experiment
+          if(experiment)result.measurement.experiment={commit:experiment.head.slice(0,12),digest:experiment.digest.slice(0,12),mode:experiment.mode}
         }
         binding.guard()
         if(binding.state.measurementIssue?.requestId===measurementRequest)binding.state.measurementIssue=undefined

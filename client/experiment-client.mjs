@@ -1,0 +1,158 @@
+import { studioForwardRows } from './forward.mjs'
+import { studioInputBytes, studioPortShape } from '../plugin/core/input-spec.js'
+
+export function studioExperimentLabel(experiment){
+  return [experiment.head.slice(0,10),experiment.file,experiment.mode==='light'?'轻量验证':'实验原始尺寸'].join(' · ')
+}
+
+// Only the short, validated identifier and scale cross the conversation boundary.
+export function studioExperimentPrompt(experiment){
+  const {head,digest,mode}=experiment||{}
+  if(!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)||!/^([a-f0-9]{64})$/.test(digest)||!['light','original'].includes(mode))return ''
+  return `实验配置摘要 ${digest.slice(0,10)}，提交 ${head.slice(0,10)}，${mode==='light'?'轻量验证':'实验原始尺寸'}。优先采用实测证据，未覆盖处标明限制，不得将源码默认结构当作本轮实验配置。`
+}
+
+export function studioExperimentSettings(signature,plan,path){
+  const ports=signature?.inputs,required=signature?.entry?.required||[]
+  if(!signature?.entry||!Array.isArray(ports)||ports.length!==plan.inputs.length)throw Error('配置与模型签名不匹配，请重新扫描入口。')
+  const rows=studioForwardRows(ports).map((row,i)=>{
+    const input=plan.inputs[i]
+    if(input===null)return row
+    if(!input||row.name!==input.name)throw Error('配置输入名称或顺序已改变，请重新核对。')
+    if(input.kind!=='tensor')return {...row,kind:input.kind,value:input.kind==='scalar'?String(input.value):input.value}
+    return {...row,kind:'tensor',dtype:input.dtype??row.dtype,fill:input.fill??row.fill,
+      suggestedDtype:input.dtype?null:row.suggestedDtype,fillEdited:true,dtypeEdited:true}
+  })
+  for(const [i,row] of rows.entries()){
+    if(row.kind!=='tensor'&&row.kind!=='none')continue
+    const port=ports[i],shape=plan.inputs[i]?.shape
+    // Do not promote an example or a source default to a configured size.
+    const dims=shape??plan.axes?.[i]??studioPortShape(port,rows)
+    row.shape=dims?.length?`[${dims.map(n=>n??'?').join(', ')}]`:''
+    row.suggestedShape=!shape&&dims?.length&&dims.every(n=>Number.isSafeInteger(n)&&n>0)?row.shape:null
+    row.edited=true
+  }
+  const params=Object.fromEntries(required.map(k=>[k,Object.hasOwn(plan.params,k)?String(plan.params[k]):'']))
+  return {rows,params,path,bindings:'',small:false}
+}
+
+// A redirect carries no settings. Re-read against the newly inspected entry and
+// publish only after both responses agree on the exact committed source.
+export async function studioLoadExperiment(api,view,catalog,selection,python,valid,onSwitch){
+  let target=view
+  const read=model=>api.experimentPlan({...selection,model})
+  const first=await read(view.graph.id)
+  if(!valid())return null
+  if(first.choices?.length)return {choices:first.choices}
+  if(first.model!==view.graph.id){
+    if(!catalog.models.some(m=>m.id===first.model))throw Error('配置入口未在扫描列表中，请重新扫描。')
+    onSwitch?.()
+    target=await api.structure(first.model,python)
+    if(!valid())return null
+  }
+  const plan=target===view?first:await read(target.graph.id)
+  if(!valid())return null
+  const {file,head,mode,digest}=plan.experiment
+  if(plan.choices?.length||(selection.selected&&plan.model!==selection.selected)||target.graph.projectId!==view.graph.projectId||plan.model!==first.model||plan.model!==target.graph.id||
+    [first.experiment,selection].some(item=>item.file!==file||item.head!==head||item.mode!==mode)||first.experiment.digest!==digest)
+    throw Error('项目、配置或模型入口已变化，请重新选择。')
+  return {target,plan}
+}
+
+// Host inspection changes the active entry before the plan or form is ready.
+// Until publication, an error or tab change must restore the previous revision.
+export async function studioApplyExperiment(api,{view,catalog,selection,python,path,history,valid,owned},publish){
+  let switched=false
+  try{
+    const loaded=await studioLoadExperiment(api,view,catalog,selection,python,valid,()=>{switched=true})
+    if(!loaded||!valid())return
+    if(loaded.choices)return loaded.choices
+    const {target,plan}=loaded,g=target.graph
+    const settings=studioExperimentSettings(g.nodes[0].signature,plan,path)
+    const updated=target===view?history:await api.measurementList(g).catch(e=>({rows:[],notice:String(e?.message||e)}))
+    if(!valid())return
+    publish(target,{...plan,settings},updated)
+    switched=false
+  }finally{
+    if(switched&&owned())await api.recheckForward(view.graph,python)
+  }
+}
+
+export function studioExperimentCost(rows){
+  const inputs=[]
+  for(const row of rows){
+    if(row.kind!=='tensor')continue
+    const shape=row.shape.replace(/[\[\]]/g,'').split(/[,，×]/).map(Number)
+    if(!shape.every(n=>Number.isSafeInteger(n)&&n>0))return null
+    inputs.push({...row,shape})
+  }
+  return inputs.length?studioInputBytes(inputs):null
+}
+
+export function studioExperimentRequest(graph,resolved,experiment){
+  if(!experiment||resolved.error||!resolved.inputs||!resolved.params)return null
+  return {model:graph.id,revision:graph.revision,inputs:resolved.inputs,params:resolved.params,experiment}
+}
+
+export function studioExperimentRoute(list,candidate){
+  return list.files.some(item=>!item.reason)?'experiment':candidate?'reuse':'forward'
+}
+
+export function studioExperimentHold(match){
+  return !!(match?.pending||match?.error||match?.row)
+}
+
+export function studioExperimentContext(analysis){
+  const match=analysis?.mode==='ai'&&analysis.phase==='forward'
+  const plan=match||analysis?.returnToAI?analysis.plan:null
+  return {plan,experiment:plan?.experiment,match:match?plan?.experiment:null}
+}
+
+export function useStudioExperimentMatch(React,api,graph,resolved,experiment,active){
+  const [result,setResult]=React.useState(null),[retry,refresh]=React.useState(0)
+  const request=React.useMemo(()=>studioExperimentRequest(graph,resolved,experiment),[graph,resolved,experiment,retry])
+  React.useEffect(()=>{
+    if(!active||!request||result?.request===request)return
+    let current=true
+    const timer=setTimeout(()=>{
+      api.experimentMatch(request).then(({row,notice})=>{
+        if(current)setResult({request,row,notice})
+      }).catch(error=>{if(current)setResult({request,error:String(error?.message||error)})})
+    },250)
+    return ()=>{current=false;clearTimeout(timer)}
+  },[request,active,result])
+  if(!request)return null
+  if(result?.request!==request)return {pending:true}
+  return {...result,retry:()=>refresh(n=>n+1),retest:()=>setResult({request,notice:'已选择重新实测，请核对运行环境。'})}
+}
+
+export function createExperimentPicker(React,api){
+  const {createElement:h,useState}=React,{t}=api
+  return function ExperimentPicker({list,disabled,apply,edited,previous,refresh}){
+    const [file,select]=useState(previous?.file||''),[mode,scale]=useState(previous?.mode||'original')
+    const [choices,options]=useState(null),[selected,choose]=useState('')
+    const clear=()=>{options(null);choose('')}
+    async function load(){
+      const next=await apply({head:list.head,file,mode,...(selected?{selected}:{})})
+      if(next){options(next);choose('')}
+    }
+    const item=list.files.find(row=>row.file===file)
+    const button=(text,onClick,props)=>h('button',{type:'button',disabled,onClick,...props},t(text))
+    return h('section',{className:'dls-project-runs','aria-label':t('实验配置')},
+      h('div',{className:'dls-method-footer'},h('strong',null,t('当前提交'), ' · ',list.head?.slice(0,10)),
+        h('span',null,t('只读解析，按配置匹配入口。不会运行项目或发送消息。')),button('刷新配置',()=>{clear();refresh()})),
+      list.notice&&h('span',{role:'status'},list.notice),list.partial&&h('small',null,t('只列出部分配置，可缩小扫描范围后重试。')),
+      h('select',{value:item?file:'',disabled,'aria-label':t('选择实验配置'),onChange:e=>{clear();select(e.target.value)}},
+        h('option',{value:''},t('请选择项目中的配置文件')),
+        list.files.map(row=>h('option',{key:row.file,value:row.file},row.file+(row.reason?' · '+row.reason:'')))),
+      item?.reason&&h('span',{role:'alert'},item.reason),
+      h('div',{className:'dls-method-footer'},...['original','light'].map(value=>button(value==='original'?'实验原始尺寸':'轻量验证',()=>{clear();scale(value)},{key:value,'aria-pressed':mode===value})),
+        h('span',null,t('仅压缩允许变化的批量与空间轴。'))),
+      choices&&h('span',{role:'status'},t('配置未唯一指定模型，请选择本次实验入口。')),
+      choices&&h('select',{value:selected,disabled,'aria-label':t('选择本次实验入口'),onChange:e=>choose(e.target.value)},
+        h('option',{value:''},t('请选择模型和预设')),
+        choices.map(row=>h('option',{key:row.id,value:row.id},`${row.name} · ${row.file} L${row.line}`))),
+      edited&&h('strong',null,t('已有表单输入。应用配置会替换这些值，并可能切换模型。选择自定义输入可保留现有值。')),
+      button(edited?'替换表单并核对配置':'载入配置并核对入口',load,{className:'dls-primary',disabled:disabled||!item||!!item.reason||!!choices&&!selected}))
+  }
+}

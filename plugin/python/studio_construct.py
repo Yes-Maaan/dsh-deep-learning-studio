@@ -74,7 +74,7 @@ def numeric(value):
 
 
 def config_factory(fn):
-    """The quick runner supplies an empty mapping for the config convention."""
+    """Static analysis uses an empty mapping. Experiment runs pass checked settings."""
     if not isinstance(fn, ast.FunctionDef):
         return False
     pos = fn.args.posonlyargs + fn.args.args

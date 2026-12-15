@@ -67,6 +67,20 @@ class StaticTests(unittest.TestCase):
         edges = {(nodes[e['from']-1]['path'], nodes[e['to']-1]['path']) for e in graph['edges']}
         return graph, by_path, edges
 
+    def test_config_factory_alias_does_not_replace_the_display_class(self):
+        self.write('net.py', '''from torch import nn
+class Compact(nn.Module):
+    def forward(self, x): return x
+''')
+        self.write('entry.py', '''from net import Compact
+def build_model(config): return Compact()
+raise RuntimeError('SECRET_VALUE')
+''')
+        graph, _, _ = self.graph('Compact')
+        self.assertEqual(graph['file'], 'net.py')
+        self.assertEqual(graph['factory'], {'file': 'entry.py', 'name': 'build_model'})
+        self.assertEqual(graph['nodes'][0]['signature']['entry']['kind'], 'configFactory')
+
     def test_stacked_and_transformer(self):
         for name in ['stacked', 'transformer']:
             file = f'examples/{name}/model.py'

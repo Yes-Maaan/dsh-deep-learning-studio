@@ -178,8 +178,8 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
     if(receipt?.synthetic!==true)throw new Error('未收到本次合成前向回执。')
     const record=await open(receipt.runId)
     if(action==='quickRun'?options.requestId!==undefined:options.mode==='ai-first'){
-      const {measurementId,measurementExpires,persistent,head,measurementNotice}=receipt
-      return {record,measurementId,measurementExpires,persistent,head,measurementNotice}
+      const {measurementId,measurementExpires,persistent,head,measurementNotice,experiment}=receipt
+      return {record,measurementId,measurementExpires,persistent,head,measurementNotice,...(experiment?{experiment}:{})}
     }
     return record
   }
@@ -224,13 +224,16 @@ export function studioBridge(ctx, binding, signal, translate, forwardServices) {
       return next
     },
     quickPreview:options=>project('quickPreview',options),
+    experimentList:()=>project('experimentList',{}),
+    experimentPlan:options=>project('experimentPlan',options),
+    experimentMatch:options=>project('experimentMatch',options),
     quickRun:(ticket,trustPartial,requestId)=>runSynthetic('quickRun',{ticket,trustPartial:trustPartial===true,requestId}),
     quickArm:(ticket,requestId,trustPartial)=>project('quickArm',{ticket,requestId,trustPartial:trustPartial===true}),
     quickRevoke:ticket=>project('quickRevoke',{ticket}),
     revokeMeasurement:requestId=>project('quickRevoke',{requestId}),
     measurementList:(graph,offset)=>project('measurementList',{model:graph.id,revision:graph.revision,...(offset===undefined?{}:{offset})}),
-    async measurementUse(graph,{runId,requestId,inputs,params,legacy}){
-      const receipt=await project('measurementUse',{model:graph.id,revision:graph.revision,runId,requestId,inputs,params,legacy})
+    async measurementUse(graph,{runId,requestId,inputs,params,legacy,experiment}){
+      const receipt=await project('measurementUse',{model:graph.id,revision:graph.revision,runId,requestId,inputs,params,legacy,...(experiment?{experiment}:{})})
       if(receipt?.runId!==runId||receipt.measurementId!==requestId||receipt.persistent!==true||receipt.reused!==true)
         throw Error('复用回执与本次请求不符，请重新核验。')
       return {...receipt,record:await readRecord(runId,receipt)}

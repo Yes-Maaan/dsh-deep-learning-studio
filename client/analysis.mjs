@@ -38,7 +38,7 @@ export function studioAnalysisRound(phase='choice',mode=null){
 // Keep the editor mounted for correction, but never reuse that correlation.
 export function studioRetryForward(round,requestId){
   if(round.mode!=='ai'||round.phase!=='forward'||requestId!==round.requestId)return round
-  return {...studioAnalysisRound('forward','ai'),editorId:round.editorId||requestId,...(round.recovered?{recovered:true}:{})}
+  return {...studioAnalysisRound('forward','ai'),editorId:round.editorId||requestId,...(round.recovered?{recovered:true}:{}),...(round.plan?{plan:round.plan}:{})}
 }
 
 export function studioAnalysisResume(saved,graph,intent){
@@ -69,23 +69,26 @@ export function studioAnalysisView(view,round,drawing){
     round:{...round,phase:'ready',displayId:drawing.id,shapes:round.runId?round.shapes:drawing.shapes||[]}}
 }
 
-export function studioMeasuredRound(round,{record,measurementId,measurementExpires,persistent,reused,head,adopted,measurementNotice},shapes,now=Date.now()){
+export function studioMeasuredRound(round,{record,measurementId,measurementExpires,persistent,reused,head,adopted,measurementNotice,experiment},shapes,now=Date.now()){
   if(round.mode!=='ai'||round.phase!=='forward'||!Array.isArray(shapes))throw Error('本轮前向分析已变化，请重新预检。')
   const issue=studioMeasurementIssue(record,shapes)
   if(issue)throw Error(issue)
   if(measurementId!==round.requestId||!Number.isSafeInteger(measurementExpires)||(persistent!==true&&measurementExpires<=now))
     throw Error('本次实测关联无效或已过期，请重新预检，或仅按源码分析。')
-  return {...round,phase:'draft',runId:record.runId,measurementExpires,shapes,
+  const {plan,...base}=round
+  if(plan&&['file','head','mode','digest'].some(key=>plan.experiment[key]!==experiment?.[key]))throw Error('实测与实验配置不一致，请重新核验。')
+  return {...base,phase:'draft',runId:record.runId,measurementExpires,shapes,...(experiment?{experiment}:{}),
     ...(persistent===true?{persistent:true,reused:reused===true,head,adopted:adopted===true}:{}),
     ...(measurementNotice?{measurementNotice}:{}),
     ...(record.status==='partial'?{statsGap:'complex'}:{})}
 }
 
-export function studioReuseRequest(row,snapshot,requestId){
+export function studioReuseRequest(row,snapshot,requestId,experiment){
   if(!row||row.reason)throw Error(row?.reason||'请选择一条可用记录。')
-  const legacy=row.legacy===true,check=legacy||snapshot?.edited===true
+  const legacy=row.legacy===true,check=!!experiment||legacy||snapshot?.edited===true
+  if(experiment&&(legacy||['head','file','digest','mode'].some(key=>experiment[key]!==row.experiment?.[key])))throw Error('实测与所选配置不符，请重新匹配。')
   if(check&&(!Array.isArray(snapshot?.inputs)||!snapshot.params))throw Error(snapshot?.error||'请先核对原输入和构造参数。')
-  return {runId:row.runId,requestId,legacy,inputs:check?snapshot.inputs:null,params:check?snapshot.params:null}
+  return {runId:row.runId,requestId,legacy,inputs:check?snapshot.inputs:null,params:check?snapshot.params:null,...(experiment?{experiment}:{})}
 }
 
 export function studioResumeMeasurement(graph,active,record,saved){
@@ -105,6 +108,7 @@ export function studioDraftOptions(round,graph,observed,append,active){
   const valid=()=>active()&&round.mode==='ai'&&['draft','waiting'].includes(round.phase)&&
     (!runId||(observed?.runId===runId&&(round.persistent===true||measurementExpires>Date.now())))
   return {graph,requestId,append,valid,...(runId?{measured:true}:{}),
+    ...(runId&&round.experiment?{experiment:{head:round.experiment.head,digest:round.experiment.digest,mode:round.experiment.mode}}:{}),
     ...(runId&&round.reused?{reused:true}:{}),
     ...(runId&&round.statsGap==='complex'?{statsGap:'complex'}:{})}
 }

@@ -1,4 +1,5 @@
 import {studioWorkspaceKey,studioWorkspaceSession} from './workspaces.mjs'
+import { studioExperimentPrompt } from './experiment-client.mjs'
 
 // 只持有本面板申请的引用。相同 ID 重新打开后也必须核对绑定对象。
 export function retainStudioChat(ctx, sessionId, onReady, onFailure) {
@@ -84,7 +85,7 @@ export async function prepareStudioSkill(ctx,api,reference,valid,kind='create') 
   return true
 }
 
-export function studioGraphPrompt(graph,requestId,measured=false,statsGap,reused=false) {
+export function studioGraphPrompt(graph,requestId,measured=false,statsGap,reused=false,experiment) {
   const {id,name}=graph||{}
   if(typeof id!=='string'||!/^[a-f0-9]{16}$/.test(id)||
       typeof requestId!=='string'||!/^[a-f0-9]{32}$/.test(requestId))throw new Error('模型入口或本轮编号无效，请重新分析。')
@@ -93,6 +94,7 @@ export function studioGraphPrompt(graph,requestId,measured=false,statsGap,reused
   if(measured===true)return [
     `/dlstudio-model-graph 请用 dlstudio_graph inspect 检查${label||'当前入口'}（model=${id}，compact=true，measurementId=${requestId}）。`,
     (reused?'本轮复用已核验的合成前向记录，未重新运行。':'本轮已完成一次合成前向。')+(statsGap==='complex'?'复数统计缺失。请标明这一限制，保留实测形状，不补造统计值。':''),
+    ...experiment?[studioExperimentPrompt(experiment)]:[],
     '先核对 measurement 的调用、模块路径、形状、依赖与覆盖缺口，再结合源码绘制。区分实测与推导，按原端口索引核对同源分叉，禁止按同形猜边。记录失效时请说明，不要另跑前向。',
     `请用同一 revision 和 measurement.shapes 调用 dlstudio_graph display，顶层回传 requestId=${requestId} 和 measured=true，在本会话画布交付总览和必要专题。`
   ].join('\n')
@@ -103,8 +105,8 @@ export function studioGraphPrompt(graph,requestId,measured=false,statsGap,reused
   ].join('\n')
 }
 
-export async function prepareStudioGraphDraft(ctx,api,ref,{graph,requestId,append=false,valid,measured=false,statsGap,reused}) {
-  const prompt=studioGraphPrompt(graph,requestId,measured,statsGap,reused)
+export async function prepareStudioGraphDraft(ctx,api,ref,{graph,requestId,append=false,valid,measured=false,statsGap,reused,experiment}) {
+  const prompt=studioGraphPrompt(graph,requestId,measured,statsGap,reused,experiment)
   const {sessionId,workspace}=api.context(),binding=ref?.binding
   function snapshot(){
     const current=api.context()

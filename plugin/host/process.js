@@ -53,6 +53,7 @@ async function collect(ctx, binding, args, signal, running, trustedSynthetic=fal
     check(trustedSynthetic === true && canRunSynthetic(binding.mode),
       args.includes('--quick') ? '沙箱已无法提供完整的只读保护。请重新预检并核对本次风险。' : limited)
   }
+  if(running&&binding.beforeLaunch)await binding.beforeLaunch()
   guard()
   const options = {
     argv: wrapped.argv, cwd: path.dirname(runner), graceMs: 1500, signal,
@@ -84,7 +85,8 @@ async function collect(ctx, binding, args, signal, running, trustedSynthetic=fal
     try { value = JSON.parse(match[1]) } catch { throw new Notice(interrupted) }
   }
   if(args.includes('--quick') && !running && outcome.exitCode!==0 && value?.status==='failed'){
-    const reason=['缺少必需构造参数','入口或预设与源文件不匹配','预设参数与构造函数不匹配','无法解析入口源文件','配置工厂须接受 config','不支持的入口类型','只允许填写必需构造参数','构造输入超过 64 MiB'].find(s=>typeof value.error==='string' && value.error.startsWith(s))
+    const reason=['缺少必需构造参数','入口或预设与源文件不匹配','预设参数与构造函数不匹配','无法解析入口源文件','配置工厂须接受 config','不支持的入口类型','只允许填写必需构造参数','构造输入超过 64 MiB',
+      '只允许传入已声明且有默认值的非预设参数','无法核验可选构造参数','实验配置字段非法或涉及受限操作','实验配置过深或过大','实验配置字符串须为简短标识符'].find(s=>typeof value.error==='string' && value.error.startsWith(s))
     throw new Notice(reason?`前向预检未通过，${reason}。`:'前向预检失败，请核实项目入口、包依赖、解释器和输入。')
   }
   check(value?.schemaVersion === 1 && (outcome.exitCode === 0 ||

@@ -4,6 +4,7 @@ import {verifySources} from './analysis-measurement.js'
 import {createProjectIndex,projectStamp} from './project-index.js'
 import {studioMeasurementIssue} from '../core/records.js'
 import {validateStudioInputs} from '../core/input-spec.js'
+import {checkExperiment,experimentSpec,sameExperiment} from './experiment-forward.js'
 
 const noStore='本机项目实测索引不可用。请检查插件存储后重试，原会话仍可回放。'
 const noProof='缺少可信的工作台合成前向回执。请从原会话选择成功记录。'
@@ -11,6 +12,7 @@ const wrongScope='此绘图请求不属于当前会话。请在“项目模型�
 const wrongProject='项目目录或 Git 工作树不匹配。请切回原工作树。'
 const wrongEntry='模型入口或预设不匹配。请切回原入口。'
 const wrongInput='输入或构造参数与实测不符。请核对形状、类型、填充及开关，或选择另一条记录。'
+const wrongExperiment='实验配置或尺寸选择与实测不符。请切回原配置和规模，或重新匹配。'
 const wrongSource='模型结构或相关源码已变化。请还原原版本后重新核验。'
 const noRequest='本会话没有可恢复的实测请求。请在“项目模型”选择已有实测。'
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
@@ -75,12 +77,12 @@ function makeRow(stamp,graph,receipt,record,spec,adopted){
 
 function publicRow(row,reason='',legacy=false){
   const {runId,createdAt,head='',shapes=[],summary='',environment='',config='',adopted=false}=row
-  return {runId,createdAt,head,shapes,summary,environment,config,adopted,reason,legacy}
+  return {runId,createdAt,head,shapes,summary,environment,config,adopted,reason,legacy,...(row.experiment?{experiment:row.experiment}:{})}
 }
 
 function details(row,req){
   return {runId:row.runId,head:row.head,adopted:row.adopted,shapes:row.shapes,reused:req.reused,persistent:true,
-    measurementId:req.id,measurementExpires:Date.now()+1800000}
+    measurementId:req.id,measurementExpires:Date.now()+1800000,...(row.experiment?{experiment:row.experiment}:{})}
 }
 
 function owned(binding,req){
@@ -119,6 +121,7 @@ export function createProjectReuse(ctx){
     const row=await index.get(current.workspace,req.runId)
     check(row,noProof)
     compare(current,row,graph)
+    if(row.experiment)await checkExperiment(ctx,binding,row.experiment,signal)
     const result=await verified(binding,graph,row,row.shapes)
     check(row.config===result.record.source.configDigest,wrongInput)
     await checkRequest(binding,req)
@@ -127,7 +130,7 @@ export function createProjectReuse(ctx){
   // Old versions did not attest a Git commit. Only the originating session can
   // present its receipt and match the exact settings before voluntary adoption.
   function eligible(binding,graph,row){
-    return row?.scope===binding.scope&&row.synthetic===true&&!row.phase&&!row.projectIndexed&&row.entryId===graph.id&&
+    return row?.scope===binding.scope&&row.synthetic===true&&!row.phase&&!row.experiment&&!row.projectIndexed&&row.entryId===graph.id&&
       (row.status==='completed'||row.status==='partial')
   }
   async function legacy(binding,graph,body,spec,current,signal){
@@ -163,6 +166,10 @@ export function createProjectReuse(ctx){
         const shapes=spec.inputs.map(x=>x.shape??null)
         const {record}=await verified(binding,graph,receipt,shapes)
         const row=makeRow(before,graph,receipt,record,spec,false)
+        if(prior.experiment){
+          check(prior.experiment.head===before.head,wrongExperiment)
+          row.experiment=prior.experiment
+        }
         compare(await stamp(binding,signal),row,graph)
         await index.put(row)
         binding.guard()
@@ -206,20 +213,48 @@ export function createProjectReuse(ctx){
       binding.guard()
       return result
     },
+    async match(binding,graph,body,signal){
+      const {experiment,spec}=await experimentSpec(ctx,binding,graph,body,signal)
+      const current=await stamp(binding,signal)
+      check(current.head===experiment.head,wrongExperiment)
+      const config=hash(JSON.stringify(spec)),modelVersion=version(current.workspace,graph)
+      const saved=await index.list(current.workspace)
+      let notice=''
+      for(const row of saved){
+        if(row.model!==graph.id||row.head!==current.head||row.config!==config||!sameExperiment(row.experiment,experiment))continue
+        if(row.modelVersion!==modelVersion){notice||=wrongSource;continue}
+        try{
+          const {record}=await verified(binding,graph,row,row.shapes)
+          check(record.source.configDigest===config,wrongInput)
+          return {row:publicRow(row)}
+        }catch(error){binding.guard();notice||=describe(error)}
+      }
+      binding.guard()
+      return {row:null,notice:notice||'没有完全匹配的实测，可预检后确认运行一次。'}
+    },
     async use(binding,graph,body,signal){
       check(typeof body.legacy==='boolean'&&runId(body.requestId)&&!binding.state.measuredRequests.has(body.requestId)&&
         !binding.state.completedRequests.has(body.requestId)&&body.requestId!==binding.state.drawing?.payload.requestId,
       '请求号已使用或无效。请重新选择记录。')
-      const spec=inputSpec(graph,body)
+      check(!body.legacy||!body.experiment,wrongExperiment)
       const current=await stamp(binding,signal)
       let row=await index.get(current.workspace,body.runId),result
       if(body.legacy){
         check(!row,'旧记录已接入。请刷新实测列表后选择复用。')
-        result=await legacy(binding,graph,body,spec,current,signal)
+        result=await legacy(binding,graph,body,inputSpec(graph,body),current,signal)
         row=result.row
       }else{
         check(row,noProof)
         compare(current,row,graph)
+        if(body.experiment)check(sameExperiment(body.experiment,row.experiment),wrongExperiment)
+        let spec
+        if(row.experiment&&(body.inputs!==null||body.params!==null||body.experiment)){
+          const verifiedSpec=await experimentSpec(ctx,binding,graph,{...body,experiment:row.experiment},signal)
+          spec=verifiedSpec.spec
+        }else{
+          if(row.experiment)await checkExperiment(ctx,binding,row.experiment,signal)
+          spec=inputSpec(graph,body)
+        }
         if(spec)check(hash(JSON.stringify(spec))===row.config,wrongInput)
         result=await verified(binding,graph,row,row.shapes)
         check(result.record.source.configDigest===row.config,wrongInput)
@@ -244,6 +279,7 @@ export function createProjectReuse(ctx){
       return {record,link:{persistent:true,req,row,shapes:row.shapes,revision:studioRevision(binding,graph)}}
     },
     async finish(binding,link,graph,signal){
+      if(link.row.experiment)await checkExperiment(ctx,binding,link.row.experiment,signal)
       compare(await stamp(binding,signal),link.row,graph)
       await checkRequest(binding,link.req)
     },

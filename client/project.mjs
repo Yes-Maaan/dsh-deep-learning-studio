@@ -4,6 +4,7 @@ import { useStudioDebug, studioDebugKey } from './debug.mjs'
 import { studioAnalysisPreferences, studioAnalysisRound, studioAnalysisMatch, studioAnalysisView, studioAnalysisResume, studioRunSummary, studioDraftOptions, studioRetryForward, studioMeasuredRound, studioReuseRequest, studioResumeMeasurement } from './analysis.mjs'
 import { createStudioFailureCard, studioFailureReport, studioFailurePoint } from './failure.mjs'
 import { studioRecoverFields } from './recovery.mjs'
+import { createExperimentPicker, studioApplyExperiment, studioExperimentLabel, studioExperimentRoute } from './experiment-client.mjs'
 
 // Source views have no event stream. Never feed a static node into the inference
 // receipt, selection or raw-data grant operations.
@@ -61,7 +62,7 @@ export function studioMoreMeasurements(previous,page){
 export function studioMeasurementLabel(row){
   const at=new Date(row.createdAt)
   return [row.reason?'不可用':row.legacy?'待核验':'候选',Number.isNaN(at.getTime())?'时间未知':at.toLocaleString(),
-    row.legacy?'运行时提交未知':(row.adopted?'首次核验 ':'')+row.head.slice(0,10),row.config&&`设置 ${row.config.slice(0,10)}`,row.runId.slice(0,8),row.summary].filter(Boolean).join(' · ')
+    row.legacy?'运行时提交未知':(row.adopted?'首次核验 ':'')+row.head.slice(0,10),row.experiment&&studioExperimentLabel(row.experiment),row.config&&`设置 ${row.config.slice(0,10)}`,row.runId.slice(0,8),row.summary].filter(Boolean).join(' · ')
 }
 
 // Reuse the overview drawing language for measured calls. The record supplies
@@ -96,6 +97,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
   const note=message=>h('small',null,t(message))
   const textOf=e=>String(e?.message || e)
   const Forward=createForward(React,api)
+  const ExperimentPicker=createExperimentPicker(React,api)
   const FailureCard=createStudioFailureCard(React,api)
   const Overview=createStudioOverview(React,api)
 
@@ -183,7 +185,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         option('M5 5h12v9H5zM5 26h12v9H5zM23 15h12v10H23zM11 14v6h12M11 26v-6',
           '程序直出','本地解析源码与配置，直接查看结构、推荐形状和数据流。无需发送消息。',armed?'按预约运行一次':'查看程序分析',program),
         option('M6 7h22v7M6 7v21h5v6l8-6h6M29 13l2.8 7.2L39 23l-7.2 2.8L29 33l-2.8-7.2L19 23l7.2-2.8zM12 14h8M12 20h3',
-          'AI + Skill','可复用项目实测，也可用小尺寸输入运行一次。绘图草稿由你编辑和发送。',armed?'按预约运行一次':candidate?'选择项目实测':'准备一次前向',ai)),
+          'AI + Skill','按实验配置分析、复用项目实测或自定义输入。绘图草稿由你编辑和发送。',armed?'按预约运行一次':'选择分析输入',ai)),
       div('method-footer',h('span',null,t(armed?'已预约本次前向。选择分析方式后，预检仍有效时运行一次。':'仅在你授权后运行。也可在 AI + Skill 中选择仅按源码分析。')),
         graph.drawing&&btn('查看已有会话图解',existing,{disabled})))
   }
@@ -214,13 +216,15 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
     const [history,setHistory]=state({rows:[]}),[selection,selectRun]=state(''),[reviewInputs,review]=state(false)
     const [checking,setChecking]=state(''),operation=ref(null),presence=ref(0)
     const [reuseError,failReuse]=state('')
+    const [configs,setConfigs]=state(null)
     const candidate=studioMeasurementSelection(history.rows,selection)
     const [incident,problem]=state(null),[helpBusy,setHelpBusy]=state(false),[restoring,restoreBusy]=state(false)
     const fields=ref(null),recovery=ref(null),handledDebug=ref(null),recovering=ref(null)
     const handled=ref(''),checkRef=ref(null),prefs=ref(null),writing=ref(false),adopting=ref(null)
     const token=ref(0),started=ref(false),foreground=ref(false)
     const choosing=round.phase==='choice',waiting=round.phase==='waiting',graph=view?.graph
-    const reusing=round.phase==='reuse',preparing=round.phase==='forward'||reusing,drafting=round.phase==='draft',handover=drafting||waiting
+    const picking=round.phase==='experiment',reusing=round.phase==='reuse',preparing=round.phase==='forward'||reusing||picking,drafting=round.phase==='draft',handover=drafting||waiting
+    const plan=round.plan,entry=graph?.nodes[0]?.signature?.entry
     const showingRun=!!(measured&&observed&&!choosing&&!preparing)
     const binding=round.runId?round.requestId:null
     const revoke=React.useCallback(id=>{
@@ -293,6 +297,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         const debugMode=action==='debug',ai=preparing||!!round.returnToAI
         const nextRound=studioAnalysisRound(debugMode?'ready':ai?'forward':round.mode?'ready':'choice',debugMode?'program':ai?'ai':round.mode)
         nextRound.recovered=true
+        if(ai&&plan)nextRound.plan=plan
         if(debugMode&&ai)nextRound.returnToAI=true
         const point=debugMode&&graph.revision===g.revision?studioFailurePoint(g,incident?.report.call):null
         revoke(binding);reset(nextRound);invalidate();debug.dismiss();models(list);choose(g.id);publish(next);fill([]);onTopic(0);onDirty(true)
@@ -314,13 +319,13 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         debug.setBreakpoints(restored.point?[restored.point]:[])
         debug.preferEntry(!restored.point);debug.enterDetail()
       }
-      fields.current.prepare(!restored.settings.needsReview)
+      fields.current.prepare(!restored.settings.needsReview&&(!round.plan||restored.debugMode))
     },[round.requestId,restoring,visible,modelPane])
     const start=async (requested,scan,intent='resume')=>{
       if(forwardBusy||writing.current||helpBusy||recovering.current||operation.current)return
       const ticket=++token.current
       if(requested!==graph?.id||intent==='incoming')revoke(binding)
-      setHistory({rows:[]});selectRun('');review(false)
+      setHistory({rows:[]});selectRun('');review(false);setConfigs(null)
       reset(studioAnalysisRound());fill([]);invalidate();queue(null);onDirty(false)
       const alive=()=>ticket===token.current
       setReference(null);publish(null);onRecord(null);report('');wait(t('正在扫描 Python 源码…'))
@@ -393,13 +398,45 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       onTopic(0);announce('');setDraft('');failDraft('');showMeasured(false)
       change({...round,mode:'program',phase:'ready'})
     }
-    function useAI(){
-      if(busy||!choosing||incoming)return
-      onTopic(0);announce('');invalidate()
-      if(!armed&&candidate){fields.current?.discardPreview();review(!!fields.current?.snapshot().edited)}
-      change({...round,mode:'ai',phase:!armed&&candidate?'reuse':'forward'})
+    function route(phase){
+      if(busy||incoming||armed)return
+      fields.current?.discardPreview();review(!!fields.current?.snapshot().edited)
+      announce('');failReuse('');problem(null)
+      change({...round,mode:'ai',phase,plan:phase==='experiment'?round.plan:undefined})
     }
-    async function checkMeasurement(use,offset){
+    async function useAI(){
+      if(busy||incoming||operation.current)return
+      onTopic(0);announce('');invalidate()
+      if(armed){change({...round,mode:'ai',phase:'forward'});return}
+      const key=++token.current,here=presence.current
+      operation.current=key;setChecking('正在读取当前提交的实验配置…')
+      try{
+        const list=await api.experimentList().catch(e=>({files:[],notice:textOf(e)}))
+        if(key!==token.current||here!==presence.current)return
+        setConfigs(list)
+        const phase=studioExperimentRoute(list,candidate)
+        if(choosing&&phase==='forward')change({...round,mode:'ai',phase})
+        else route(phase)
+        if(phase!=='experiment')announce(list.notice||list.files[0]?.reason||'')
+      }finally{if(operation.current===key){operation.current=null;setChecking('')}}
+    }
+    async function applyExperiment(selection){
+      if(busy||incoming||operation.current||armed||!picking)return
+      const key=++token.current,here=presence.current
+      const valid=()=>key===token.current&&here===presence.current&&api.modelPaneActive?.()&&!document.hidden
+      operation.current=key;setChecking('正在核对配置、入口和输入…');announce('')
+      const owned=()=>operation.current===key
+      try{
+        return await studioApplyExperiment(api,{view,catalog,selection,python:python.trim(),path:fields.current?.snapshot().form.path,history,valid,owned},(target,plan,updated)=>{
+          const g=target.graph
+          fields.current?.discardPreview();reset({...studioAnalysisRound('forward','ai'),plan})
+          setHistory(updated);selectRun('');publish(target);choose(g.id);fill([]);onTopic(0);onDirty(true)
+          if(target!==view){handled.current=g.drawing?.id||catalog.drawing?.id||'';announce(`已按配置切换到 ${g.name}。请核对入口与输入。`)}
+        })
+      }catch(e){if(owned())announce(textOf(e))}
+      finally{if(owned()){operation.current=null;setChecking('')}}
+    }
+    async function checkMeasurement(use,offset,exact){
       if(busy||operation.current||incoming||armed||!visible||!modelPane||document.hidden)return
       const key=use?++token.current:token.current,here=presence.current
       operation.current=key;setChecking(use?'正在核验所选实测…':'正在查找项目实测…')
@@ -415,7 +452,9 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
           return
         }
         const request=studioAnalysisRound('forward','ai')
-        const payload=studioReuseRequest(candidate,fields.current?.snapshot(),request.requestId)
+        const snapshot=fields.current?.snapshot()
+        const payload=studioReuseRequest(exact||candidate,snapshot,request.requestId,exact?plan.experiment:null)
+        if(exact)request.plan=plan
         requested=request.requestId
         const result=await api.measurementUse(graph,payload)
         if(!current())return
@@ -426,7 +465,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       }catch(e){
         if(!current())return
         if(requested)revoke(requested)
-        if(use)failReuse(textOf(e))
+        if(use&&!exact)failReuse(textOf(e))
         else announce(textOf(e))
       }finally{
         if(operation.current===key){operation.current=null;setChecking('')}
@@ -534,11 +573,15 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       draft==='occupied'?div('draft-alert',t('当前对话已有草稿或附件。保留原内容并追加分析提示词？'),
         btn('保留并追加',()=>prepareDraft(true),{disabled:busy||!!incoming}),btn('取消追加',()=>setDraft('paused'))):
       draftError?div('draft-alert',h('span',{role:'alert'},draftError),draft!=='expired'&&btn('重试准备草稿',()=>prepareDraft(),{disabled:busy||!!incoming})):null
-    const sourceAction=btn('仅按源码分析',sourceOnly,{disabled:busy||!!incoming,title:t('跳过实测，准备不关联运行记录的新草稿')})
+    const sourceAction=btn('仅按源码分析',sourceOnly,{disabled:busy||!!incoming,title:t('跳过配置和实测，准备不关联运行记录的新草稿')})
     const disabled=busy||!!incoming||armed
+    const routes=preparing&&configs&&div('method-footer',
+      configs.files.length>0&&btn(plan&&!picking?'更换配置或规模':'实验配置',()=>route('experiment'),{disabled:disabled||picking,'aria-pressed':picking||!!plan}),
+      btn('项目实测',()=>route('reuse'),{disabled:disabled||reusing,'aria-pressed':reusing}),
+      btn('自定义输入',()=>route('forward'),{disabled:disabled||!plan&&!reusing&&!picking,'aria-pressed':!plan&&!reusing&&!picking}),sourceAction)
     const refresh=btn('刷新列表',()=>checkMeasurement(false),{disabled})
     const projectRuns=(choosing||reusing)&&h('section',{className:'dls-project-runs','aria-label':t('项目实测')},
-      div('method-footer',h('strong',null,t('项目实测')),h('span',{role:'status'},checking||history.notice||
+      div('method-footer',h('strong',null,t('项目实测')),checking&&h('progress',{'aria-label':t(checking)}),h('span',{role:'status'},checking||history.notice||
         [history.head?.slice(0,10),candidate?`已列出 ${history.rows.length} 条记录`:'暂无匹配记录。旧记录需回原会话核验。'].filter(Boolean).join(' · ')),
         Number.isSafeInteger(history.nextOffset)&&btn('更多记录',()=>checkMeasurement(false,history.nextOffset),{disabled}),refresh),
       candidate&&h('select',{'aria-label':t('选择项目实测记录'),value:candidate.runId,disabled,
@@ -551,7 +594,7 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
       reuseError&&h('div',{role:'alert',className:'dls-field-error'},reuseError),
       reusing&&div('method-footer',candidate&&!candidate.reason&&btn(candidate.legacy?'确认关联并准备草稿':'复用并准备草稿',()=>checkMeasurement(true),{disabled,className:'dls-primary'}),
         candidate&&!candidate.legacy&&btn(reviewInputs?'收起表单':'核对当前表单',()=>review(!reviewInputs),{disabled,'aria-expanded':reviewInputs}),
-        btn('重新运行前向',()=>{announce('');change({...round,phase:'forward'})},{disabled}),sourceAction))
+        !routes&&btn('重新运行前向',()=>route('forward'),{disabled}),!routes&&sourceAction))
     return h('section',{className:'dls-project-models',hidden:!visible,
       onKeyDownCapture:e=>{if(visible&&modelPane&&enabled&&!showingRun&&!e.target?.closest?.('.dls-review-dialog'))studioDebugKey(e,debug)}},
       div('project-options',
@@ -584,22 +627,33 @@ export function createProjectViews(React,api,{Tree,Architecture,Source,Resize}) 
         btn(waiting?'取消等待':'返回选择',switchMode,{disabled:busy})),
       handover&&handoff,
       binding&&round.measurementNotice&&div('drawing-notice',round.measurementNotice),
+      binding&&round.experiment&&div('drawing-notice',t('实验配置'),' · ',studioExperimentLabel(round.experiment)),
       binding&&round.head&&div('drawing-notice',[round.reused?'复用实测':'本次实测',round.adopted?'运行时提交未知 · 首次核验提交':'提交',round.head.slice(0,10),history.rows.find(row=>row.runId===round.runId)?.environment].filter(Boolean).join(' · ')),
       view&&!choosing&&!preparing&&observed&&h(RunStatus,{record:observed,measured:showingRun,switchTo:showResult}),
       h('div',{className:enabled&&!showingRun&&!armed?'dls-debug-workspace':'dls-model-content'},
       view&&(!handover||binding)&&h('div',{className:preparing?'dls-method-home dls-ai-prepare':choosing?'dls-method-home':'dls-analysis-flow'},
         choosing&&h(MethodPicker,{graph,armed,candidate,disabled:busy||!!incoming,program:useProgram,ai:useAI,existing:useExisting}),
+        routes,
+        checking&&preparing&&!reusing&&div('method-footer',h('progress',{'aria-label':t(checking)}),h('span',{role:'status'},t(checking))),
+        picking&&h(ExperimentPicker,{list:configs,disabled,apply:applyExperiment,edited:dirty||!!fields.current?.snapshot().edited,previous:plan?.experiment,refresh:useAI}),
+        preparing&&!picking&&plan&&h('section',{className:'dls-project-runs','aria-label':t('已载入的实验配置')},
+          h('strong',null,studioExperimentLabel(plan.experiment)),
+          div('run-evidence',h('span',null,[graph.name,entry?.preset?.name,entry?.file].filter(Boolean).join(' · ')),
+            plan.summary&&h('span',null,plan.summary),
+            plan.effective&&h('details',null,h('summary',null,t('查看配置指定的模型参数')),h('code',null,plan.effective)),
+            ...[...plan.changes,...plan.notices].map((text,i)=>h('span',{key:i},text)),
+            note('请补全缺项并核对合成输入。要改动配置指定值，请转到自定义输入，模型设置将不再按配置传入。'))),
         reusing&&div('method-picker',h('small',null,t('AI + Skill')),h('h2',null,t('选择项目实测')),
           h('p',null,t(candidate?.legacy?'请在当前表单填写原输入和构造参数，确认后再关联。无需选择运行环境。':'当前表单不会载入历史设置。未修改时按所选记录核验，修改后按完整表单核验。核验通过后再准备草稿。'))),
         projectRuns,
-        preparing&&!reusing&&div('method-picker',h('small',null,t('AI + Skill')),h('h2',null,t('准备一次前向')),
-          h('p',null,t(incident||round.recovered?'请核对保留的设置。修改后点“预检输入”，确认运行后再按实测准备绘图草稿。':'输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。')),
-          !graph.nodes[0]?.signature?.entry&&sourceAction),
-        h('div',{className:'dls-prepare-run',hidden:showingRun||handover||reusing&&!candidate?.legacy&&!reviewInputs},h(api.panelBoundary,{key:`inputs-${graph.revision}-${round.editorId||round.requestId}`},
+        preparing&&!reusing&&!picking&&div('method-picker',h('small',null,t('AI + Skill')),h('h2',null,t(plan?'核对实验输入':'准备一次前向')),
+          h('p',null,t(incident||round.recovered?'请核对保留的设置。修改后点“预检输入”，确认运行后再按实测准备绘图草稿。':plan?'先按本次设置匹配实测。未命中时预检，确认后运行一次。':'输入齐备后自动预检。你确认后运行一次，再根据实测结果准备绘图草稿。')),
+          !entry&&!routes&&sourceAction),
+        h('div',{className:'dls-prepare-run',hidden:picking||showingRun||handover||reusing&&!candidate?.legacy&&!reviewInputs},h(api.panelBoundary,{key:`inputs-${graph.revision}-${round.editorId||round.requestId}`},
           h(Forward,{graph,debug:enabled?debug:null,visible:visible&&!showingRun&&!handover,modelPane,python:python.trim(),onShapes:fill,onDirty,analysis:round,onArmed,
             fields,restored:recovery.current?.key===round.requestId?recovery.current:null,
             onFailure:failure,onBegin:()=>problem(null),hasFailure:!!incident,repairBusy:helpBusy||restoring||!!checking,
-            onSourceOnly:preparing&&!busy&&!incoming?sourceOnly:null,
+            onSourceOnly:preparing&&!busy&&!incoming?sourceOnly:null,onExperimentUse:row=>checkMeasurement(true,undefined,row),
             suppliedShapes:round.mode==='ai'&&!preparing?(binding?round.shapes:graph.drawing?.shapes):undefined,displayId:graph.drawing?.id,
             onInvalidate:clearResult,onPending,onRetry:id=>change(current=>studioRetryForward(current,id)),onRecord:(record,next,message)=>{
               latest(record);onDirty(record.status==='failed'||record.status==='partial'&&!next);showResult(true)

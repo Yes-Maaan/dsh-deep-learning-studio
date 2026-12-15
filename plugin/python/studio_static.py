@@ -377,7 +377,12 @@ class Project:
                     name += f' ({config[0]} · {config[1][0]})'
                     ident = hashlib.sha256(f'{file}\0{name}\0{obj.lineno}'.encode()).hexdigest()[:16]
                 self.entries[ident] = entry, config
-                yield dict(id=ident, name=name, **location(file, obj))
+                item = dict(id=ident, name=name, **location(file, obj))
+                # Preserve the stable public class name/id and separately identify
+                # the actual callable, which may live in another source file.
+                if source != entry:
+                    item['factory'] = dict(file=entry[0], name=entry[1])
+                yield item
 
         # A standalone network is often assigned in a training script without
         # a named factory. Static reduction still never runs the script.

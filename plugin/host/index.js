@@ -9,6 +9,8 @@ import { scanStudioProject, studioRepository } from './inspect-project.js'
 import { discoverPython } from './python-environments.js'
 import { createStudioProject } from './scaffold.js'
 import { experimentIndex } from './experiments.js'
+import { experimentFiles } from './experiment-files.js'
+import { checkExperiment, experimentPlan, experimentSpec } from './experiment-forward.js'
 import { validateStudioInputs } from '../core/input-spec.js'
 import { registerGraphSkill, studioRevision, exportGraph, measuredCalls } from './graph-skill.js'
 import { drawingHint, drawingFor } from './canvas.js'
@@ -32,6 +34,8 @@ const fields = {
   debugRead:['root','debugId','after'],debugControl:['root','debugId','step','seq'],
   readDrawing:['root','model','revision','displayId'],restoreMeasured:['root','model','revision','runId'],
   measurementList:['root','model','revision'],measurementUse:['root','model','revision','runId','requestId','inputs','params','legacy'],
+  experimentList:['root'],experimentPlan:['root','model','file','head','mode'],
+  experimentMatch:['root','model','revision','inputs','params','experiment'],
   exportMeasured:['root','model','revision','runId'],exportWithShapes:['root','model','revision','shapes'],
   canvasHint:['root'], exportCanvas:['root','model','revision','displayId','initialTopic','shapes'],
 }
@@ -45,6 +49,14 @@ function parse(text) {
   try { body = JSON.parse(text) } catch { throw new Notice(invalid) }
   check(typeof body?.action === 'string' && Object.hasOwn(fields, body.action), invalid)
   let keys = fields[body.action]
+  if(body.action==='experimentPlan'&&Object.hasOwn(body,'selected')){
+    check(typeof body.selected==='string'&&/^[a-f0-9]{16}$/.test(body.selected),invalid)
+    keys=[...keys,'selected']
+  }
+  if(['quickPreview','measurementUse'].includes(body.action)&&Object.hasOwn(body,'experiment')){
+    check(body.experiment&&typeof body.experiment==='object'&&!Array.isArray(body.experiment),invalid)
+    keys=[...keys,'experiment']
+  }
   if(['quickRun','quickRevoke'].includes(body.action)&&Object.hasOwn(body,'requestId')){
     check(runId(body.requestId),invalid)
     keys=body.action==='quickRun'?[...keys,'requestId']:['root','requestId']
@@ -145,7 +157,8 @@ export function apply(ctx) {
       check(!disposed && state === states.get(session) && identity(ctx, agent).key === key, expired)
     }
     function guard() { signal.throwIfAborted(); guardCurrent() }
-    return { ...base, state, guard, guardCurrent, reuse }
+    return { ...base, state, guard, guardCurrent, reuse,
+      verifyExperiment:(ref,active)=>checkExperiment(ctx,{...base,guard},ref,active) }
   }
 
   async function evidence(binding, id, signal) {
@@ -216,8 +229,10 @@ export function apply(ctx) {
       }
       const signature=graph.nodes[0].signature
       check(signature?.entry && graph.files[signature.entry.file],'没有可验证的模型构造入口，请用配置诊断。')
+      const selected=preflight&&body.experiment?await experimentSpec(ctx,binding,graph,body,signal):null
+      const experiment=preflight?selected?.experiment:prior.experiment
       let spec
-      try{spec=preflight?validateStudioInputs(signature,body.inputs,body.params):prior.spec}
+      try{spec=preflight?selected?.spec??validateStudioInputs(signature,body.inputs,body.params):prior.spec}
       catch(e){throw new Notice(e.message||'输入与模型入口不匹配。')}
       const python=preflight?body.python:prior.python
       const stillCurrent=()=>{
@@ -227,6 +242,10 @@ export function apply(ctx) {
         if(measured&&!after)check(prior.order===state.paintOrder,'分析期间画布已变化，请重新确认。')
       }
       const locked={...binding,guard:stillCurrent}
+      if(experiment&&!preflight)locked.beforeLaunch=async()=>{
+        await checkExperiment(ctx,locked,experiment,signal)
+        for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
+      }
       for(const file of Object.keys(graph.files))await locateSource(locked,{source:{files:graph.files}},file)
       if(after && body.mode==='ai')await drawingFor(locked,graph)
       const stamp=reuse&&!preflight&&!debug?await reuse.snapshot(locked,signal):null
@@ -244,12 +263,13 @@ export function apply(ctx) {
       }}
       const result=await launchSynthetic(runner,locked,python,spec,signal,preflight?undefined:prior,trustPartial,debug)
       stillCurrent()
+      if(experiment)await checkExperiment(ctx,locked,experiment,signal)
       if(preflight){
         const ticket=result.allowed?randomBytes(32).toString('hex'):null
         const expires=ticket?Date.now()+300000:null
-        if(ticket)state.ticket={...result,ticket,quick:true,revision,graph,spec,python,expires,order:state.paintOrder}
-        const summary=result.summary+(ticket?' · 五分钟内有效':' · 未签发确认票')
-        return {ticket,expires,summary,mode,blockedReason:result.blockedReason,partial:result.partial,allowed:result.allowed}
+        if(ticket)state.ticket={...result,ticket,quick:true,revision,graph,spec,python,expires,order:state.paintOrder,experiment}
+        const summary=(selected?selected.summary+'\n':'')+result.summary+(ticket?' · 五分钟内有效':' · 未签发确认票')
+        return {ticket,expires,summary,mode,blockedReason:result.blockedReason,partial:result.partial,allowed:result.allowed,experiment}
       }
       // A verified run receipt, never a client-supplied event list, is the
       // only source of measured shapes in a static diagram export.
@@ -258,7 +278,7 @@ export function apply(ctx) {
       const saved=stamp&&result.status!=='failed'?
         await reuse.register(locked,stamp,prior,receipt,measured?body.requestId:null,signal):{}
       const link=measured&&!saved.persistent?await linkMeasurement(locked,prior,receipt,body.requestId):{}
-      return {...receipt,entryId:graph.id,revision,synthetic:true,...link,...saved}
+      return {...receipt,entryId:graph.id,revision,synthetic:true,experiment,...link,...saved}
     }
     if (body.action === 'adopt') {
       check(mode !== 'read-only', '当前会话只读，无法保存离线记录。')
@@ -354,10 +374,22 @@ export function apply(ctx) {
       return locateSource(binding,{source:{files:known}},body.file)
     }
     if(action==='canvasHint')return {drawing:await drawingHint(binding,state.catalog),measurementIssue:state.measurementIssue}
-    if(action==='measurementList'||action==='measurementUse'){
+    if(action==='experimentList'){
+      try{return await experimentFiles(ctx,binding,signal)}
+      catch(error){
+        guard()
+        return {head:'',files:[],partial:false,notice:error instanceof Notice?error.message:'无法读取已提交的实验配置，请刷新列表。'}
+      }
+    }
+    if(['measurementList','measurementUse','experimentPlan','experimentMatch'].includes(action)){
       const graph=state.structure
-      check(graph&&graph.id===body.model&&studioRevision(binding,graph)===body.revision,'模型入口或版本已变化。请刷新项目模型。')
+      check(graph&&graph.id===body.model&&(action==='experimentPlan'||studioRevision(binding,graph)===body.revision),'模型入口或版本已变化。请刷新项目模型。')
       const current={...binding,guard(){guard();check(state.structure===graph&&!state.projectJob,'入口正在切换。请刷新实测列表。')}}
+      if(action==='experimentPlan')return experimentPlan(ctx,current,graph,body,signal)
+      if(action==='experimentMatch'){
+        if(!reuse)return {row:null,notice:projectIndexUnavailable}
+        return reuse.match(current,graph,body,signal)
+      }
       if(action==='measurementList'){
         try{
           check(reuse,projectIndexUnavailable)
@@ -439,6 +471,7 @@ export function apply(ctx) {
         const row=index.get(`${binding.scope}/${body.runId}`)
         check(body.revision===studioRevision(binding,graph),'模型版本已变化，请重新分析。')
         if(row||!reuse)check(row?.synthetic===true && row.entryId===graph.id && row.revision===body.revision,'记录和当前模型版本不匹配。')
+        if(row?.experiment)await checkExperiment(ctx,binding,row.experiment,signal)
         const {record,path:recordPath,sha256}=row?await load(binding,row):await reuse.restore(binding,graph,body.runId,signal)
         if(action==='restoreMeasured'){
           check(state.structure===graph && record.projectId===projectId,'模型已切换，请重新查看。')

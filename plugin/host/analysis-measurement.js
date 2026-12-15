@@ -39,7 +39,7 @@ export async function linkMeasurement(binding,prior,receipt,id){
   if(record.projectId!==projectId||!completeMeasurement(record,shapes))return {}
   await verifySources(binding,prior.graph,record)
   const expires=Date.now()+lifetime
-  const link={id,receipt,graph:prior.graph,revision:prior.revision,shapes,expires}
+  const link={id,receipt,graph:prior.graph,revision:prior.revision,shapes,expires,experiment:prior.experiment}
   guard()
   clearMeasurement(state)
   state.measurement=link
@@ -72,6 +72,7 @@ export async function readMeasurement(binding,args,signal){
   check(row?.synthetic===true&&row.measurementId===link.id&&row.entryId===args.model&&
     row.revision===link.revision&&row.sha256===link.receipt.sha256,'未能核实原合成前向回执。请在原会话检查记录。')
   try{
+    if(link.experiment)await binding.verifyExperiment(link.experiment,signal)
     const {record}=await load(binding,link.receipt)
     await verifySources(binding,link.graph,record)
     checkMeasurement(binding,link)

@@ -1,0 +1,9 @@
+# 在工作台仓库根目录选择本实验。缩小后保留三个通道和 4 的整除约束。
+model:
+  file: examples/vision/model.py
+  factory: build_model
+inputs:
+  image:
+    shape: [4, 3, 224, 224]
+    dtype: float32
+    fill: small

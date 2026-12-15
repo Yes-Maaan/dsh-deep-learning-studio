@@ -1,6 +1,7 @@
 import { studioDtypes, studioPortKind, studioPortShape, resolveStudioDraft, studioSmallShapes, studioInputBytes } from '../plugin/core/input-spec.js'
 import { studioStepAvailability, studioDebugActions } from './debug.mjs'
 import { studioComplexGap, studioMeasuredRound } from './analysis.mjs'
+import { studioExperimentContext, studioExperimentLabel, studioExperimentCost, studioExperimentHold, useStudioExperimentMatch } from './experiment-client.mjs'
 import { createForwardReview, studioForwardApproval, studioForwardStatus, studioReviewPreflight } from './forward-review.mjs'
 import { architectureBreakpoint, architectureBreakpointLimit, architectureObservation } from './architecture.mjs'
 
@@ -300,14 +301,15 @@ export function createForward(React,api){
   }
 
   function Editor({graph,visible,modelPane=true,python,onRecord,onShapes,onPending,onInvalidate,onDirty,signature,suppliedShapes,analysis,onArmed,onRetry,debug,onSourceOnly,
-                   fields,restored,onFailure,onBegin,hasFailure,repairBusy}){
+                   fields,restored,onFailure,onBegin,hasFailure,repairBusy,onExperimentUse}){
     const {entry,inputs:ports}=signature
     const early=analysis?.phase==='choice', ready=analysis?.phase==='ready',ai=analysis?.phase==='forward'&&analysis.mode==='ai'
     const checking=analysis?.phase==='reuse'
     const {sessionId,workspace}=api.context()
     const project=sessionId && workspace && JSON.stringify([sessionId,workspace])
     const reused=project && trustedPython?.project===project?trustedPython.path:''
-    const initial=restored?.settings
+    const {plan,experiment,match:matchSource}=studioExperimentContext(analysis)
+    const initial=restored?.settings??plan?.settings
     const [draft,setRows]=useState(()=>initial?.rows??studioForwardRows(ports,suppliedShapes))
     const [small,setSmall]=useState(initial?.small??!!analysis),[adopted,adopt]=useState(!!initial)
     const [params,setParams]=useState(()=>initial?.params??Object.fromEntries((entry.required||[]).map(k=>[k,''])))
@@ -335,8 +337,11 @@ export function createForward(React,api){
     },[signature,rows,bindings,params])
     const inputShapes=resolved.inputs?.map(row=>row.shape??null)
     const shapes=JSON.stringify(((adopted || !small) && inputShapes) || suppliedShapes || [])
-    const scope=JSON.stringify([project,graph.id,graph.revision,path.trim(),resolved])
-    const manualRecovery=useRef(!!initial)
+    const scope=JSON.stringify([project,graph.id,graph.revision,path.trim(),resolved,experiment])
+    const match=useStudioExperimentMatch(React,api,graph,resolved,matchSource,visible&&modelPane)
+    const hold=studioExperimentHold(match)
+    const hideEnvironment=checking||hold||!!(matchSource&&resolved.error)
+    const manualRecovery=useRef(!!restored)
     const edited=useRef(!!initial)
     React.useLayoutEffect(()=>{
       if(!fields)return
@@ -432,12 +437,12 @@ export function createForward(React,api){
     },[ai])
     // Only preflight once per edit. Expiry, cancellation and failed runs require a manual retry.
     useEffect(()=>{
-      if(manualRecovery.current||hasFailure||repairBusy||!studioAutoPreflight(analysis,launch,{visible,modelPane,permit,preview,pending,scope,previous:autoScope.current}))return
+      if(hold||manualRecovery.current||hasFailure||repairBusy||!studioAutoPreflight(analysis,launch,{visible,modelPane,permit,preview,pending,scope,previous:autoScope.current}))return
       const timer=setTimeout(()=>{
         if(!document.hidden&&api.modelPaneActive?.()&&!request.current&&!live.current)submit('preview',false,true)
       },400)
       return ()=>clearTimeout(timer)
-    },[ai,visible,modelPane,permit,preview,pending,launch.field,scope,hasFailure,repairBusy])
+    },[ai,visible,modelPane,permit,preview,pending,launch.field,scope,hasFailure,repairBusy,hold])
     const result=debug&&debug.status!=='idle'
     const section=aux==='events'&&!result?'':aux||(open&&!result?(debugging?'debug':'forward'):'')
     function closeDrawer(){
@@ -523,7 +528,7 @@ export function createForward(React,api){
     }
     function skip(){reset();adopt(false);expand(false);setDebugMode(false);say('已跳过一次前向')}
     async function submit(action,trust=false,automatic=false){
-      if(!visible || !modelPane || document.hidden || request.current || resolved.error || !validPath || repairBusy)return
+      if(hold || !visible || !modelPane || document.hidden || request.current || resolved.error || !validPath || repairBusy)return
       if(action==='preview'&&needsRescan.current)return recheck(automatic)
       const run=action==='run' || action==='after'
       if(action==='after')trust=permit?.trustPartial===true
@@ -542,7 +547,7 @@ export function createForward(React,api){
       wait(run?'正在执行一次前向…':action==='arm'?'正在预约…':'正在预检…')
       try{
         if(action==='preview'){
-          const result=await api.quickPreview({model:graph.id,revision:graph.revision,python:path.trim(),inputs:resolved.inputs,params:resolved.params})
+          const result=await api.quickPreview({model:graph.id,revision:graph.revision,python:path.trim(),inputs:resolved.inputs,params:resolved.params,...(experiment?{experiment}:{})})
           if(request.current!==token || token.ignore || token.cancelling || token.stop){
             revoke(result.ticket);if(request.current===token)say('已放弃预检结果，未运行前向');return
           }
@@ -624,7 +629,7 @@ export function createForward(React,api){
       showReview(false)
     }
     async function recheck(automatic=false){
-      if(request.current||!visible||!modelPane||document.hidden||resolved.error||!validPath||repairBusy)return
+      if(hold||request.current||!visible||!modelPane||document.hidden||resolved.error||!validPath||repairBusy)return
       const token=request.current={action:'recheck'}
       const valid=()=>request.current===token&&!token.ignore&&current.current?.visible===true&&
         current.current.scope===scope&&current.current.requestId===analysis?.requestId&&!document.hidden&&api.modelPaneActive?.()===true
@@ -632,7 +637,7 @@ export function createForward(React,api){
       if(ai)autoScope.current=scope
       wait('正在重新核对入口和输入…')
       try{
-        const result=await studioReviewPreflight(api,{valid,graph,python,inputs:resolved.inputs,params:resolved.params,path:path.trim()})
+        const result=await studioReviewPreflight(api,{valid,graph,python,inputs:resolved.inputs,params:resolved.params,path:path.trim(),experiment})
         if(!valid()||!result){
           if(result?.ticket)revoke(result.ticket)
           if(request.current===token)say('已放弃重新检查，未运行前向。')
@@ -689,7 +694,8 @@ export function createForward(React,api){
     }
     const summary=rows.map((row,i)=>h('code',{key:row.name},row.kind==='none'?`${row.name} = None`:
       studioForwardSummary(ports[i],row,resolved.inputs?.[i]?.shape,t),row.kind==='tensor' && ` · ${{small:'0.01～0.1',randn:'标准正态',zeros:'全零',ones:'全一'}[row.fill]}`))
-    const estimate=inputShapes?`${studioInputBytes(resolved.inputs).toLocaleString()} ${t('字节')}`:''
+    const cost=inputShapes?studioInputBytes(resolved.inputs):experiment?studioExperimentCost(rows):null
+    const estimate=cost==null?'':`${cost.toLocaleString()} ${t('字节')}`
     const missing=launch.message&&t(launch.message)
     const step=studioForwardStatus({preview,missing,field:launch.field,pending,error,permit,debugging,early,locked:debug?.locked})
     const required=[],options=[]
@@ -753,13 +759,24 @@ export function createForward(React,api){
         h(Breakpoints,{debug,graph}):h(DebugPanel,{debug,close:closeDrawer})),
       !docked&&!visibleForm && !status && (error || (ready&&missing)||preview) && h('small',{className:'dls-forward-hint',role:'status'},error || missing || t(step.title)),
       visibleForm && !result && h('div',docked?{...panelProps,ref:drawer}:{className:'dls-inline-forward',ref:drawer},heading,
-      !checking&&decision,
+      match&&h('div',{className:'dls-forward-decision'},
+        h('div',{className:'dls-forward-feedback',role:match.error?'alert':'status'},
+          match.pending?h('progress',{'aria-label':t('正在核对实验实测')}):null,
+          h('strong',null,t(match.pending?'正在匹配当前输入…':match.error?'无法匹配，请核对配置和输入':match.row?'已找到匹配实测，无需解释器':'准备一次前向')),
+          h('span',null,match.error||match.notice||match.row?.summary||(!match.pending&&t('未找到匹配实测。请选择运行环境。'))),
+          match.row&&note([match.row.runId.slice(0,8),match.row.environment].filter(Boolean).join(' · '))),
+        h('div',{className:'dls-forward-actions'},
+          match.error&&button('重新匹配',match.retry,{disabled:repairBusy}),
+          match.row&&button('主动重测',match.retest,{disabled:repairBusy}),
+          match.row&&button('复用并准备草稿',()=>onExperimentUse(match.row),{disabled:repairBusy,className:'dls-primary'}))),
+      !checking&&!hold&&decision,
+      cost>64*1024*1024&&h('p',{role:'alert',className:'dls-field-error'},t('合成输入超过 64 MiB，无法运行。请切换到轻量验证或自定义更小的输入。')),
       h('div',{className:'dls-forward-body'},
         debugging&&h('div',{className:'dls-forward-setup'},
           h('strong',null,t(debug.stopOnEntry?'从入口单步':'运行到断点')),
           debug.breakpoints.length>0&&note(`${debug.breakpoints.length} ${t('个断点')}`)),
-        (!checking||paramFields.length>0)&&h('fieldset',{disabled:!!pending||repairBusy,className:'dls-run-group'},h('legend',null,t(checking?'必填构造参数':'运行环境')),
-          !checking&&interpreterField(),!checking&&paramFields.length>0&&h('strong',null,t('必填构造参数')),...paramFields,
+        (!hideEnvironment||paramFields.length>0)&&h('fieldset',{disabled:!!pending||repairBusy,className:'dls-run-group'},h('legend',null,t(hideEnvironment?'必填构造参数':'运行环境')),
+          !hideEnvironment&&interpreterField(),!hideEnvironment&&paramFields.length>0&&h('strong',null,t('必填构造参数')),...paramFields,
           h('details',null,h('summary',null,t('模型入口')),note([entry.name,entry.preset?.name,formatSource(entry),entry.reason].filter(Boolean).join(' · ')))),
         launch.field==='summary'?h('details',{className:'dls-run-fold','data-problem':true},h('summary',null,t('入口约束与处理方法')),
           h('p',null,missing),h('p',null,t('核对入口和共享维度。至少启用一个张量输入。若源码中的维度约束冲突，请核对当前模型配置后重新分析。')),
@@ -772,12 +789,13 @@ export function createForward(React,api){
             ...options.map(i=>portEditor(ports[i],i))),
           h('details',{className:'dls-run-fold'},h('summary',null,t('维度绑定与输入建议'),bindings&&note(`  ${bindings}`)),
             field('维度绑定',bindings,value=>{touched.current=true;change(setBindings,value)},{placeholder:'B=1, H=224, W=224',maxLength:2048,'data-problem':launch.field==='bindings'||undefined}),
-            !small && button('建议小尺寸输入',()=>{adopt(false);change(setSmall,true)}),
+            !small && !experiment && button('建议小尺寸输入',()=>{adopt(false);change(setSmall,true)}),
             small&&h('p',null,t('批次优先取 1，序列参考 8，空间轴参考 32。请核对固定轴、整除要求和掩码。')),
             small&&!ai&&!checking&&!adopted&&!resolved.error&&button('将形状用于静态图',()=>{touched.current=true;change(adopt,true)}))),
         note(t('CPU 单线程 · 种子 17 · 仅合成输入限 64 MiB，不含模型内存')))),
       review&&!step.manual&&visible&&modelPane&&h(ForwardReview,{state:step,preview,project:workspace,graph,entry,path:path.trim(),summary,estimate,
-        early,ai,debugging,debugHint:executionHint,onDismiss:dismissReview,onRecheck:recheck,onApprove:approve,onSourceOnly:sourceOnly}))
+        early,ai,debugging,experimentLabel:experiment&&studioExperimentLabel(experiment),settings:plan?.summary,effective:plan?.effective,
+        debugHint:executionHint,onDismiss:dismissReview,onRecheck:recheck,onApprove:approve,onSourceOnly:sourceOnly}))
   }
   return function Forward(props){
     const {graph,displayId}=props, signature=graph?.nodes?.[0]?.signature
